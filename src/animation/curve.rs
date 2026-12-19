@@ -350,6 +350,167 @@ pub fn rotation_at(keys: &[RotationKey], time: f32) -> Option<Quat> {
     })
 }
 
+/// Forward-scanning cursor for monotonic sampling of a `FloatCurve` (bit-for-bit identical to [`float_at`]).
+pub struct FloatCursor<'a> {
+    keys: &'a [FloatKey],
+    next: usize,
+    cached_seg: usize,
+    from: f32,
+    span: f32,
+    dt_m0: f32,
+    dt_m1: f32,
+}
+
+impl<'a> FloatCursor<'a> {
+    pub fn new(keys: &'a [FloatKey]) -> Self {
+        Self { keys, next: 0, cached_seg: usize::MAX, from: 0.0, span: 1.0, dt_m0: 0.0, dt_m1: 0.0 }
+    }
+
+    #[inline]
+    pub fn sample(&mut self, time: f32) -> Option<f32> {
+        let len = self.keys.len();
+        if len == 0 {
+            return None;
+        }
+        if len == 1 {
+            return Some(self.keys[0].value);
+        }
+        let tick = tick_of(time);
+        if self.next > 0 && self.keys[self.next - 1].tick > tick {
+            self.next = self.keys.partition_point(|key| key.tick <= tick);
+        } else {
+            while self.next < len && self.keys[self.next].tick <= tick {
+                self.next += 1;
+            }
+        }
+        if self.next == 0 {
+            return Some(self.keys[0].value);
+        }
+        let index = (self.next - 1).min(len - 2);
+        let (a, b) = (&self.keys[index], &self.keys[index + 1]);
+        if index != self.cached_seg {
+            let from = time_of(a.tick);
+            let span = time_of(b.tick) - from;
+            self.from = from;
+            self.span = span;
+            if a.mode == CUBIC {
+                self.dt_m0 = span * right_tangent(self.keys, index);
+                self.dt_m1 = span * left_tangent(self.keys, index + 1);
+            }
+            self.cached_seg = index;
+        }
+        let fraction = (time - self.from) / self.span;
+        if fraction >= 1.0 {
+            return Some(b.value);
+        }
+        let s = if fraction < 0.0 { 0.0 } else { fraction };
+        Some(match a.mode {
+            LINEAR => a.value * (1.0 - s) + b.value * s,
+            CUBIC => {
+                let (h00, h10, h01, h11) = hermite(s);
+                h00 * a.value + h10 * self.dt_m0 + h01 * b.value + h11 * self.dt_m1
+            }
+            _ => a.value,
+        })
+    }
+}
+
+/// Forward-scanning cursor for monotonic sampling of a `RotationCurve` (bit-for-bit identical to [`rotation_at`]).
+pub struct RotationCursor<'a> {
+    keys: &'a [RotationKey],
+    next: usize,
+    cached_seg: usize,
+    from: f32,
+    span: f32,
+    dt_m0: f32,
+    dt_m1: f32,
+    b_aligned: Quat,
+    angle: f32,
+    sine: f32,
+}
+
+impl<'a> RotationCursor<'a> {
+    pub fn new(keys: &'a [RotationKey]) -> Self {
+        Self {
+            keys,
+            next: 0,
+            cached_seg: usize::MAX,
+            from: 0.0,
+            span: 1.0,
+            dt_m0: 0.0,
+            dt_m1: 0.0,
+            b_aligned: Quat::IDENTITY,
+            angle: 0.0,
+            sine: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn sample(&mut self, time: f32) -> Option<Quat> {
+        let len = self.keys.len();
+        if len == 0 {
+            return None;
+        }
+        if len == 1 {
+            return Some(self.keys[0].rotation);
+        }
+        let tick = tick_of(time);
+        if self.next > 0 && self.keys[self.next - 1].tick > tick {
+            self.next = self.keys.partition_point(|key| key.tick <= tick);
+        } else {
+            while self.next < len && self.keys[self.next].tick <= tick {
+                self.next += 1;
+            }
+        }
+        if self.next == 0 {
+            return Some(self.keys[0].rotation);
+        }
+        let index = (self.next - 1).min(len - 2);
+        let (a, b) = (&self.keys[index], &self.keys[index + 1]);
+        if index != self.cached_seg {
+            let from = time_of(a.tick);
+            let span = time_of(b.tick) - from;
+            self.from = from;
+            self.span = span;
+            if a.mode == LINEAR || a.mode == CUBIC {
+                let b_aligned = if a.rotation.dot(b.rotation) < 0.0 { -b.rotation } else { b.rotation };
+                let cosine = a.rotation.dot(b_aligned).clamp(-1.0, 1.0);
+                let angle = cosine.acos();
+                self.b_aligned = b_aligned;
+                self.angle = angle;
+                self.sine = angle.sin();
+                if a.mode == CUBIC {
+                    self.dt_m0 = span * rotation_right_tangent(self.keys, index);
+                    self.dt_m1 = span * rotation_left_tangent(self.keys, index + 1);
+                }
+            }
+            self.cached_seg = index;
+        }
+        let fraction = (time - self.from) / self.span;
+        if fraction >= 1.0 {
+            return Some(b.rotation);
+        }
+        let s = if fraction < 0.0 { 0.0 } else { fraction };
+        Some(match a.mode {
+            LINEAR => self.turn_cached(a.rotation, s),
+            CUBIC => {
+                let (_, h10, h01, h11) = hermite(s);
+                let frac = h10 * self.dt_m0 + h01 + h11 * self.dt_m1;
+                self.turn_cached(a.rotation, frac)
+            }
+            _ => a.rotation,
+        })
+    }
+
+    #[inline]
+    fn turn_cached(&self, a: Quat, fraction: f32) -> Quat {
+        if self.sine < 1e-6 {
+            return (a * (1.0 - fraction) + self.b_aligned * fraction).normalize();
+        }
+        (a * (((1.0 - fraction) * self.angle).sin() / self.sine) + self.b_aligned * ((fraction * self.angle).sin() / self.sine)).normalize()
+    }
+}
+
 /// The rotation of three Euler angles in an Enum.RotationOrder (its value: XYZ 0, XZY 1, YZX 2,
 /// YXZ 3, ZXY 4, ZYX 5), as `CFrame.fromEulerAngles` gives it (the same float32 arithmetic).
 pub fn euler_matrix(x: f32, y: f32, z: f32, order: u32) -> Mat3 {

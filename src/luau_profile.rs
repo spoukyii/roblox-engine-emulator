@@ -30,6 +30,7 @@
 use std::{
     cell::{Cell, RefCell},
     ffi::CStr,
+    fmt::Write as _,
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -341,6 +342,54 @@ pub(crate) fn stop_suite_ticker() {
 /// since the last one, so the samples follow the model's cost, not the host's
 const WORK_QUANTUM: f64 = 1e-6;
 
+#[derive(Default)]
+struct StackScratch {
+    raw: String,
+    spans: Vec<(usize, usize)>,
+    folded: String,
+}
+
+impl StackScratch {
+    fn format_folded(&mut self, state: *mut mlua::ffi::lua_State, phase: &str, line_under_native: bool) -> &str {
+        self.raw.clear();
+        self.spans.clear();
+        unsafe {
+            let mut debug: mlua::ffi::lua_Debug = std::mem::zeroed();
+            let mut level = 0;
+            let mut lined = false;
+            while level < 200 && mlua::ffi::lua_getinfo(state, level, c"sln".as_ptr(), &mut debug) != 0 {
+                let source = if debug.short_src.is_null() {
+                    std::borrow::Cow::Borrowed("?")
+                } else {
+                    CStr::from_ptr(debug.short_src).to_string_lossy()
+                };
+                let name = if debug.name.is_null() {
+                    std::borrow::Cow::Borrowed("anonymous")
+                } else {
+                    CStr::from_ptr(debug.name).to_string_lossy()
+                };
+                let start = self.raw.len();
+                let is_c = source == "[C]";
+                if level == 0 || (line_under_native && !lined && !is_c) {
+                    let _ = write!(self.raw, "{name} {source}:{} @{}", debug.linedefined, debug.currentline);
+                } else {
+                    let _ = write!(self.raw, "{name} {source}:{}", debug.linedefined);
+                }
+                self.spans.push((start, self.raw.len()));
+                lined |= !is_c;
+                level += 1;
+            }
+        }
+        self.folded.clear();
+        self.folded.push_str(phase);
+        for &(start, end) in self.spans.iter().rev() {
+            self.folded.push(';');
+            self.folded.push_str(&self.raw[start..end]);
+        }
+        &self.folded
+    }
+}
+
 struct Samples {
     path: PathBuf,
     seen: u64,
@@ -352,6 +401,7 @@ struct Samples {
     work_seen: f64,
     /// Weights in microseconds instead of milliseconds (`RUR_LUAU_PROFILE_UNIT=us`)
     microseconds: bool,
+    scratch: StackScratch,
 }
 
 /// Where the work clock's total comes from: the Instance API's charges, what clock reads took out of
@@ -372,6 +422,7 @@ struct Allocations {
     /// (bytes, allocations) per stack: one key for both files (a stack is ~1 KB of text; a HUD scene's
     /// profile samples ~15k of them)
     stacks: FxHashMap<String, (f64, f64)>,
+    scratch: StackScratch,
 }
 
 thread_local! {
@@ -445,6 +496,7 @@ pub(crate) fn begin_time_at(path: PathBuf, work_clock: bool, microseconds: bool)
             work: FxHashMap::default(),
             work_seen: 0.0,
             microseconds,
+            scratch: StackScratch::default(),
         })
     });
     LOCAL_WORK_CLOCK.with(|clock| clock.set(work_clock));
@@ -481,6 +533,7 @@ pub(crate) fn begin_allocations(path: PathBuf, step: u64) {
             random: 0x9e37_79b9_7f4a_7c15,
             phase: "startup".into(),
             stacks: FxHashMap::default(),
+            scratch: StackScratch::default(),
         })
     });
     if !LOCAL_ALLOC_ENABLED.with(|enabled| enabled.replace(true)) {
@@ -535,10 +588,13 @@ unsafe extern "C-unwind" fn allocating(state: *mut mlua::ffi::lua_State, _block:
             }
             weight = allocations.step as f64 / size as f64;
         }
-        let stack = folded_stack(state, &allocations.phase, true);
-        let (bytes, counts) = allocations.stacks.entry(stack).or_default();
-        *counts += weight;
-        *bytes += size as f64 * weight;
+        let stack = allocations.scratch.format_folded(state, &allocations.phase, true);
+        if let Some((bytes, counts)) = allocations.stacks.get_mut(stack) {
+            *counts += weight;
+            *bytes += size as f64 * weight;
+        } else {
+            allocations.stacks.insert(stack.to_owned(), (size as f64 * weight, weight));
+        }
     });
 }
 
@@ -610,7 +666,12 @@ pub fn sample(state: *mut mlua::ffi::lua_State) {
         }
         let weight = now - samples.seen;
         samples.seen = now;
-        *samples.stacks.entry(folded_stack(state, &samples.phase, false)).or_default() += weight;
+        let stack = samples.scratch.format_folded(state, &samples.phase, false);
+        if let Some(count) = samples.stacks.get_mut(stack) {
+            *count += weight;
+        } else {
+            samples.stacks.insert(stack.to_owned(), weight);
+        }
     });
 }
 
@@ -638,43 +699,14 @@ fn sample_work(state: *mut mlua::ffi::lua_State) {
                 return;
             }
             samples.work_seen = total;
-            *samples.work.entry(folded_stack(state, &samples.phase, false)).or_default() += charged;
+            let stack = samples.scratch.format_folded(state, &samples.phase, false);
+            if let Some(acc) = samples.work.get_mut(stack) {
+                *acc += charged;
+            } else {
+                samples.work.insert(stack.to_owned(), charged);
+            }
         });
     });
-}
-
-/// The Luau stack of `state` as one folded line (`phase;outermost;...;innermost @line`). The innermost
-/// frame carries its current line; with `line_under_native` so does the first Luau frame under native ones
-/// (an allocation made inside `table.create` names the line that called it).
-fn folded_stack(state: *mut mlua::ffi::lua_State, phase: &str, line_under_native: bool) -> String {
-    let mut frames = Vec::new();
-    unsafe {
-        let mut debug: mlua::ffi::lua_Debug = std::mem::zeroed();
-        let mut level = 0;
-        let mut lined = false;
-        while level < 200 && mlua::ffi::lua_getinfo(state, level, c"sln".as_ptr(), &mut debug) != 0 {
-            let source = if debug.short_src.is_null() {
-                "?".into()
-            } else {
-                CStr::from_ptr(debug.short_src).to_string_lossy()
-            };
-            let name = if debug.name.is_null() {
-                "anonymous".into()
-            } else {
-                CStr::from_ptr(debug.name).to_string_lossy()
-            };
-            if level == 0 || (line_under_native && !lined && source != "[C]") {
-                frames.push(format!("{name} {source}:{} @{}", debug.linedefined, debug.currentline));
-            } else {
-                frames.push(format!("{name} {source}:{}", debug.linedefined));
-            }
-            lined |= source != "[C]";
-            level += 1;
-        }
-    }
-    frames.push(phase.into());
-    frames.reverse();
-    frames.join(";")
 }
 
 unsafe extern "C-unwind" fn sampling_interrupt(state: *mut mlua::ffi::lua_State, gc: i32) {

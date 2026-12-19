@@ -172,6 +172,17 @@ struct Kept {
     /// The root and the neck (torso, head, joint) last found, kept while they still are what they were
     root: Option<InstanceId>,
     joint: Option<[InstanceId; 3]>,
+    /// Cached `dom.structure_version` when `in_workspace` was confirmed true (`u64::MAX` = uncached)
+    ws_ver: u64,
+    /// Cached `(structure_version, name_version, humanoid_version)` for `root`
+    root_ver: (u64, u32, u32),
+    /// Cached `(structure_version, [torso_ver, head_ver, joint_ver], is_r15)` when `joint` was confirmed active
+    neck_ver: (u64, [u32; 3], bool),
+    /// Cached `(structure_version, write_version)` when `joint` was confirmed absent
+    neck_none_ver: (u64, u64),
+    /// Steady-state fast-path flags: valid when `ws_ver == structure_version` and `root_ver == (structure_version, name_version, inst.version)`
+    steady_ready: bool,
+    steady_requires_neck: bool,
     /// The state ChangeState set while EvaluateStateMachine is off
     unevaluated: Option<u8>,
     /// SetStateEnabled's switched-off states, a bit each
@@ -185,7 +196,29 @@ struct Kept {
 
 impl Default for Kept {
     fn default() -> Self {
-        Kept { placed: false, state: RUNNING, fresh: true, owned: false, healthy: [false; 2], asked: None, lived: false, neck: false, root: None, joint: None, unevaluated: None, disabled: 0, walk: None, jump: false, moving: false }
+        Kept {
+            placed: false,
+            state: RUNNING,
+            fresh: true,
+            owned: false,
+            healthy: [false; 2],
+            asked: None,
+            lived: false,
+            neck: false,
+            root: None,
+            joint: None,
+            ws_ver: u64::MAX,
+            root_ver: (u64::MAX, 0, 0),
+            neck_ver: (u64::MAX, [0; 3], false),
+            neck_none_ver: (u64::MAX, u64::MAX),
+            steady_ready: false,
+            steady_requires_neck: false,
+            unevaluated: None,
+            disabled: 0,
+            walk: None,
+            jump: false,
+            moving: false,
+        }
     }
 }
 
@@ -297,17 +330,30 @@ fn root_of(state: &State, reflection: &Reflection, names: &Names, id: InstanceId
     part_named(state, reflection, names, holder, b"HumanoidRootPart").or_else(|| part_named(state, reflection, names, holder, torso_name(state, names, id)))
 }
 
-/// [`root_of`] at a step: the "HumanoidRootPart" last found while it still is one.
+/// [`root_of`] at a step: cached by `(structure_version, name_version, humanoid_version)`, and still reuses a
+/// previously found "HumanoidRootPart" while it stays under `holder` with that name.
 fn stepped_root(state: &mut State, reflection: &Reflection, names: &Names, id: InstanceId) -> Option<InstanceId> {
-    let holder = state.dom.at(id).parent;
-    let last = state.humanoids.kept.get(&id).and_then(|kept| kept.root);
-    let still = |root: InstanceId| state.dom.get(root).is_some_and(|part| part.parent == holder && part.name.as_bytes() == b"HumanoidRootPart");
-    if let Some(last) = last.filter(|&root| still(root)) {
-        return Some(last);
+    let dom = &state.dom;
+    let inst = dom.at(id);
+    let holder = inst.parent;
+    let ver = (dom.structure_version, dom.name_version, inst.version);
+    if let Some(kept) = state.humanoids.kept.get(&id) {
+        if kept.root_ver == ver {
+            return kept.root;
+        }
+        if let Some(last) = kept.root
+            && dom.get(last).is_some_and(|part| part.parent == holder && part.name.as_bytes() == b"HumanoidRootPart")
+        {
+            if let Some(kept) = state.humanoids.kept.get_mut(&id) {
+                kept.root_ver = ver;
+            }
+            return Some(last);
+        }
     }
     let root = root_of(state, reflection, names, id);
     if let Some(kept) = state.humanoids.kept.get_mut(&id) {
         kept.root = root;
+        kept.root_ver = ver;
     }
     root
 }
@@ -315,21 +361,47 @@ fn stepped_root(state: &mut State, reflection: &Reflection, names: &Names, id: I
 /// Whether the Humanoid's neck is there: a joint between its "Head" and its torso (the one last found, while it still is).
 fn neck(state: &mut State, reflection: &Reflection, names: &Names, id: InstanceId) -> bool {
     let Some(holder) = state.dom.at(id).parent else { return false };
-    let torso = torso_name(state, names, id);
-    if let Some([torso_part, head, joint]) = state.humanoids.kept.get(&id).and_then(|kept| kept.joint) {
-        let named = |part: InstanceId, name: &[u8]| state.dom.get(part).is_some_and(|part| part.parent == Some(holder) && part.name.as_bytes() == name);
-        if named(torso_part, torso) && named(head, b"Head") && state.dom.get(joint).is_some() {
-            let pair = joints::listed_pair(state, reflection, joint);
-            if pair == Some([torso_part, head]) || pair == Some([head, torso_part]) {
-                return true;
+    let rig = state.dom.raw_get(id, names.rig_type).and_then(Value::as_enum);
+    let is_r15 = rig.is_some() && rig == names.r15;
+    let torso: &'static [u8] = if is_r15 { b"UpperTorso" } else { b"Torso" };
+    let struct_ver = state.dom.structure_version;
+    let write_ver = state.dom.write_version;
+    if let Some(kept) = state.humanoids.kept.get(&id) {
+        if let Some([torso_part, head, joint]) = kept.joint {
+            if let (Some(tp), Some(hp), Some(jp)) = (state.dom.get(torso_part), state.dom.get(head), state.dom.get(joint)) {
+                let vers = [tp.version, hp.version, jp.version];
+                if kept.neck_ver == (struct_ver, vers, is_r15) {
+                    return true;
+                }
+                if tp.parent == Some(holder) && tp.name.as_bytes() == torso && hp.parent == Some(holder) && hp.name.as_bytes() == b"Head" {
+                    let pair = joints::listed_pair(state, reflection, joint);
+                    if pair == Some([torso_part, head]) || pair == Some([head, torso_part]) {
+                        if let Some(kept) = state.humanoids.kept.get_mut(&id) {
+                            kept.neck_ver = (struct_ver, vers, is_r15);
+                        }
+                        return true;
+                    }
+                }
             }
+        } else if kept.neck_none_ver == (struct_ver, write_ver) {
+            return false;
         }
     }
-    let found = part_named(state, reflection, names, holder, torso).zip(part_named(state, reflection, names, holder, b"Head")).and_then(|(torso, head)| {
-        joints::part_joints(state, reflection, torso).iter().find(|entry| entry.other == head).map(|entry| [torso, head, entry.joint])
+    let found = part_named(state, reflection, names, holder, torso).zip(part_named(state, reflection, names, holder, b"Head")).and_then(|(torso_part, head)| {
+        joints::part_joints(state, reflection, torso_part)
+            .iter()
+            .find(|entry| entry.other == head)
+            .map(|entry| [torso_part, head, entry.joint])
     });
     if let Some(kept) = state.humanoids.kept.get_mut(&id) {
         kept.joint = found;
+        if let Some([t, h, j]) = found {
+            kept.neck_ver = (struct_ver, [state.dom.at(t).version, state.dom.at(h).version, state.dom.at(j).version], is_r15);
+            kept.neck_none_ver = (u64::MAX, u64::MAX);
+        } else {
+            kept.neck_ver = (u64::MAX, [0; 3], false);
+            kept.neck_none_ver = (struct_ver, write_ver);
+        }
     }
     found.is_some()
 }
@@ -409,6 +481,12 @@ fn start_over(state: &mut State, node: InstanceId) {
     let humanoids = &mut state.humanoids;
     let kept = humanoids.kept.entry(node).or_default();
     (kept.state, kept.fresh, kept.owned, kept.healthy, kept.asked) = (RUNNING, true, false, [false; 2], None);
+    kept.ws_ver = u64::MAX;
+    kept.root_ver = (u64::MAX, 0, 0);
+    kept.neck_ver = (u64::MAX, [0; 3], false);
+    kept.neck_none_ver = (u64::MAX, u64::MAX);
+    kept.steady_ready = false;
+    kept.steady_requires_neck = false;
     if !kept.placed {
         kept.placed = true;
         humanoids.placed.push(node);
@@ -500,65 +578,122 @@ pub(crate) fn step(engine: &Rc<Engine>, delta: f64) {
         }
         (names, std::mem::take(&mut state.humanoids.placed))
     };
+    let reflection = &engine.reflection;
+    let server = engine.options.server();
+    let has_loopback = engine.loopback.borrow().is_some();
     let muted = Muted::raise(&engine.state.borrow().sched.muted);
-    placed.retain(|&id| step_one(engine, &names, id, delta));
+    let mut write = 0usize;
+    let mut state_guard = Some(engine.state.borrow_mut());
+    for i in 0..placed.len() {
+        let id = placed[i];
+        let copied = has_loopback && crate::loopback::is_copy(engine, id);
+        let state = &mut **state_guard.get_or_insert_with(|| engine.state.borrow_mut());
+        let Some(inst) = state.dom.get(id) else {
+            if let Some(kept) = state.humanoids.kept.get_mut(&id) {
+                kept.placed = false;
+            }
+            continue;
+        };
+        let struct_ver = state.dom.structure_version;
+        let name_ver = state.dom.name_version;
+        let inst_ver = inst.version;
+        if !copied
+            && let Some(kept) = state.humanoids.kept.get(&id)
+            && kept.steady_ready
+            && kept.state == RUNNING
+            && kept.walk.is_none()
+            && kept.asked.is_none()
+            && !kept.jump
+            && !kept.fresh
+            && kept.ws_ver == struct_ver
+            && kept.root_ver == (struct_ver, name_ver, inst_ver)
+        {
+            let neck_ok = if !kept.steady_requires_neck {
+                !kept.neck
+            } else if kept.neck {
+                if let Some([t, h, j]) = kept.joint {
+                    let dom = &state.dom;
+                    matches!(
+                        (dom.get(t), dom.get(h), dom.get(j)),
+                        (Some(tp), Some(hp), Some(jp)) if kept.neck_ver.0 == struct_ver && kept.neck_ver.1 == [tp.version, hp.version, jp.version]
+                    )
+                } else {
+                    false
+                }
+            } else {
+                kept.joint.is_none() && kept.neck_none_ver == (struct_ver, state.dom.write_version)
+            };
+            if neck_ok {
+                placed[write] = id;
+                write += 1;
+                continue;
+            }
+        }
+        let ws_cached = state.humanoids.kept.get(&id).is_some_and(|kept| kept.ws_ver == struct_ver);
+        if !ws_cached {
+            if !in_workspace(state, reflection, &names, id) {
+                if let Some(kept) = state.humanoids.kept.get_mut(&id) {
+                    kept.placed = false;
+                    kept.ws_ver = u64::MAX;
+                }
+                continue;
+            }
+            if let Some(kept) = state.humanoids.kept.get_mut(&id) {
+                kept.ws_ver = struct_ver;
+            }
+        }
+        let root = stepped_root(state, reflection, &names, id);
+        if state.humanoids.kept.get(&id).is_some_and(|kept| kept.walk.is_some()) {
+            walk(state, reflection, &names, id, root, delta);
+        }
+        if state.dom.boolean(id, names.evaluate) == Some(false) {
+            placed[write] = id;
+            write += 1;
+            continue;
+        }
+        let frame = Frame { root, copied, server };
+        let next = decide(state, reflection, &names, id, &frame);
+        let needs_drain = server && state.humanoids.kept.get(&id).is_some_and(|kept| kept.state == DEAD);
+        if !matches!(next, Next::Stay) || needs_drain {
+            state_guard = None;
+            match next {
+                Next::Stay => {}
+                Next::Start => {
+                    if !frame.copied {
+                        jump_taken(engine, &names, id);
+                    }
+                    let mut state = engine.state.borrow_mut();
+                    state_event(&mut state, &names, id, RUNNING, false);
+                    state_event(&mut state, &names, id, RUNNING, true);
+                    let items = vec![names.item(RUNNING_NO_PHYSICS), names.item(RUNNING)];
+                    fire(&mut state, id, names.state_changed, items);
+                    send(engine, &mut state, &names, id, RUNNING);
+                }
+                Next::Go(to) => go(engine, &names, id, &frame, to),
+                Next::Jump => {
+                    go(engine, &names, id, &frame, JUMPING);
+                    // (leaving the ground is physics)
+                    engine.missing(None, "Humanoid", "Jump (the jump)");
+                }
+            }
+            // (a server's dead Humanoid: its Health goes back to 0)
+            if server {
+                let dead = engine.state.borrow().humanoids.kept.get(&id).is_some_and(|kept| kept.state == DEAD);
+                if dead {
+                    drained(engine, id);
+                }
+            }
+        }
+        placed[write] = id;
+        write += 1;
+    }
+    placed.truncate(write);
+    drop(state_guard);
     drop(muted);
     let mut state = engine.state.borrow_mut();
     // (nothing above runs a script: what came meanwhile is none of them)
     placed.append(&mut state.humanoids.placed);
     state.humanoids.placed = placed;
-}
-
-/// One Humanoid's step; whether it is still in the Workspace.
-fn step_one(engine: &Rc<Engine>, names: &Names, id: InstanceId, delta: f64) -> bool {
-    let reflection = &engine.reflection;
-    let copied = crate::loopback::is_copy(engine, id);
-    let (frame, next) = {
-        let mut state = engine.state.borrow_mut();
-        let state = &mut *state;
-        if state.dom.get(id).is_none() || !in_workspace(state, reflection, names, id) {
-            if let Some(kept) = state.humanoids.kept.get_mut(&id) {
-                kept.placed = false;
-            }
-            return false;
-        }
-        let root = stepped_root(state, reflection, names, id);
-        let frame = Frame { root, copied, server: engine.options.server() };
-        walk(state, reflection, names, id, root, delta);
-        if state.dom.boolean(id, names.evaluate) == Some(false) {
-            return true;
-        }
-        let next = decide(state, reflection, names, id, &frame);
-        (frame, next)
-    };
-    match next {
-        Next::Stay => {}
-        Next::Start => {
-            if !frame.copied {
-                jump_taken(engine, names, id);
-            }
-            let mut state = engine.state.borrow_mut();
-            state_event(&mut state, names, id, RUNNING, false);
-            state_event(&mut state, names, id, RUNNING, true);
-            let items = vec![names.item(RUNNING_NO_PHYSICS), names.item(RUNNING)];
-            fire(&mut state, id, names.state_changed, items);
-            send(engine, &mut state, names, id, RUNNING);
-        }
-        Next::Go(to) => go(engine, names, id, &frame, to),
-        Next::Jump => {
-            go(engine, names, id, &frame, JUMPING);
-            // (leaving the ground is physics)
-            engine.missing(None, "Humanoid", "Jump (the jump)");
-        }
-    }
-    // (a server's dead Humanoid: its Health goes back to 0)
-    if frame.server {
-        let dead = engine.state.borrow().humanoids.kept.get(&id).is_some_and(|kept| kept.state == DEAD);
-        if dead {
-            drained(engine, id);
-        }
-    }
-    true
 }
 
 enum Next {
@@ -594,6 +729,7 @@ fn decide(state: &mut State, reflection: &Reflection, names: &Names, id: Instanc
     let sit = state.dom.boolean(id, names.sit) == Some(true);
     let platform = state.dom.boolean(id, names.platform_stand) == Some(true);
     let Some(kept) = state.humanoids.kept.get_mut(&id) else { return Next::Stay };
+    kept.steady_ready = false;
     kept.owned |= free;
     kept.healthy = [frame.root.is_some() && health > 0.0, kept.healthy[0]];
     let moves = kept.owned && frame.root.is_some();
@@ -652,13 +788,32 @@ fn decide(state: &mut State, reflection: &Reflection, names: &Names, id: Instanc
     if fresh {
         return Next::Start;
     }
-    match kept.state {
+    let next = match kept.state {
         _ if !moves => Next::Stay,
         GETTING_UP | CLIMBING => Next::Go(RUNNING),
         JUMPING => Next::Go(FREEFALL),
         SWIMMING => Next::Go(GETTING_UP),
         _ => Next::Stay,
+    };
+    if matches!(next, Next::Stay)
+        && kept.owned
+        && kept.state == RUNNING
+        && kept.healthy == [true, true]
+        && kept.lived
+        && frame.root.is_some()
+        && !kept.fresh
+        && !kept.jump
+        && kept.asked.is_none()
+        && kept.walk.is_none()
+        && !sit
+        && !platform
+    {
+        kept.steady_ready = true;
+        kept.steady_requires_neck = requires;
+    } else {
+        kept.steady_ready = false;
     }
+    next
 }
 
 /// Moves a Humanoid to another state: what leaving and entering do, then the events.

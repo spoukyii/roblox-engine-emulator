@@ -3878,7 +3878,7 @@ impl KeptCounters {
         #[inline]
         fn ops(live: &[u64; 256], kept: &mut [u64; 256], tail: &mut bool) {
             kept[..ACTIVE_OP_SLOTS].copy_from_slice(&live[..ACTIVE_OP_SLOTS]);
-            if live[ACTIVE_OP_SLOTS..].iter().fold(0u64, |acc, &count| acc | count) != 0 {
+            if any_nonzero(&live[ACTIVE_OP_SLOTS..]) {
                 kept[ACTIVE_OP_SLOTS..].copy_from_slice(&live[ACTIVE_OP_SLOTS..]);
                 *tail = true;
             } else if *tail {
@@ -4018,37 +4018,129 @@ unsafe extern "C" fn gc_clock(ud: *mut std::ffi::c_void) -> f64 {
 /// Number of leading opcode slots covering all Luau opcodes (`LOP__COUNT == 95`, bit 7 is `LUAU_INSN_COLD`).
 const ACTIVE_OP_SLOTS: usize = 96;
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn any_nonzero_avx2(slice: &[u64]) -> bool {
+    use std::arch::x86_64::*;
+    let ptr = slice.as_ptr();
+    let len = slice.len();
+    let mut i = 0usize;
+    let mut a0 = _mm256_setzero_si256();
+    let mut a1 = _mm256_setzero_si256();
+    let mut a2 = _mm256_setzero_si256();
+    let mut a3 = _mm256_setzero_si256();
+    unsafe {
+        while i + 16 <= len {
+            a0 = _mm256_or_si256(a0, _mm256_loadu_si256(ptr.add(i) as *const __m256i));
+            a1 = _mm256_or_si256(a1, _mm256_loadu_si256(ptr.add(i + 4) as *const __m256i));
+            a2 = _mm256_or_si256(a2, _mm256_loadu_si256(ptr.add(i + 8) as *const __m256i));
+            a3 = _mm256_or_si256(a3, _mm256_loadu_si256(ptr.add(i + 12) as *const __m256i));
+            i += 16;
+        }
+        let mut acc = _mm256_or_si256(_mm256_or_si256(a0, a1), _mm256_or_si256(a2, a3));
+        while i + 4 <= len {
+            acc = _mm256_or_si256(acc, _mm256_loadu_si256(ptr.add(i) as *const __m256i));
+            i += 4;
+        }
+        let mut tail = 0u64;
+        while i < len {
+            tail |= *ptr.add(i);
+            i += 1;
+        }
+        tail != 0 || _mm256_testz_si256(acc, acc) == 0
+    }
+}
+
+#[inline]
+fn any_nonzero(slice: &[u64]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            return unsafe { any_nonzero_avx2(slice) };
+        }
+    }
+    let mut a0 = 0u64;
+    let mut a1 = 0u64;
+    let mut a2 = 0u64;
+    let mut a3 = 0u64;
+    let (chunks, remainder) = slice.as_chunks::<4>();
+    for chunk in chunks {
+        a0 |= chunk[0];
+        a1 |= chunk[1];
+        a2 |= chunk[2];
+        a3 |= chunk[3];
+    }
+    let mut acc = (a0 | a1) | (a2 | a3);
+    for &v in remainder {
+        acc |= v;
+    }
+    acc != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sum_u64_avx2(slice: &[u64]) -> u64 {
+    use std::arch::x86_64::*;
+    let ptr = slice.as_ptr();
+    let len = slice.len();
+    let mut i = 0usize;
+    let mut a0 = _mm256_setzero_si256();
+    let mut a1 = _mm256_setzero_si256();
+    unsafe {
+        while i + 8 <= len {
+            a0 = _mm256_add_epi64(a0, _mm256_loadu_si256(ptr.add(i) as *const __m256i));
+            a1 = _mm256_add_epi64(a1, _mm256_loadu_si256(ptr.add(i + 4) as *const __m256i));
+            i += 8;
+        }
+        let mut acc = _mm256_add_epi64(a0, a1);
+        while i + 4 <= len {
+            acc = _mm256_add_epi64(acc, _mm256_loadu_si256(ptr.add(i) as *const __m256i));
+            i += 4;
+        }
+        let mut lanes = [0u64; 4];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+        let mut sum = lanes[0].wrapping_add(lanes[1]).wrapping_add(lanes[2]).wrapping_add(lanes[3]);
+        while i < len {
+            sum = sum.wrapping_add(*ptr.add(i));
+            i += 1;
+        }
+        sum
+    }
+}
+
 #[inline]
 fn sum_op_counts(counts: &[u64; 256]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        let mut total = unsafe { sum_u64_avx2(&counts[..ACTIVE_OP_SLOTS]) };
+        if unsafe { any_nonzero_avx2(&counts[ACTIVE_OP_SLOTS..]) } {
+            total = total.wrapping_add(unsafe { sum_u64_avx2(&counts[ACTIVE_OP_SLOTS..]) });
+        }
+        return total;
+    }
     let mut total: u64 = counts[..ACTIVE_OP_SLOTS].iter().sum();
-    if counts[ACTIVE_OP_SLOTS..].iter().fold(0u64, |acc, &v| acc | v) != 0 {
+    if any_nonzero(&counts[ACTIVE_OP_SLOTS..]) {
         total += counts[ACTIVE_OP_SLOTS..].iter().sum::<u64>();
     }
     total
 }
 
-#[inline]
-fn sum_op_prices(counts: &[u64; 256], prices: &[f64; 256]) -> f64 {
-    let mut sum: f64 = counts[..ACTIVE_OP_SLOTS]
-        .iter()
-        .zip(prices[..ACTIVE_OP_SLOTS].iter())
-        .map(|(&count, &price)| count as f64 * price)
-        .sum();
-    if counts[ACTIVE_OP_SLOTS..].iter().fold(0u64, |acc, &v| acc | v) != 0 {
-        for (&count, &price) in counts[ACTIVE_OP_SLOTS..].iter().zip(prices[ACTIVE_OP_SLOTS..].iter()) {
-            sum += count as f64 * price;
-        }
-    }
-    sum
-}
 
 pub fn collector_work(c: &VmCounters) -> f64 {
     const CALLS: [usize; 2] = [20, 21];
     const FASTCALLS: [usize; 5] = [60, 68, 73, 74, 75];
-    let ops: u64 = sum_op_counts(&c.ops)
-        + if c.nativeops.iter().fold(0u64, |acc, &v| acc | v) != 0 { sum_op_counts(&c.nativeops) } else { 0 };
-    let calls: u64 = CALLS.iter().map(|&op| c.ops[op] + c.nativeops[op]).sum();
-    let fastcalls: u64 = FASTCALLS.iter().map(|&op| c.ops[op] + c.nativeops[op]).sum();
+    let has_native = any_nonzero(&c.nativeops);
+    let ops: u64 = sum_op_counts(&c.ops) + if has_native { sum_op_counts(&c.nativeops) } else { 0 };
+    let calls: u64 = if has_native {
+        CALLS.iter().map(|&op| c.ops[op] + c.nativeops[op]).sum()
+    } else {
+        c.ops[20] + c.ops[21]
+    };
+    let fastcalls: u64 = if has_native {
+        FASTCALLS.iter().map(|&op| c.ops[op] + c.nativeops[op]).sum()
+    } else {
+        c.ops[60] + c.ops[68] + c.ops[73] + c.ops[74] + c.ops[75]
+    };
     1e-9 * (ops as f64 * 1.6
         + calls as f64 * 8.5
         + fastcalls as f64 * 2.3
@@ -4137,69 +4229,302 @@ pub fn engine_luau(lua: &mlua::Lua, function: mlua::Function) -> mlua::Result<ml
     Ok(function)
 }
 
+const SPECIAL_HOSTOP_COUNT: usize = 256 - FIRST_SPECIAL_SLOT;
+
+/// Prices for `hostops[FIRST_SPECIAL_SLOT..FIRST_SPECIAL_SLOT + 24]` (indices 230..254).
+const SPECIAL_HOSTOP_24_PRICES: [f64; 24] = {
+    let mut all = [0.0f64; SPECIAL_HOSTOP_COUNT];
+    all[COLD_CFUNCS_SLOT - FIRST_SPECIAL_SLOT] = LUAU_COLD_CFUNC;
+    all[COLD_HOSTFUNCS_SLOT - FIRST_SPECIAL_SLOT] = LUAU_COLD_HOSTFUNC;
+    all[RARE_PROTOS_SLOT - FIRST_SPECIAL_SLOT] = LUAU_RARE_PROTO;
+    all[SCANNED_SLOT - FIRST_SPECIAL_SLOT] = LUAU_SCANNED;
+    all[MOVED_SLOT - FIRST_SPECIAL_SLOT] = LUAU_MOVED;
+    all[STRBYTES_SLOT - FIRST_SPECIAL_SLOT] = LUAU_STRING_BYTE;
+    all[STRSCANNED_SLOT - FIRST_SPECIAL_SLOT] = LUAU_STRING_SCANNED;
+    all[MATCHSTEPS_SLOT - FIRST_SPECIAL_SLOT] = LUAU_MATCH_STEP;
+    all[BUFBYTES_SLOT - FIRST_SPECIAL_SLOT] = LUAU_BUFFER_BYTE;
+    all[ALLOCBYTES_SLOT - FIRST_SPECIAL_SLOT] = LUAU_ALLOCATED_BYTE;
+    all[GCOBJECTS_SLOT - FIRST_SPECIAL_SLOT] = LUAU_COLLECTOR_OBJECT;
+    all[LIBOBJECTS_SLOT - FIRST_SPECIAL_SLOT] = LUAU_LIBRARY_OBJECT;
+    all[CASEBYTES_SLOT - FIRST_SPECIAL_SLOT] = LUAU_CASE_BYTE;
+    all[UTF8BYTES_SLOT - FIRST_SPECIAL_SLOT] = LUAU_UTF8_BYTE;
+    all[UTF8CHARS_SLOT - FIRST_SPECIAL_SLOT] = LUAU_UTF8_CHAR;
+    all[STRCHARS_SLOT - FIRST_SPECIAL_SLOT] = LUAU_STRING_CHAR;
+    all[BYTEVALUES_SLOT - FIRST_SPECIAL_SLOT] = LUAU_BYTE_VALUE;
+    all[BUFFERS_SLOT - FIRST_SPECIAL_SLOT] = LUAU_BUFFER;
+    all[MATCHCLASSES_SLOT - FIRST_SPECIAL_SLOT] = LUAU_MATCH_CLASS;
+    all[HASHREHASHED_SLOT - FIRST_SPECIAL_SLOT] = LUAU_HASH_REHASHED;
+    all[LARGEBLOCKS_SLOT - FIRST_SPECIAL_SLOT] = LUAU_LARGE_BLOCK;
+    all[BUFFRESH_SLOT - FIRST_SPECIAL_SLOT] = LUAU_BUFFER_FRESH_BYTE;
+    all[BUFBIGCOPY_SLOT - FIRST_SPECIAL_SLOT] = LUAU_BUFFER_BIG_COPY_BYTE;
+    all[LARGEBUFFER_SLOT - FIRST_SPECIAL_SLOT] = LUAU_LARGE_BUFFER;
+    all[BUFDRAMCOPY_SLOT - FIRST_SPECIAL_SLOT] = LUAU_BUFFER_DRAM_COPY_BYTE;
+    all[SCRIPT_ERRORS_SLOT - FIRST_SPECIAL_SLOT] = SCRIPT_ERROR * 1e9;
+    let mut out = [0.0f64; 24];
+    let mut i = 0;
+    while i < 24 {
+        out[i] = all[i];
+        i += 1;
+    }
+    out
+};
+
+/// Prices for the 20 nonzero scalar `u64` fields + `hostops[254..256]` (padded to 24 lanes).
+const EXTRA_SCALAR_PRICES: [f64; 24] = [
+    LUAU_OBJECT,
+    LUAU_STORED,
+    LUAU_CCALL,
+    LUAU_HOSTCALL,
+    VECTOR_MAGNITUDE,
+    VECTOR_UNIT,
+    LUAU_SLOW_IMPORT,
+    LUAU_NUMBER_STRING,
+    LUAU_NEW_STRING,
+    LUAU_SORT_COMPARE,
+    LUAU_SORT_CALL,
+    LUAU_CREATE_ITEM,
+    LUAU_CLONE_ITEM,
+    LUAU_CONCAT_ITEM,
+    LUAU_SPLIT_PART,
+    LUAU_FORMAT,
+    LUAU_COLD_TABLE,
+    LUAU_COLD_CLOSURE,
+    LUAU_COLD_PROTO,
+    LUAU_COLD_CODE,
+    LUAU_COLD_HOSTFUNC,
+    LUAU_COLD_CFUNC,
+    0.0,
+    0.0,
+];
+
+const _: () = assert!(LUAU_REHASHED == 0.0 && VECTOR_METHOD == 0.0);
+
+#[inline(always)]
+fn extra_scalars(c: &VmCounters) -> [u64; 24] {
+    [
+        c.objects,
+        c.stored,
+        c.ccalls,
+        c.hostcalls,
+        c.vectormagnitudes,
+        c.vectorunits,
+        c.slowimports,
+        c.numtostr,
+        c.newstrings,
+        c.sortcompares,
+        c.sortcalls,
+        c.createitems,
+        c.cloneitems,
+        c.concatitems,
+        c.splitparts,
+        c.formats,
+        c.coldtables,
+        c.coldclosures,
+        c.coldprotos,
+        c.coldcode,
+        c.hostops[COLD_HOSTFUNCS_SLOT],
+        c.hostops[COLD_CFUNCS_SLOT],
+        0,
+        0,
+    ]
+}
+
+#[inline]
+fn dot_8lane_scalar(counts: &[u64], prices: &[f64]) -> f64 {
+    let mut s = [0.0f64; 8];
+    let mut i = 0usize;
+    let len = counts.len();
+    while i < len {
+        s[0] += counts[i] as f64 * prices[i];
+        s[1] += counts[i + 1] as f64 * prices[i + 1];
+        s[2] += counts[i + 2] as f64 * prices[i + 2];
+        s[3] += counts[i + 3] as f64 * prices[i + 3];
+        s[4] += counts[i + 4] as f64 * prices[i + 4];
+        s[5] += counts[i + 5] as f64 * prices[i + 5];
+        s[6] += counts[i + 6] as f64 * prices[i + 6];
+        s[7] += counts[i + 7] as f64 * prices[i + 7];
+        i += 8;
+    }
+    ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]))
+}
+
+#[inline]
+fn luau_scalar(c: &VmCounters) -> f64 {
+    let extras = extra_scalars(c);
+    let mut s = [0.0f64; 8];
+    let mut acc = |counts: &[u64], prices: &[f64]| {
+        let mut i = 0usize;
+        let len = counts.len();
+        while i < len {
+            s[0] += counts[i] as f64 * prices[i];
+            s[1] += counts[i + 1] as f64 * prices[i + 1];
+            s[2] += counts[i + 2] as f64 * prices[i + 2];
+            s[3] += counts[i + 3] as f64 * prices[i + 3];
+            s[4] += counts[i + 4] as f64 * prices[i + 4];
+            s[5] += counts[i + 5] as f64 * prices[i + 5];
+            s[6] += counts[i + 6] as f64 * prices[i + 6];
+            s[7] += counts[i + 7] as f64 * prices[i + 7];
+            i += 8;
+        }
+    };
+    acc(&c.ops[..ACTIVE_OP_SLOTS], &INTERPRETED_OPS[..ACTIVE_OP_SLOTS]);
+    acc(&c.hostops[FIRST_SPECIAL_SLOT..FIRST_SPECIAL_SLOT + 24], &SPECIAL_HOSTOP_24_PRICES);
+    acc(&extras, &EXTRA_SCALAR_PRICES);
+    let mut total = ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]));
+    if any_nonzero(&c.ops[ACTIVE_OP_SLOTS..]) {
+        for (&count, &price) in c.ops[ACTIVE_OP_SLOTS..].iter().zip(INTERPRETED_OPS[ACTIVE_OP_SLOTS..].iter()) {
+            total += count as f64 * price;
+        }
+    }
+    if any_nonzero(&c.nativeops) {
+        total += dot_8lane_scalar(&c.nativeops[..ACTIVE_OP_SLOTS], &NATIVE_OPS[..ACTIVE_OP_SLOTS]);
+        if any_nonzero(&c.nativeops[ACTIVE_OP_SLOTS..]) {
+            for (&count, &price) in c.nativeops[ACTIVE_OP_SLOTS..].iter().zip(NATIVE_OPS[ACTIVE_OP_SLOTS..].iter()) {
+                total += count as f64 * price;
+            }
+        }
+    }
+    1e-9 * (total + c.hostnanos as f64)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn luau_avx2(c: &VmCounters) -> f64 {
+    use std::arch::x86_64::*;
+    const MAGIC_BITS: i64 = 0x4330_0000_0000_0000u64 as i64;
+    const HIGH_MASK: i64 = 0xFFF0_0000_0000_0000u64 as i64;
+    let magic_i = _mm256_set1_epi64x(MAGIC_BITS);
+    let magic_f = _mm256_castsi256_pd(magic_i);
+    let high_mask = _mm256_set1_epi64x(HIGH_MASK);
+    let mut or0 = _mm256_setzero_si256();
+    let mut or1 = _mm256_setzero_si256();
+    let mut acc0 = _mm256_setzero_pd();
+    let mut acc1 = _mm256_setzero_pd();
+
+    macro_rules! dot_block {
+        ($cptr:expr, $pptr:expr, $len:expr) => {{
+            let cp = $cptr;
+            let pp = $pptr;
+            let mut i = 0usize;
+            while i < $len {
+                let v0 = _mm256_loadu_si256(cp.add(i) as *const __m256i);
+                let v1 = _mm256_loadu_si256(cp.add(i + 4) as *const __m256i);
+                or0 = _mm256_or_si256(or0, v0);
+                or1 = _mm256_or_si256(or1, v1);
+                let f0 = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(v0, magic_i)), magic_f);
+                let f1 = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(v1, magic_i)), magic_f);
+                let p0 = _mm256_loadu_pd(pp.add(i));
+                let p1 = _mm256_loadu_pd(pp.add(i + 4));
+                acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(f0, p0));
+                acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(f1, p1));
+                i += 8;
+            }
+        }};
+    }
+
+    let extras = extra_scalars(c);
+    unsafe {
+        dot_block!(c.ops.as_ptr(), INTERPRETED_OPS.as_ptr(), ACTIVE_OP_SLOTS);
+        dot_block!(c.hostops.as_ptr().add(FIRST_SPECIAL_SLOT), SPECIAL_HOSTOP_24_PRICES.as_ptr(), 24);
+        dot_block!(extras.as_ptr(), EXTRA_SCALAR_PRICES.as_ptr(), 24);
+
+        let or_all = _mm256_or_si256(or0, or1);
+        if _mm256_testz_si256(or_all, high_mask) == 0 {
+            return luau_scalar(c);
+        }
+        let sum4 = _mm256_add_pd(acc0, acc1);
+        let mut s = [0.0f64; 4];
+        _mm256_storeu_pd(s.as_mut_ptr(), sum4);
+        let mut total = (s[0] + s[2]) + (s[1] + s[3]);
+
+        // Check ops[96..256] (160 u64s = 10 * 16)
+        let mut t0 = _mm256_setzero_si256();
+        let mut t1 = _mm256_setzero_si256();
+        let mut t2 = _mm256_setzero_si256();
+        let mut t3 = _mm256_setzero_si256();
+        let optr = c.ops.as_ptr().add(ACTIVE_OP_SLOTS);
+        let mut i = 0usize;
+        while i < 256 - ACTIVE_OP_SLOTS {
+            t0 = _mm256_or_si256(t0, _mm256_loadu_si256(optr.add(i) as *const __m256i));
+            t1 = _mm256_or_si256(t1, _mm256_loadu_si256(optr.add(i + 4) as *const __m256i));
+            t2 = _mm256_or_si256(t2, _mm256_loadu_si256(optr.add(i + 8) as *const __m256i));
+            t3 = _mm256_or_si256(t3, _mm256_loadu_si256(optr.add(i + 12) as *const __m256i));
+            i += 16;
+        }
+        let tail_or = _mm256_or_si256(_mm256_or_si256(t0, t1), _mm256_or_si256(t2, t3));
+        if _mm256_testz_si256(tail_or, tail_or) == 0 {
+            for (&count, &price) in c.ops[ACTIVE_OP_SLOTS..].iter().zip(INTERPRETED_OPS[ACTIVE_OP_SLOTS..].iter()) {
+                total += count as f64 * price;
+            }
+        }
+
+        // Check nativeops[0..256] (256 u64s = 16 * 16)
+        let mut n0 = _mm256_setzero_si256();
+        let mut n1 = _mm256_setzero_si256();
+        let mut n2 = _mm256_setzero_si256();
+        let mut n3 = _mm256_setzero_si256();
+        let nptr = c.nativeops.as_ptr();
+        let mut j = 0usize;
+        while j < 256 {
+            n0 = _mm256_or_si256(n0, _mm256_loadu_si256(nptr.add(j) as *const __m256i));
+            n1 = _mm256_or_si256(n1, _mm256_loadu_si256(nptr.add(j + 4) as *const __m256i));
+            n2 = _mm256_or_si256(n2, _mm256_loadu_si256(nptr.add(j + 8) as *const __m256i));
+            n3 = _mm256_or_si256(n3, _mm256_loadu_si256(nptr.add(j + 12) as *const __m256i));
+            j += 16;
+        }
+        let nat_or = _mm256_or_si256(_mm256_or_si256(n0, n1), _mm256_or_si256(n2, n3));
+        if _mm256_testz_si256(nat_or, nat_or) == 0 {
+            let mut nacc0 = _mm256_setzero_pd();
+            let mut nacc1 = _mm256_setzero_pd();
+            let mut nor0 = _mm256_setzero_si256();
+            let mut nor1 = _mm256_setzero_si256();
+            let npptr = NATIVE_OPS.as_ptr();
+            let mut k = 0usize;
+            while k < ACTIVE_OP_SLOTS {
+                let v0 = _mm256_loadu_si256(nptr.add(k) as *const __m256i);
+                let v1 = _mm256_loadu_si256(nptr.add(k + 4) as *const __m256i);
+                nor0 = _mm256_or_si256(nor0, v0);
+                nor1 = _mm256_or_si256(nor1, v1);
+                let f0 = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(v0, magic_i)), magic_f);
+                let f1 = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(v1, magic_i)), magic_f);
+                let p0 = _mm256_loadu_pd(npptr.add(k));
+                let p1 = _mm256_loadu_pd(npptr.add(k + 4));
+                nacc0 = _mm256_add_pd(nacc0, _mm256_mul_pd(f0, p0));
+                nacc1 = _mm256_add_pd(nacc1, _mm256_mul_pd(f1, p1));
+                k += 8;
+            }
+            let nor = _mm256_or_si256(nor0, nor1);
+            if _mm256_testz_si256(nor, high_mask) != 0 {
+                let nsum4 = _mm256_add_pd(nacc0, nacc1);
+                let mut ns = [0.0f64; 4];
+                _mm256_storeu_pd(ns.as_mut_ptr(), nsum4);
+                total += (ns[0] + ns[2]) + (ns[1] + ns[3]);
+            } else {
+                total += dot_8lane_scalar(&c.nativeops[..ACTIVE_OP_SLOTS], &NATIVE_OPS[..ACTIVE_OP_SLOTS]);
+            }
+            if any_nonzero_avx2(&c.nativeops[ACTIVE_OP_SLOTS..]) {
+                for (&count, &price) in c.nativeops[ACTIVE_OP_SLOTS..].iter().zip(NATIVE_OPS[ACTIVE_OP_SLOTS..].iter()) {
+                    total += count as f64 * price;
+                }
+            }
+        }
+
+        1e-9 * (total + c.hostnanos as f64)
+    }
+}
+
 /// The seconds scripts' own Luau work so far cost: each instruction by its kind ([`INTERPRETED_OPS`], and [`NATIVE_OPS`] for a
 /// `--!native` module's, which a client compiles to machine code and runs 0.8-7.8x faster), the objects and table storage it makes,
 /// the C and engine functions it calls, the imports it looks up ([`LUAU_SLOW_IMPORT`]) and the library's own loops (sorting, string
 /// making, formatting: [`LUAU_NUMBER_STRING`] and below), which no instruction count sees. Linear in the counts (the profiler books
 /// them count by count: profiler/vm.rs `prices`).
+#[inline]
 pub fn luau(c: &VmCounters) -> f64 {
-    let interpreted: f64 = sum_op_prices(&c.ops, &INTERPRETED_OPS);
-    let native: f64 = if c.nativeops.iter().fold(0u64, |acc, &v| acc | v) != 0 {
-        sum_op_prices(&c.nativeops, &NATIVE_OPS)
-    } else {
-        0.0
-    };
-    1e-9 * (interpreted
-        + native
-        + c.objects as f64 * LUAU_OBJECT
-        + c.stored as f64 * LUAU_STORED
-        + c.rehashed as f64 * LUAU_REHASHED
-        + c.ccalls as f64 * LUAU_CCALL
-        + c.hostcalls as f64 * LUAU_HOSTCALL
-        + c.hostnanos as f64
-        + c.vectormagnitudes as f64 * VECTOR_MAGNITUDE
-        + c.vectorunits as f64 * VECTOR_UNIT
-        + c.vectormethods as f64 * VECTOR_METHOD
-        + c.slowimports as f64 * LUAU_SLOW_IMPORT
-        + c.numtostr as f64 * LUAU_NUMBER_STRING
-        + c.newstrings as f64 * LUAU_NEW_STRING
-        + c.sortcompares as f64 * LUAU_SORT_COMPARE
-        + c.sortcalls as f64 * LUAU_SORT_CALL
-        + c.createitems as f64 * LUAU_CREATE_ITEM
-        + c.cloneitems as f64 * LUAU_CLONE_ITEM
-        + c.concatitems as f64 * LUAU_CONCAT_ITEM
-        + c.splitparts as f64 * LUAU_SPLIT_PART
-        + c.formats as f64 * LUAU_FORMAT
-        + c.coldtables as f64 * LUAU_COLD_TABLE
-        + c.coldclosures as f64 * LUAU_COLD_CLOSURE
-        + c.coldprotos as f64 * LUAU_COLD_PROTO
-        + c.coldcode as f64 * LUAU_COLD_CODE
-        + c.hostops[COLD_CFUNCS_SLOT] as f64 * LUAU_COLD_CFUNC
-        + c.hostops[COLD_HOSTFUNCS_SLOT] as f64 * LUAU_COLD_HOSTFUNC
-        + c.hostops[RARE_PROTOS_SLOT] as f64 * LUAU_RARE_PROTO
-        + c.hostops[SCANNED_SLOT] as f64 * LUAU_SCANNED
-        + c.hostops[MOVED_SLOT] as f64 * LUAU_MOVED
-        + c.hostops[STRBYTES_SLOT] as f64 * LUAU_STRING_BYTE
-        + c.hostops[STRSCANNED_SLOT] as f64 * LUAU_STRING_SCANNED
-        + c.hostops[MATCHSTEPS_SLOT] as f64 * LUAU_MATCH_STEP
-        + c.hostops[BUFBYTES_SLOT] as f64 * LUAU_BUFFER_BYTE
-        + c.hostops[ALLOCBYTES_SLOT] as f64 * LUAU_ALLOCATED_BYTE
-        + c.hostops[GCOBJECTS_SLOT] as f64 * LUAU_COLLECTOR_OBJECT
-        + c.hostops[LIBOBJECTS_SLOT] as f64 * LUAU_LIBRARY_OBJECT
-        + c.hostops[CASEBYTES_SLOT] as f64 * LUAU_CASE_BYTE
-        + c.hostops[UTF8BYTES_SLOT] as f64 * LUAU_UTF8_BYTE
-        + c.hostops[UTF8CHARS_SLOT] as f64 * LUAU_UTF8_CHAR
-        + c.hostops[STRCHARS_SLOT] as f64 * LUAU_STRING_CHAR
-        + c.hostops[BYTEVALUES_SLOT] as f64 * LUAU_BYTE_VALUE
-        + c.hostops[BUFFERS_SLOT] as f64 * LUAU_BUFFER
-        + c.hostops[MATCHCLASSES_SLOT] as f64 * LUAU_MATCH_CLASS
-        + c.hostops[HASHREHASHED_SLOT] as f64 * LUAU_HASH_REHASHED
-        + c.hostops[LARGEBLOCKS_SLOT] as f64 * LUAU_LARGE_BLOCK
-        + c.hostops[BUFFRESH_SLOT] as f64 * LUAU_BUFFER_FRESH_BYTE
-        + c.hostops[BUFBIGCOPY_SLOT] as f64 * LUAU_BUFFER_BIG_COPY_BYTE
-        + c.hostops[LARGEBUFFER_SLOT] as f64 * LUAU_LARGE_BUFFER
-        + c.hostops[BUFDRAMCOPY_SLOT] as f64 * LUAU_BUFFER_DRAM_COPY_BYTE
-        + c.hostops[SCRIPT_ERRORS_SLOT] as f64 * (SCRIPT_ERROR * 1e9))
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        return unsafe { luau_avx2(c) };
+    }
+    luau_scalar(c)
 }
 
 /// The collector's charge so far on the work clock (seconds at desktop prices): the objects the scripts' work allocated at
