@@ -241,12 +241,14 @@ fn parent(key: Key) -> (Key, u8) {
     ([key[0] >> 1, key[1] >> 1, key[2] >> 1], ((key[0] & 1) | ((key[1] & 1) << 1) | ((key[2] & 1) << 2)) as u8)
 }
 
+#[inline(always)]
 fn child(key: Key, m: u8) -> Key {
     [2 * key[0] + i32::from(m & 1), 2 * key[1] + i32::from((m >> 1) & 1), 2 * key[2] + i32::from((m >> 2) & 1)]
 }
 
+#[inline(always)]
 fn within(key: Key, (lo, hi): (Key, Key)) -> bool {
-    (0..3).all(|axis| lo[axis] <= key[axis] && key[axis] <= hi[axis])
+    lo[0] <= key[0] && key[0] <= hi[0] && lo[1] <= key[1] && key[1] <= hi[1] && lo[2] <= key[2] && key[2] <= hi[2]
 }
 
 fn count((lo, hi): (Key, Key)) -> u64 {
@@ -285,7 +287,6 @@ pub struct Grid {
     walk: u32,
     stack: Vec<(u8, Key)>,
     roots: Vec<Key>,
-    passed: Vec<Passed>,
 }
 
 impl Grid {
@@ -526,12 +527,13 @@ impl Grid {
                 }
                 let below = ranges[level as usize - 1];
                 // (children pushed last first, so they come off the stack in Morton order)
-                for m in (0..8u8).rev() {
-                    if node.children & (1 << m) != 0 {
-                        let next = child(key, m);
-                        if within(next, below) {
-                            stack.push((level - 1, next));
-                        }
+                let mut mask = node.children;
+                while mask != 0 {
+                    let m = 7 - mask.leading_zeros() as u8;
+                    mask &= !(1 << m);
+                    let next = child(key, m);
+                    if within(next, below) {
+                        stack.push((level - 1, next));
                     }
                 }
             }
@@ -561,8 +563,8 @@ impl Grid {
 
     /// The ray walk along the segment from `origin` along `direction` in `frame`: the cells holding parts it passes, level 0
     /// first and up to the top, on each level in the order it enters them, into `passed`; and each part of them once, a cell's
-    /// anchored list first, into `out` with the index of the first cell of `passed` that holds it.
-    pub fn walk_ray(&mut self, origin: Vec3, direction: Vec3, frame: u64, entries: usize, passed: &mut Vec<Passed>, out: &mut Vec<(u32, u32)>) {
+    /// anchored list first, passed to `emit` with the index of the first cell of `passed` that holds it.
+    pub fn walk_ray_visit(&mut self, origin: Vec3, direction: Vec3, frame: u64, entries: usize, passed: &mut Vec<Passed>, mut emit: impl FnMut(u32, u32)) {
         passed.clear();
         let top = self.top(frame);
         let walk = self.begin(entries);
@@ -572,8 +574,6 @@ impl Grid {
         // the level-7 nodes the segment meets: cell by cell over its box when few, else every node of the level
         let level = (LEVELS - 1) as u8;
         let range = cells(lo - Vec3::splat(1e-3), hi + Vec3::splat(1e-3), level, false);
-        let mut found = std::mem::take(&mut self.passed);
-        found.clear();
         let mut stack = std::mem::take(&mut self.stack);
         stack.clear();
         let map = &self.levels[level as usize];
@@ -595,32 +595,37 @@ impl Grid {
             let Some(enter) = segment_enters(o, d, level, key) else { continue };
             let Some(node) = self.levels[level as usize].get(&key) else { continue };
             if node.holds_parts() && level <= top {
-                found.push(Passed { level, enter, key });
+                passed.push(Passed { level, enter, key });
             }
             if level > 0 {
-                for m in 0..8u8 {
-                    if node.children & (1 << m) != 0 {
-                        stack.push((level - 1, child(key, m)));
-                    }
+                let mut mask = node.children;
+                while mask != 0 {
+                    let m = mask.trailing_zeros() as u8;
+                    mask &= mask - 1;
+                    stack.push((level - 1, child(key, m)));
                 }
             }
         }
         self.stack = stack;
-        found.sort_by(compare_passed);
-        for (index, cell) in found.iter().enumerate() {
+        passed.sort_unstable_by(compare_passed);
+        for (index, cell) in passed.iter().enumerate() {
             let node = &self.levels[cell.level as usize][&cell.key];
             for list in [ANCHORED, UNANCHORED] {
                 for &entry in &node.lists[list as usize] {
                     let mark = &mut self.seen[entry as usize];
                     if *mark != walk {
                         *mark = walk;
-                        out.push((entry, index as u32));
+                        emit(entry, index as u32);
                     }
                 }
             }
         }
-        passed.extend_from_slice(&found);
-        self.passed = found;
+    }
+
+    /// [`Self::walk_ray_visit`] collecting `(entry, cell_index)` pairs into `out`.
+    #[cfg(test)]
+    pub fn walk_ray(&mut self, origin: Vec3, direction: Vec3, frame: u64, entries: usize, passed: &mut Vec<Passed>, out: &mut Vec<(u32, u32)>) {
+        self.walk_ray_visit(origin, direction, frame, entries, passed, |entry, cell| out.push((entry, cell)));
     }
 
     /// Whether every node is linked from its parent, every parent's mask names exactly its children, no node is empty, and the
@@ -771,6 +776,7 @@ fn compare_passed(a: &Passed, b: &Passed) -> std::cmp::Ordering {
 
 /// Where the segment from `o` along `d` enters the cell `key` of `level` (a fraction of the segment, 0 when it starts inside),
 /// or None when it misses it; the cell grown by a thousandth of a stud, so a segment along a cell's face is in it.
+#[inline(always)]
 fn segment_enters(o: glam::DVec3, d: glam::DVec3, level: u8, key: Key) -> Option<f64> {
     let s = cell_size(u32::from(level));
     let (mut enter, mut exit) = (0.0f64, 1.0f64);

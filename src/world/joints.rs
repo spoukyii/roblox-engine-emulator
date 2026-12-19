@@ -4040,8 +4040,7 @@ fn settle_with_skip(
             continue;
         }
         let target = root * relative[index];
-        let current = cframe_of(&placing, setup, node.part);
-        if tolerant && settled(&current, &target) {
+        if tolerant && settled(&cframe_of(&placing, setup, node.part), &target) {
             continue;
         }
         if skip_place_memo {
