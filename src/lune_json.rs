@@ -181,7 +181,7 @@ unsafe fn write_lua_json(
                 let n = ffi::lua_tonumber(state, idx);
                 if !n.is_finite() {
                     out.extend_from_slice(b"null");
-                } else if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) && n.to_bits() != (-0.0f64).to_bits() {
+                } else if n.fract() == 0.0 && n >= (i64::MIN as f64) && n < (i64::MAX as f64) && n.to_bits() != (-0.0f64).to_bits() {
                     write_i64(out, n as i64);
                 } else {
                     let num = Number::from_f64(n).ok_or_else(|| "serde.encode: invalid float".to_string())?;
@@ -261,7 +261,7 @@ unsafe fn write_lua_json(
                         }
                         ffi::LUA_TNUMBER => {
                             let n = ffi::lua_tonumber(state, -2);
-                            if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) && n.to_bits() != (-0.0f64).to_bits() {
+                            if n.fract() == 0.0 && n >= (i64::MIN as f64) && n < (i64::MAX as f64) && n.to_bits() != (-0.0f64).to_bits() {
                                 (n as i64).to_string()
                             } else {
                                 n.to_string()
@@ -888,5 +888,27 @@ mod tests {
         assert_eq!(decode(&encoded_compact).unwrap(), decode(&encoded_pretty).unwrap());
         assert!(decode_to_lua(&lua, "{bad}").is_err());
         assert!(decode_to_lua(&lua, "123 trailing").is_err());
+    }
+
+    #[test]
+    fn encode_i64_boundary_keys_and_values() {
+        let lua = Lua::new();
+        let val: LuaValue = lua.load(r#"return { [2^63] = "a" }"#).eval().unwrap();
+        let encoded = encode_from_lua(&lua, &val, false).unwrap();
+        let expected_key = (9223372036854775808.0_f64).to_string();
+        assert_eq!(encoded, format!(r#"{{"{expected_key}":"a"}}"#));
+        assert!(!encoded.contains("9223372036854775807"), "must not saturate 2^63 to i64::MAX: {encoded}");
+
+        // Value path must also avoid saturating 2^63 to i64::MAX.
+        let val_num: LuaValue = lua.load("return { v = 2^63 }").eval().unwrap();
+        let encoded_num = encode_from_lua(&lua, &val_num, false).unwrap();
+        assert!(!encoded_num.contains("9223372036854775807"), "value must not saturate 2^63: {encoded_num}");
+        let decoded = decode(&encoded_num).unwrap();
+        assert_eq!(decoded["v"].as_f64(), Some(9223372036854775808.0_f64));
+
+        // Exact i64 boundaries below 2^63 (i64::MIN and 2^63 - 1024) still format as integers.
+        let exact_keys: LuaValue = lua.load(r#"return { [-2^63] = "min", [2^63 - 1024] = "max" }"#).eval().unwrap();
+        let encoded_exact = encode_from_lua(&lua, &exact_keys, false).unwrap();
+        assert_eq!(encoded_exact, r#"{"-9223372036854775808":"min","9223372036854774784":"max"}"#);
     }
 }

@@ -918,7 +918,7 @@ fn install_typeof(lua: &Lua) -> LuaResult<()> {
     Ok(())
 }
 
-fn install_native_vector3(lua: &Lua, roblox: &LuaTable) -> LuaResult<()> {
+fn install_native_vector_metatable(lua: &Lua) -> LuaResult<()> {
     let methods = crate::lua::vector_methods::methods(lua)?;
 
     let fuzzy_eq = crate::lua::lua_fn(lua, |lua, args: LuaMultiValue| {
@@ -1003,7 +1003,10 @@ fn install_native_vector3(lua: &Lua, roblox: &LuaTable) -> LuaResult<()> {
     vec_mt.raw_set("__metatable", "The metatable is locked")?;
     vec_mt.raw_set("__type", "Vector3")?;
     lua.set_type_metatable::<mlua::Vector>(Some(vec_mt));
+    Ok(())
+}
 
+fn install_native_vector3(lua: &Lua, roblox: &LuaTable) -> LuaResult<()> {
     let vector_lib: LuaTable = lua.globals().get("vector")?;
     let v3 = lua.create_table()?;
     v3.raw_set(
@@ -2763,6 +2766,7 @@ fn run_one(
 
     let setup_result: LuaResult<()> = (|| {
         install_typeof(&lua)?;
+        install_native_vector_metatable(&lua)?;
         let globals = lua.globals();
 
         // Clear safeenv on any environment returned by getfenv(fn) so post-load monkey-patching
@@ -3245,5 +3249,32 @@ print("COMPAT_OK")
         assert!(!cache.disabled.load(Ordering::Acquire), "outside-repo write must not disable cache");
         cache.invalidate_if_repo_path("tools/some_file.luau");
         assert!(cache.disabled.load(Ordering::Acquire), "in-repo write must disable cache");
+    }
+
+    #[test]
+    fn lune_runner_native_vector_without_roblox_require() {
+        let dir = std::env::temp_dir().join(format!("ree-lune-vec-noroblox-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let script = dir.join("vec_only.luau");
+        fs::write(
+            &script,
+            r#"
+local v = vector.create(1, 2, 3)
+assert(type(v) == "vector", "native vector expected")
+assert(typeof(v) == "Vector3", `typeof expected Vector3, got {typeof(v)}`)
+assert(math.abs(v.Magnitude - math.sqrt(14)) < 1e-5, `unexpected Magnitude: {v.Magnitude}`)
+local u = vector.create(3, 4, 0)
+assert(u.Magnitude == 5, `expected 5, got {u.Magnitude}`)
+assert(v:Dot(u) == 11, "Dot")
+assert(v:FuzzyEq(vector.create(1, 2, 3)), "FuzzyEq")
+assert(u:Lerp(vector.create(5, 6, 2), 0.5) == vector.create(4, 5, 1), "Lerp")
+print("VEC_OK")
+"#,
+        )
+        .unwrap();
+        let out = run_one(&script.to_string_lossy(), Vec::new(), true, false, None);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(out.code, 0, "stderr/stdout: {}", out.output);
+        assert_eq!(out.output.trim(), "VEC_OK");
     }
 }

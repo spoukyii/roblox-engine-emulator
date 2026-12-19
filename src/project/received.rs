@@ -34,7 +34,7 @@ use rustc_hash::FxHashMap;
 type Rot = [[f32; 3]; 3];
 
 /// What a property of an instance is, for its load
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Part,
     Joint,
@@ -108,7 +108,7 @@ fn fast_kind(class: &str) -> Option<Kind> {
         "Part" | "MeshPart" | "WedgePart" | "CornerWedgePart" | "TrussPart" | "UnionOperation"
         | "NegateOperation" | "IntersectOperation" | "SpawnLocation" | "Seat" | "VehicleSeat"
         | "SkateboardPlatform" | "FlagStand" | "Terrain" | "BasePart" => Kind::Part,
-        "Model" | "WorldModel" | "Actor" | "Status" | "Workspace" => Kind::Model,
+        "Model" | "WorldModel" | "Actor" | "Status" | "Workspace" | "Tool" => Kind::Model,
         "Attachment" | "Bone" => Kind::Attachment,
         "Weld" | "Motor6D" | "Motor" | "Snap" | "Glue" | "ManualWeld" | "ManualGlue" | "Rotate"
         | "RotateP" | "RotateV" | "VelocityMotor" | "JointInstance" => Kind::Joint,
@@ -125,7 +125,7 @@ fn fast_kind(class: &str) -> Option<Kind> {
         | "AlignOrientation" | "LinearVelocity" | "AngularVelocity" | "VectorForce"
         | "ParticleEmitter" | "Beam" | "Trail" | "Highlight" | "Humanoid" | "Animator"
         | "Animation" | "AnimationController" | "ProximityPrompt" | "ClickDetector"
-        | "Tool" | "Accessory" | "Shirt" | "Pants" | "BodyColors" | "CharacterMesh"
+        | "Accessory" | "Shirt" | "Pants" | "BodyColors" | "CharacterMesh"
         | "Sky" | "Atmosphere" | "BloomEffect" | "ColorCorrectionEffect" | "SunRaysEffect"
         | "Camera" | "Lighting" | "ReplicatedStorage" | "ServerScriptService"
         | "ServerStorage" | "StarterGui" | "StarterPack" | "StarterPlayer"
@@ -482,5 +482,67 @@ mod tests {
         assert_ne!(rows(read(part, "CFrame")), stored, "orthonormalized and sent");
         assert_eq!(read(motor, "C1"), aligned);
         assert_eq!(read(camera, "CFrame"), skewed, "not a received rotation");
+    }
+
+    #[test]
+    fn fast_kind_matches_reflection_database() {
+        let db = rbx_reflection_database::get().expect("reflection database");
+        // Every class in fast_kind must agree with reflection-database `kind_of`.
+        const FAST_CLASSES: &[&str] = &[
+            "Part", "MeshPart", "WedgePart", "CornerWedgePart", "TrussPart", "UnionOperation",
+            "NegateOperation", "IntersectOperation", "SpawnLocation", "Seat", "VehicleSeat",
+            "SkateboardPlatform", "FlagStand", "Terrain", "BasePart",
+            "Model", "WorldModel", "Actor", "Status", "Workspace", "Tool",
+            "Attachment", "Bone",
+            "Weld", "Motor6D", "Motor", "Snap", "Glue", "ManualWeld", "ManualGlue", "Rotate",
+            "RotateP", "RotateV", "VelocityMotor", "JointInstance",
+            "Folder", "Script", "LocalScript", "ModuleScript", "RemoteEvent", "RemoteFunction",
+            "UnreliableRemoteEvent", "BindableEvent", "BindableFunction", "Configuration",
+            "IntValue", "NumberValue", "StringValue", "BoolValue", "ObjectValue",
+            "CFrameValue", "Vector3Value", "Color3Value", "Sound", "PointLight", "SpotLight",
+            "SurfaceLight", "Decal", "Texture", "SpecialMesh", "BlockMesh", "CylinderMesh",
+            "SurfaceGui", "BillboardGui", "ScreenGui", "Frame", "ScrollingFrame",
+            "TextLabel", "TextButton", "TextBox", "ImageLabel", "ImageButton",
+            "ViewportFrame", "CanvasGroup", "UIListLayout", "UIGridLayout", "UIPageLayout",
+            "UICorner", "UIStroke", "UIPadding", "UIScale", "UIGradient", "UIAspectRatioConstraint",
+            "UISizeConstraint", "WeldConstraint", "RigidConstraint", "AlignPosition",
+            "AlignOrientation", "LinearVelocity", "AngularVelocity", "VectorForce",
+            "ParticleEmitter", "Beam", "Trail", "Highlight", "Humanoid", "Animator",
+            "Animation", "AnimationController", "ProximityPrompt", "ClickDetector",
+            "Accessory", "Shirt", "Pants", "BodyColors", "CharacterMesh",
+            "Sky", "Atmosphere", "BloomEffect", "ColorCorrectionEffect", "SunRaysEffect",
+            "Camera", "Lighting", "ReplicatedStorage", "ServerScriptService",
+            "ServerStorage", "StarterGui", "StarterPack", "StarterPlayer",
+            "StarterPlayerScripts", "StarterCharacterScripts", "SoundService",
+            "MaterialService", "TextChatService",
+        ];
+        for &class in FAST_CLASSES {
+            let fast = fast_kind(class).unwrap_or_else(|| panic!("{class} missing from fast_kind"));
+            assert_eq!(fast, kind_of(Some(db), class), "fast_kind mismatch for {class}");
+        }
+        // Also check every class in the reflection database that fast_kind matches.
+        for class in db.classes.keys() {
+            if let Some(fast) = fast_kind(class.as_ref()) {
+                assert_eq!(fast, kind_of(Some(db), class.as_ref()), "fast_kind mismatch for db class {class}");
+            }
+        }
+        assert_eq!(fast_kind("Tool"), Some(Kind::Model));
+
+        // Tool.WorldPivotData must receive replication quantization like Model.WorldPivotData.
+        let stored = rot(&[0.98480225, 0.17364502, 0.0, -0.17364502, 0.98480225, 0.0, 0.0, 0.0, 1.0]);
+        let row = |r: [f32; 3]| dom::Vector3::new(r[0], r[1], r[2]);
+        let skewed = dom::CFrame::new(dom::Vector3::new(1.0, 2.0, 3.0), dom::Matrix3::new(row(stored[0]), row(stored[1]), row(stored[2])));
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let tool = dom.insert(root, InstanceBuilder::new("Tool").with_property("WorldPivotData", Variant::OptionalCFrame(Some(skewed))));
+        as_received(&mut dom);
+        let got = match dom.get_by_ref(tool).unwrap().properties.get(&ustr("WorldPivotData")) {
+            Some(Variant::OptionalCFrame(Some(cf))) => *cf,
+            other => panic!("Tool.WorldPivotData: {other:?}"),
+        };
+        let o = got.orientation;
+        let rows = [[o.x.x, o.x.y, o.x.z], [o.y.x, o.y.y, o.y.z], [o.z.x, o.z.y, o.z.z]];
+        assert_eq!(rows, received(stored, Load::Kept));
+        assert_ne!(rows, stored);
     }
 }

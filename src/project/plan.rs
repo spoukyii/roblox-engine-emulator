@@ -1682,10 +1682,14 @@ fn fill_direct(state: &mut State, reflection: &Reflection, plan: &ModelPlan, ind
     let mut props = Vec::with_capacity(own.len() + 1);
     let mut name_inserted = false;
     for &Prop { name, value } in own {
-        if !name_inserted && name >= NAME {
-            name_inserted = true;
-            if name > NAME {
-                props.push((NAME, Value::String(instance.name.clone())));
+        if !name_inserted {
+            match name.cmp(&NAME) {
+                std::cmp::Ordering::Greater => {
+                    name_inserted = true;
+                    props.push((NAME, Value::String(instance.name.clone())));
+                }
+                std::cmp::Ordering::Equal => name_inserted = true,
+                std::cmp::Ordering::Less => {}
             }
         }
         let value = if value & NODE_REF != 0 {
@@ -2191,10 +2195,14 @@ pub fn convert_instances(engine: &Engine, model: &WeakDom, roots: &[Ref], parent
         let mut name_inserted = false;
         let name_val = state.dom.at(id).name.clone();
         for (name, value) in own.drain(..) {
-            if !name_inserted && name >= NAME {
-                name_inserted = true;
-                if name > NAME {
-                    props.push((NAME, Value::String(name_val.clone())));
+            if !name_inserted {
+                match name.cmp(&NAME) {
+                    std::cmp::Ordering::Greater => {
+                        name_inserted = true;
+                        props.push((NAME, Value::String(name_val.clone())));
+                    }
+                    std::cmp::Ordering::Equal => name_inserted = true,
+                    std::cmp::Ordering::Less => {}
                 }
             }
             props.push((name, value));

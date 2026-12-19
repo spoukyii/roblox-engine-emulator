@@ -2748,12 +2748,15 @@ unsafe fn base_call(state: *mut ffi::lua_State, api: &Api, engine: &Engine, id: 
                     }
                     vec.into_boxed_slice()
                 };
-                let (parentless, lazy_pending) = {
+                let (parentless, lazy_pending, has_bundle_root) = {
                     let dom_state = engine.state.borrow();
                     let inst = dom_state.dom.at(id);
-                    (inst.parent.is_none(), inst.has(flags::LAZY_PENDING))
+                    let has_bundle_root = args.iter().any(|arg| {
+                        matches!(arg, Wire::Instance(target) if dom_state.dom.get(*target).is_some_and(|i| i.has(flags::BUNDLE_ROOT)))
+                    });
+                    (inst.parent.is_none(), inst.has(flags::LAZY_PENDING), has_bundle_root)
                 };
-                if lazy_pending {
+                if lazy_pending || has_bundle_root {
                     return Out::General;
                 }
                 if parentless {
@@ -3375,4 +3378,91 @@ pub(crate) unsafe fn stack_checked<R>(state: *mut mlua::ffi::lua_State, pushed: 
         assert_eq!(top, expected, "a Luau C-API helper left the stack at {top} slots, its contract says {expected}");
     }
     result
+}
+
+#[cfg(all(test, feature = "bundles"))]
+mod tests {
+    use super::*;
+    use crate::{Options, RunContext, loopback, mount::ProjectSpec};
+
+    /// `Base::FireServer` must bail to `Out::General` when any top-level instance argument carries
+    /// `flags::BUNDLE_ROOT`, so `reveal_arguments` reveals the placeholder before sending.
+    #[test]
+    fn fire_server_reveals_bundle_root_instance_argument() {
+        let options = Options { mode: "play".into(), run_context: RunContext::Loopback, local_player: true, ..Options::default() };
+        let client = loopback::start(&Engine::new, &options, &ProjectSpec::default(), loopback::Spec::default(), &|_, _| {}).unwrap();
+        loopback::join(&client.lua, &client.engine).unwrap();
+        let (server_lua, server_engine) = client.engine.peer_server().unwrap();
+
+        let rs_server = crate::services::get_service(&server_engine, server_engine.world().game, "ReplicatedStorage").unwrap();
+        let remote_class = server_engine.reflection.class_id("RemoteEvent").unwrap();
+        let folder_class = server_engine.reflection.class_id("Folder").unwrap();
+        let (remote_server, target_server) = {
+            let mut state = server_engine.state.borrow_mut();
+            let r = core::create_named(&mut state, &server_engine.reflection, remote_class, "Ping");
+            let f = core::create_named(&mut state, &server_engine.reflection, folder_class, "BundlePlaceholder");
+            (r, f)
+        };
+        linstance::set_parent(&server_engine, remote_server, Some(rs_server)).unwrap();
+        linstance::set_parent(&server_engine, target_server, Some(rs_server)).unwrap();
+
+        // Listen on server for OnServerEvent delivery.
+        let server_mod = {
+            let mut state = server_engine.state.borrow_mut();
+            core::create_named(&mut state, &server_engine.reflection, server_engine.reflection.class_id("ModuleScript").unwrap(), "Srv")
+        };
+        let srv_env = super::super::modules::environment(&server_lua, &server_engine, server_mod).unwrap();
+        let srv_g: mlua::Table = srv_env.get("_G").unwrap();
+        srv_env.set("Remote", instance_value(&server_lua, &server_engine, remote_server).unwrap()).unwrap();
+        srv_env.set("Expected", instance_value(&server_lua, &server_engine, target_server).unwrap()).unwrap();
+        server_lua
+            .load(r#"
+                _G.ReceivedMatch = false
+                Remote.OnServerEvent:Connect(function(_player, arg)
+                    if arg == Expected then
+                        _G.ReceivedMatch = true
+                    end
+                end)
+            "#)
+            .set_environment(srv_env)
+            .exec()
+            .unwrap();
+
+        for _ in 0..4 {
+            client.step(1.0 / 60.0).unwrap();
+        }
+        let endpoint = client.engine.loopback().unwrap();
+        let remote_client = endpoint.bridge.ids.borrow().to_client.get(remote_server).unwrap();
+        let target_client = endpoint.bridge.ids.borrow().to_client.get(target_server).unwrap();
+
+        // Prepare client script environment with both userdata handles, then mark target as BUNDLE_ROOT.
+        let client_mod = {
+            let mut state = client.engine.state.borrow_mut();
+            core::create_named(&mut state, &client.engine.reflection, client.engine.reflection.class_id("ModuleScript").unwrap(), "Cli")
+        };
+        let cli_env = super::super::modules::environment(&client.lua, &client.engine, client_mod).unwrap();
+        cli_env.set("Remote", instance_value(&client.lua, &client.engine, remote_client).unwrap()).unwrap();
+        cli_env.set("Placeholder", instance_value(&client.lua, &client.engine, target_client).unwrap()).unwrap();
+
+        client.engine.state.borrow_mut().dom.at_mut(target_client).set_flag(flags::BUNDLE_ROOT, true);
+        assert!(client.engine.state.borrow().dom.at(target_client).has(flags::BUNDLE_ROOT));
+
+        client
+            .lua
+            .load("Remote:FireServer(Placeholder)")
+            .set_environment(cli_env)
+            .exec()
+            .unwrap();
+
+        assert!(
+            !client.engine.state.borrow().dom.at(target_client).has(flags::BUNDLE_ROOT),
+            "FireServer must reveal top-level BUNDLE_ROOT instance arguments"
+        );
+
+        for _ in 0..4 {
+            client.step(1.0 / 60.0).unwrap();
+        }
+        let received: bool = srv_g.get("ReceivedMatch").unwrap();
+        assert!(received, "FireServer must still deliver the argument to OnServerEvent after revealing");
+    }
 }

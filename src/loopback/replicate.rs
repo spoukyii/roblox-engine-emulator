@@ -2725,7 +2725,10 @@ pub(super) fn apply_trees_owned_slice(client: &Rc<Engine>, endpoint: &Rc<Endpoin
             break;
         }
         let is_part = reflection.class(n.class).flags & crate::reflection::class_flags::BASE_PART != 0;
-        if is_part && state.dom.home(parent_copy).is_some_and(|home| home != workspace) {
+        if is_part
+            && ((state.dom.is_home(parent_copy) && parent_copy != workspace)
+                || state.dom.home(parent_copy).is_some_and(|home| home != workspace))
+        {
             // WorldModel-nested parts need `changed_levels` cost charging in lua::instance::set_parent.
             break;
         }
@@ -3095,4 +3098,104 @@ pub(super) fn apply_ref(lua: &Lua, client: &Rc<Engine>, endpoint: &Rc<Endpoint>,
         Msg::Event { .. } | Msg::Invoke { .. } | Msg::Return { .. } | Msg::Track(_) | Msg::Tool { .. } => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Options, RunContext, loopback, mount::ProjectSpec};
+
+    /// Replicating BaseParts directly under a WorldModel in ReplicatedStorage (or Workspace) must
+    /// bail out of `apply_trees_owned_slice` to `lua::instance::set_parent` so `changed_levels`
+    /// cost is charged on the client.
+    #[test]
+    fn basepart_replicated_directly_into_worldmodel_bails_to_set_parent() {
+        let options = Options { mode: "play".into(), run_context: RunContext::Loopback, local_player: true, ..Options::default() };
+        let client = loopback::start(&Engine::new, &options, &ProjectSpec::default(), loopback::Spec::default(), &|_, _| {}).unwrap();
+        loopback::join(&client.lua, &client.engine).unwrap();
+        let (server_lua, server_engine) = client.engine.peer_server().unwrap();
+        let _ = &server_lua;
+
+        let rs_server = crate::services::get_service(&server_engine, server_engine.world().game, "ReplicatedStorage").unwrap();
+        let ws_server = server_engine.world().workspace;
+        let world_model_class = server_engine.reflection.class_id("WorldModel").unwrap();
+        let folder_class = server_engine.reflection.class_id("Folder").unwrap();
+        let part_class = server_engine.reflection.class_id("Part").unwrap();
+
+        let (wm_rs, wm_ws, folder_rs) = {
+            let mut state = server_engine.state.borrow_mut();
+            let wm_rs = core::create_named(&mut state, &server_engine.reflection, world_model_class, "RepWorld");
+            let wm_ws = core::create_named(&mut state, &server_engine.reflection, world_model_class, "WsWorld");
+            let folder_rs = core::create_named(&mut state, &server_engine.reflection, folder_class, "RepFolder");
+            (wm_rs, wm_ws, folder_rs)
+        };
+        crate::lua::instance::set_parent(&server_engine, wm_rs, Some(rs_server)).unwrap();
+        crate::lua::instance::set_parent(&server_engine, wm_ws, Some(ws_server)).unwrap();
+        crate::lua::instance::set_parent(&server_engine, folder_rs, Some(rs_server)).unwrap();
+
+        // Step until containers replicate to client.
+        for _ in 0..4 {
+            client.step(1.0 / 60.0).unwrap();
+        }
+        let endpoint = client.engine.loopback().unwrap();
+        assert!(endpoint.bridge.ids.borrow().to_client.get(wm_rs).is_some(), "WorldModel under ReplicatedStorage replicated");
+        assert!(endpoint.bridge.ids.borrow().to_client.get(wm_ws).is_some(), "WorldModel under Workspace replicated");
+        assert!(endpoint.bridge.ids.borrow().to_client.get(folder_rs).is_some(), "Folder under ReplicatedStorage replicated");
+
+        let make_part_tree = |parent: InstanceId, id: InstanceId| Msg::Tree {
+            parent,
+            nodes: vec![Node {
+                id,
+                class: part_class,
+                parent: None,
+                props: Vec::new(),
+                attributes: Vec::new(),
+                tags: Vec::new(),
+                json: false,
+                source: None,
+                mesh: None,
+                studio: crate::dom::StudioNode::None,
+                studio_flags: 0,
+                waits: Vec::new(),
+            }],
+            groups: Box::default(),
+        };
+
+        // Direct unit check on `apply_trees_owned_slice`: must bail (return 0) for parts directly under WorldModel.
+        let mut msg_rs = [make_part_tree(wm_rs, InstanceId { index: 999_001, generation: 1 })];
+        assert_eq!(apply_trees_owned_slice(&client.engine, &endpoint, &mut msg_rs, 0), 0, "Part directly under ReplicatedStorage.WorldModel must bail");
+        let mut msg_ws = [make_part_tree(wm_ws, InstanceId { index: 999_002, generation: 1 })];
+        assert_eq!(apply_trees_owned_slice(&client.engine, &endpoint, &mut msg_ws, 0), 0, "Part directly under Workspace.WorldModel must bail");
+
+        // End-to-end loopback check: replicating parts directly into ReplicatedStorage.WorldModel charges changed_levels on client.
+        let work_before_folder = client.engine.state.borrow().sched.work_total();
+        for idx in 0..10 {
+            let part = {
+                let mut state = server_engine.state.borrow_mut();
+                core::create_named(&mut state, &server_engine.reflection, part_class, &format!("FolderPart{idx}"))
+            };
+            crate::lua::instance::set_parent(&server_engine, part, Some(folder_rs)).unwrap();
+        }
+        for _ in 0..3 {
+            client.step(1.0 / 60.0).unwrap();
+        }
+        let folder_work = client.engine.state.borrow().sched.work_total() - work_before_folder;
+
+        let work_before_wm = client.engine.state.borrow().sched.work_total();
+        for idx in 0..10 {
+            let part = {
+                let mut state = server_engine.state.borrow_mut();
+                core::create_named(&mut state, &server_engine.reflection, part_class, &format!("WmPart{idx}"))
+            };
+            crate::lua::instance::set_parent(&server_engine, part, Some(wm_rs)).unwrap();
+        }
+        for _ in 0..3 {
+            client.step(1.0 / 60.0).unwrap();
+        }
+        let wm_work = client.engine.state.borrow().sched.work_total() - work_before_wm;
+
+        let wm_rs_client = endpoint.bridge.ids.borrow().to_client.get(wm_rs).unwrap();
+        assert_eq!(client.engine.state.borrow().dom.children_of(wm_rs_client).len(), 10, "all 10 parts replicated into WorldModel");
+        assert!(wm_work > folder_work, "WorldModel-parented parts must charge changed_levels cost (wm={wm_work}, folder={folder_work})");
+    }
 }
