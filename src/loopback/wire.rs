@@ -63,6 +63,8 @@ pub enum Wire {
     /// A prelude proxy datatype (Faces, Axes, PathWaypoint, SecurityCapabilities) as its typeof and fields, which the receiver's
     /// prelude makes it again from (lua/prelude.luau `ProxyFields`, `ProxyFromFields`)
     Proxy { kind: Box<str>, fields: Box<[Wire]> },
+    /// A dense 1..=N array of numbers (8 bytes/element instead of 64 bytes/element for `Table`)
+    Numbers(Rc<[f64]>),
     Table(Rc<[(Key, Wire)]>),
 }
 
@@ -450,7 +452,7 @@ pub fn delivered(lua: &Lua, engine: &Engine, wire: Wire, map: &dyn Fn(InstanceId
         Wire::Instance(id) => map(id).map_or(Value::Nil, Value::Instance),
         Wire::Value(value) => value,
         // (the message's own copy, kept: each handler rebuilds its table or buffer, or makes its handle, from it, copier.rs)
-        mut kept @ (Wire::Table(_) | Wire::Buffer(_) | Wire::Handle(_)) => {
+        mut kept @ (Wire::Table(_) | Wire::Numbers(_) | Wire::Buffer(_) | Wire::Handle(_)) => {
             map_instances(&mut kept, map);
             Value::Lua(Box::new(LuaValue::UserData(lua.create_userdata(Delivered(Rc::new(kept)))?)))
         }
@@ -470,7 +472,7 @@ pub(super) fn delivered_ref(lua: &Lua, engine: &Engine, wire: &Wire, map: &dyn F
         Wire::String(text) => Value::String(text.clone()),
         Wire::Instance(id) => map(*id).map_or(Value::Nil, Value::Instance),
         Wire::Value(value) => value.clone(),
-        Wire::Table(_) | Wire::Buffer(_) | Wire::Handle(_) => {
+        Wire::Table(_) | Wire::Numbers(_) | Wire::Buffer(_) | Wire::Handle(_) => {
             let mut kept = wire.clone();
             map_instances(&mut kept, map);
             Value::Lua(Box::new(LuaValue::UserData(lua.create_userdata(Delivered(Rc::new(kept)))?)))
@@ -484,7 +486,7 @@ pub(super) fn delivered_ref(lua: &Lua, engine: &Engine, wire: &Wire, map: &dyn F
 /// A value rebuilt now in the receiver's VM (a RemoteFunction's results and arguments go straight to their thread)
 pub fn rebuilt(lua: &Lua, engine: &Engine, wire: &Wire, map: &dyn Fn(InstanceId) -> Option<InstanceId>) -> LuaResult<LuaValue> {
     match wire {
-        Wire::Table(_) => super::copier::rebuild_table(lua, engine, wire, map),
+        Wire::Table(_) | Wire::Numbers(_) => super::copier::rebuild_table(lua, engine, wire, map),
         Wire::Buffer(bytes) => lua.create_buffer(&bytes[..]).map(LuaValue::Buffer),
         Wire::Nil => Ok(LuaValue::Nil),
         Wire::Bool(flag) => Ok(LuaValue::Boolean(*flag)),
@@ -593,6 +595,7 @@ fn size_of(wire: &Wire, compress: bool) -> usize {
         Wire::ColorKeypoint(_) => 1 + 4 * 5,
         Wire::NumberKeypoint(_) => 1 + 4 * 3,
         Wire::Proxy { fields, .. } => 1 + fields.iter().map(|field| size_of(field, compress)).sum::<usize>(),
+        Wire::Numbers(nums) => 1 + varint(nums.len()) + nums.len() * 9,
         Wire::Table(entries) => {
             1 + varint(entries.len())
                 + entries

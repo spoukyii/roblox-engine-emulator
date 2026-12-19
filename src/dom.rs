@@ -1164,8 +1164,14 @@ fn name_key(name: &[u8]) -> u64 {
 }
 
 impl ChildIndex {
-    fn of<'a>(generation: u32, child_version: u32, names: impl Iterator<Item = &'a [u8]>) -> ChildIndex {
-        let mut index = ChildIndex { generation, child_version, len: 0, idle: 0, places: FxHashMap::default() };
+    fn of<'a>(generation: u32, child_version: u32, cap: usize, names: impl Iterator<Item = &'a [u8]>) -> ChildIndex {
+        let mut index = ChildIndex {
+            generation,
+            child_version,
+            len: 0,
+            idle: 0,
+            places: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+        };
         for (place, name) in names.enumerate() {
             index.insert(name_key(name), place as u32);
         }
@@ -2593,6 +2599,86 @@ impl Dom {
         self.descendants_where(id, |_| true)
     }
 
+    /// Number of descendants below `id`, without allocating a result vector.
+    pub fn descendant_count(&self, id: InstanceId) -> usize {
+        let direct = &self.at(id).children.slots;
+        if direct.is_empty() {
+            return 0;
+        }
+        thread_local! {
+            static COUNT_STACK: std::cell::RefCell<Vec<InstanceId>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        COUNT_STACK.with(|cell| {
+            let mut local;
+            let mut guard = cell.try_borrow_mut();
+            let stack: &mut Vec<InstanceId> = match &mut guard {
+                Ok(vec) => {
+                    vec.clear();
+                    vec
+                }
+                Err(_) => {
+                    local = Vec::new();
+                    &mut local
+                }
+            };
+            let mut count = direct.len();
+            for &child in direct {
+                if !self.at(child).children.slots.is_empty() {
+                    stack.push(child);
+                }
+            }
+            while let Some(node) = stack.pop() {
+                let children = &self.at(node).children.slots;
+                count += children.len();
+                for &child in children {
+                    if !self.at(child).children.slots.is_empty() {
+                        stack.push(child);
+                    }
+                }
+            }
+            count
+        })
+    }
+
+    /// Visits each descendant of `id` in preorder (`GetDescendants`' order) until `visit` returns `false`,
+    /// reusing a thread-local traversal stack to avoid per-walk heap allocations.
+    pub fn visit_descendants(&self, id: InstanceId, mut visit: impl FnMut(InstanceId) -> bool) -> usize {
+        let direct = &self.at(id).children.slots;
+        if direct.is_empty() {
+            return 0;
+        }
+        thread_local! {
+            static VISIT_STACK: std::cell::RefCell<Vec<InstanceId>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        VISIT_STACK.with(|cell| {
+            let mut local;
+            let mut guard = cell.try_borrow_mut();
+            let stack: &mut Vec<InstanceId> = match &mut guard {
+                Ok(vec) => {
+                    vec.clear();
+                    vec
+                }
+                Err(_) => {
+                    local = Vec::new();
+                    &mut local
+                }
+            };
+            stack.extend(direct.iter().rev().copied());
+            let mut visited = 0usize;
+            while let Some(node) = stack.pop() {
+                visited += 1;
+                if !visit(node) {
+                    break;
+                }
+                let children = &self.at(node).children.slots;
+                if !children.is_empty() {
+                    stack.extend(children.iter().rev().copied());
+                }
+            }
+            visited
+        })
+    }
+
     /// The descendants of `id` for which `keep` holds, in [`Dom::descendants`]' order, without
     /// listing the others.
     pub fn descendants_where(&self, id: InstanceId, keep: impl Fn(&Instance) -> bool) -> Vec<InstanceId> {
@@ -2725,7 +2811,7 @@ impl Dom {
         debt.1 = debt.1.saturating_add(answer.1 as u32);
         if debt.1 as usize >= 2 * slots.len() {
             names.debt.remove(&parent.index);
-            let index = ChildIndex::of(parent.generation, instance.child_version, slots.iter().map(|&child| self.at(child).name.as_bytes()));
+            let index = ChildIndex::of(parent.generation, instance.child_version, slots.len(), slots.iter().map(|&child| self.at(child).name.as_bytes()));
             names.built.insert(parent.index, index);
         }
         answer

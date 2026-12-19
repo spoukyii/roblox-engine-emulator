@@ -958,25 +958,36 @@ fn keep_returned_thread(lua: &Lua, target: &LuaValue, callback: &LuaFunction, he
     Ok(())
 }
 
+/// Direct [`run_own`] for `RemoteFunction` callbacks (`nested = false`): on synchronous return or
+/// raise, returns `Some((ok, results))` directly without allocating a per-call `finished` Lua
+/// closure, an outcome table, or crossing Lua->Rust; only invokes `make_finished` if the callback yields.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_own(lua: &Lua, engine: &Rc<Engine>, target: LuaValue, callback: LuaFunction, finished: LuaFunction, args: LuaMultiValue, nested: bool, current: &dyn Fn() -> bool) -> LuaResult<()> {
-    let (held, began, thread, crossed, ran) = start_own(lua, engine, &target, &callback, args, nested)?;
+pub(crate) fn run_own_remote(
+    lua: &Lua,
+    engine: &Rc<Engine>,
+    target: LuaValue,
+    callback: LuaFunction,
+    args: LuaMultiValue,
+    current: &dyn Fn() -> bool,
+    make_finished: impl FnOnce(&Lua) -> LuaResult<LuaFunction>,
+) -> LuaResult<Option<(bool, LuaMultiValue)>> {
+    let (held, began, thread, crossed, ran) = start_own(lua, engine, &target, &callback, args, false)?;
     match ran {
         crate::scheduler::Ran::Yielded => {
+            let finished = make_finished(lua)?;
             engine.state.borrow_mut().sched.await_end(&thread, crate::scheduler::ThreadEnd::Invoke { finished, crossed });
-            Ok(())
+            Ok(None)
         }
-        outcome => {
-            if let crate::scheduler::Ran::Returned(_) = outcome {
-                if current() {
-                    keep_returned_thread(lua, &target, &callback, held, began, &thread)?;
-                } else {
-                    // SAFETY: `thread` returned cleanly; clear its stack so it reads "dead".
-                    unsafe { mlua::ffi::lua_settop(thread.state(), 0) };
-                }
+        crate::scheduler::Ran::Returned(values) => {
+            if current() {
+                keep_returned_thread(lua, &target, &callback, held, began, &thread)?;
+            } else {
+                // SAFETY: `thread` returned cleanly; clear its stack so it reads "dead".
+                unsafe { mlua::ffi::lua_settop(thread.state(), 0) };
             }
-            finished.call(crate::scheduler::pack_outcome_for(lua, outcome, crossed)?)
+            Ok(Some((true, values)))
         }
+        crate::scheduler::Ran::Raised(err) => Ok(Some((false, LuaMultiValue::from_iter([err])))),
     }
 }
 

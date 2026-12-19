@@ -307,8 +307,66 @@ pub(crate) fn unimplemented_function(lua: &Lua, engine: &Rc<Engine>, class: Clas
     Ok(LuaValue::Function(function))
 }
 
+/// Fast O(1) check whether [`materialize`] has any work to do for `id`.
+#[inline]
+pub(crate) fn needs_materialize(state: &State, id: InstanceId) -> bool {
+    let Some(inst) = state.dom.get(id) else { return false };
+    if inst.has(flags::LAZY_PENDING) {
+        return true;
+    }
+    if !inst.has(flags::MATERIALIZED) && state.project.has_studio() {
+        return true;
+    }
+    if state.starting.waits(id) {
+        return true;
+    }
+    #[cfg(feature = "bundles")]
+    {
+        let assets = &state.project.model_assets;
+        if !assets.idle() && (inst.has(flags::BUNDLE_ROOT) || assets.waits_at(id) || assets.waits_remotely(id)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fast O(1) check whether [`project::materialize_deep`] has any work to do under `id`.
+#[inline]
+pub(crate) fn needs_materialize_deep(state: &State, id: InstanceId) -> bool {
+    if state.project.has_studio() || !state.project.lazy.is_empty() {
+        return true;
+    }
+    if state.starting.any_under(&state.dom, id) {
+        return true;
+    }
+    #[cfg(feature = "bundles")]
+    {
+        let assets = &state.project.model_assets;
+        if !assets.idle() {
+            if let Some(inst) = state.dom.get(id) {
+                if inst.flags & (flags::LAZY_ABOVE | flags::BUNDLE_ROOT) != 0
+                    || assets.waits_at(id)
+                    || assets.waits_remotely(id)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Hooks.Materialize (Studio-only children, once per instance) before children are looked up.
 pub fn materialize(engine: &Engine, id: InstanceId) {
+    if !needs_materialize(&engine.state.borrow(), id) {
+        return;
+    }
+    materialize_slow(engine, id);
+}
+
+#[cold]
+#[inline(never)]
+fn materialize_slow(engine: &Engine, id: InstanceId) {
     // (a loopback pair's two sides make the same Studio-only instances and pair them: loopback/lazy.rs)
     let before = if engine.loopback.borrow().is_some() { engine.state.borrow().dom.get(id).map(|instance| instance.children.len()) } else { None };
     #[cfg(feature = "bundles")]
@@ -376,11 +434,16 @@ fn made_on_request(engine: &Engine, id: InstanceId, name: &[u8]) -> Option<Insta
 /// Reached: a script found `child` by name (a bundle's placeholder becomes the bundle's instance;
 /// script access to Studio-only placeholders is noted).
 pub(super) fn reached(engine: &Engine, child: InstanceId) -> InstanceId {
-    if engine.state.borrow().dom.at(child).has(flags::BUNDLE_ROOT) {
+    let (bundle, studio_only) = {
+        let state = engine.state.borrow();
+        let inst = state.dom.at(child);
+        (inst.has(flags::BUNDLE_ROOT), inst.has(flags::STUDIO_ONLY))
+    };
+    if bundle {
         reveal_bundle(engine, child);
     }
-    let mut state = engine.state.borrow_mut();
-    if state.dom.at(child).has(flags::STUDIO_ONLY) {
+    if studio_only {
+        let mut state = engine.state.borrow_mut();
         project::placeholder_used(&mut state, &engine.reflection, child);
     }
     child
@@ -1415,11 +1478,14 @@ fn cross_set(engine: &Engine, state: &State, id: InstanceId, name: NameId, cost:
 /// SetAttribute on an engine handle (after type validation): stores the value, then runs the attribute hooks
 /// when it changed.
 pub fn set_attribute(engine: &Engine, id: InstanceId, name: Str, value: Value) {
+    set_attribute_bytes(engine, id, name.as_bytes(), value);
+}
+
+/// [`set_attribute`] taking borrowed name bytes so updating an existing attribute allocates no `Str`.
+pub fn set_attribute_bytes(engine: &Engine, id: InstanceId, name: &[u8], value: Value) {
     let mut state = engine.state.borrow_mut();
-    let version = state.dom.at(id).version;
-    core::set_attribute(&mut state, &engine.reflection, id, name.clone(), value);
-    // (the version moves only when the attribute changed)
-    if state.dom.at(id).version != version {
+    let changed = core::set_attribute_bytes(&mut state, &engine.reflection, id, name, value);
+    if changed {
         // (the namecall that got here touched the instance first: a cold one pays the dirtied instance's extra, as a property write does)
         let cold = {
             let mut touched = state.sched.touched.borrow_mut();
@@ -1438,13 +1504,13 @@ pub fn set_attribute(engine: &Engine, id: InstanceId, name: Str, value: Value) {
         state.sched.charge(crate::cost::ATTRIBUTE_CHANGED - outside + cold + replicated);
         let hooks = engine.hooks.borrow();
         if !hooks.attribute_changed.is_empty() {
-            let text = String::from_utf8_lossy(name.as_bytes()).into_owned();
+            let text = String::from_utf8_lossy(name).into_owned();
             for hook in &hooks.attribute_changed {
                 hook(&mut state, id, &text);
             }
         }
         // (CreateCollection's collections that compare it: services/collections.rs)
-        crate::services::collections::attribute_changed(&mut state, id, name.as_bytes());
+        crate::services::collections::attribute_changed(&mut state, id, name);
     } else {
         state.sched.charge(crate::cost::ATTRIBUTE_SAME);
     }
@@ -1705,7 +1771,9 @@ pub fn clone(engine: &Engine, id: InstanceId) -> Option<InstanceId> {
         // (the template's root was touched by the call itself: whether that touch found it cold)
         state.sched.touched.borrow_mut().take_last_cold()
     };
-    project::materialize_deep(engine, id);
+    if needs_materialize_deep(&engine.state.borrow(), id) {
+        project::materialize_deep(engine, id);
+    }
     let mut state = engine.state.borrow_mut();
     let (copy, pairs) = core::clone_instance_mapped(&mut state, &engine.reflection, id).unzip();
     if let (Some(_), Some(pairs)) = (copy, pairs.as_ref()) {
@@ -1775,12 +1843,41 @@ pub fn find_first_child(engine: &Engine, id: InstanceId, name: Option<&[u8]>, re
 /// [`find_first_child`], adding to `looked` the instances whose names it compared (a script's find pays for them: [`charge_find`]),
 /// for code that does not see the services `hidden` lists (services/studio_view.rs)
 pub fn find_first_child_counting(engine: &Engine, id: InstanceId, name: Option<&[u8]>, recursive: bool, looked: &mut usize, hidden: Option<&[InstanceId]>) -> Option<InstanceId> {
+    if !recursive {
+        materialize(engine, id);
+        let (found, check_aliases) = {
+            let state = engine.state.borrow();
+            let (found, compared) = match name {
+                Some(name) => state.dom.find_child_counting(id, name),
+                None => (None, state.dom.at(id).children.len()),
+            };
+            *looked += compared;
+            let found = match (found, hidden, name) {
+                (Some(child), Some(hidden), Some(name)) if hidden.contains(&child) => {
+                    state.dom.at(id).children.iter().copied().find(|child| !hidden.contains(child) && state.dom.at(*child).name.as_bytes() == name)
+                }
+                _ => found,
+            };
+            #[cfg(feature = "bundles")]
+            let has_aliases = found.is_none() && name.is_some() && state.project.model_assets.has_aliases();
+            #[cfg(not(feature = "bundles"))]
+            let has_aliases = false;
+            (found, has_aliases)
+        };
+        if let Some(child) = found {
+            return Some(reached(engine, child));
+        }
+        if check_aliases && let Some(name) = name && let Some(made) = made_on_request(engine, id, name) {
+            return Some(made);
+        }
+        return None;
+    }
     // (the instances whose children are still to be searched, the next on top: a stack in place of recursion, since a script can
     // build a chain deeper than any thread's stack holds frames for)
     let mut stack = vec![id];
     while let Some(id) = stack.pop() {
-        if recursive {
-            // (a lazily imported instance whose children are not made: searched in its plan)
+        // (a lazily imported instance whose children are not made: searched in its plan)
+        if engine.state.borrow().dom.at(id).has(flags::LAZY_PENDING) {
             let unmade = project::find_unmade(&mut engine.state.borrow_mut(), &engine.reflection, id, |child, _| Some(child) == name);
             if let Some(found) = unmade {
                 match found {
@@ -1810,16 +1907,11 @@ pub fn find_first_child_counting(engine: &Engine, id: InstanceId, name: Option<&
         if let Some(child) = found {
             return Some(reached(engine, child));
         }
-        if !recursive && let Some(name) = name && let Some(made) = made_on_request(engine, id, name) {
-            return Some(made);
-        }
-        if recursive {
-            let state = engine.state.borrow();
-            let children = state.dom.at(id).children.iter().rev();
-            match hidden {
-                Some(hidden) => stack.extend(children.filter(|child| !hidden.contains(child))),
-                None => stack.extend(children),
-            }
+        let state = engine.state.borrow();
+        let children = state.dom.at(id).children.iter().rev();
+        match hidden {
+            Some(hidden) => stack.extend(children.filter(|child| !hidden.contains(child))),
+            None => stack.extend(children),
         }
     }
     None
@@ -1845,10 +1937,19 @@ fn class_is_a(engine: &Engine, class: ClassId, name: Option<&[u8]>) -> bool {
 /// FindFirstChildWhichIsA (recursive: each child's subtree in turn, after the direct children, as [`find_first_child`] searches), for
 /// code that does not see the services `hidden` lists (services/studio_view.rs)
 pub fn find_first_child_which_is_a(engine: &Engine, id: InstanceId, name: Option<&[u8]>, recursive: bool, hidden: Option<&[InstanceId]>) -> Option<InstanceId> {
+    let target = name.and_then(|n| std::str::from_utf8(n).ok()).and_then(|n| engine.reflection.class_id(n));
+    if !recursive {
+        materialize(engine, id);
+        let target = target?;
+        return find_child_where(engine, id, hidden, |state, child| engine.reflection.class(state.dom.at(child).class).is_a(target));
+    }
+    let Some(target) = target else { return None };
     let mut stack = vec![id];
     while let Some(id) = stack.pop() {
-        if recursive {
-            let unmade = project::find_unmade(&mut engine.state.borrow_mut(), &engine.reflection, id, |_, class| class_is_a(engine, class, name));
+        if engine.state.borrow().dom.at(id).has(flags::LAZY_PENDING) {
+            let unmade = project::find_unmade(&mut engine.state.borrow_mut(), &engine.reflection, id, |_, class| {
+                engine.reflection.class(class).is_a(target)
+            });
             if let Some(found) = unmade {
                 if found.is_some() {
                     return found;
@@ -1857,17 +1958,15 @@ pub fn find_first_child_which_is_a(engine: &Engine, id: InstanceId, name: Option
             }
         }
         materialize(engine, id);
-        let found = find_child_where(engine, id, hidden, |state, child| class_is_a(engine, state.dom.at(child).class, name));
+        let found = find_child_where(engine, id, hidden, |state, child| engine.reflection.class(state.dom.at(child).class).is_a(target));
         if found.is_some() {
             return found;
         }
-        if recursive {
-            let state = engine.state.borrow();
-            let children = state.dom.at(id).children.iter().rev();
-            match hidden {
-                Some(hidden) => stack.extend(children.filter(|child| !hidden.contains(child))),
-                None => stack.extend(children),
-            }
+        let state = engine.state.borrow();
+        let children = state.dom.at(id).children.iter().rev();
+        match hidden {
+            Some(hidden) => stack.extend(children.filter(|child| !hidden.contains(child))),
+            None => stack.extend(children),
         }
     }
     None
@@ -1881,10 +1980,7 @@ fn optional_instance(lua: &Lua, engine: &Engine, id: Option<InstanceId>) -> Ret 
 }
 
 fn instance_list(lua: &Lua, engine: &Engine, ids: &[InstanceId]) -> Ret {
-    let table = lua.create_table_with_capacity(ids.len(), 0)?;
-    for &id in ids {
-        table.raw_push(instance_value(lua, engine, id)?)?;
-    }
+    let table = raw::create_instance_table(lua, engine, ids)?;
     Ok(values([LuaValue::Table(table)]))
 }
 
@@ -2215,7 +2311,9 @@ fn install_base(behaviors: &mut Behaviors, reflection: &crate::Reflection) {
     behaviors.add_method(base, K::children as NameId, get_children.clone());
     behaviors.add_method(base, K::getChildren as NameId, get_children);
     behaviors.add_method(base, K::GetDescendants as NameId, method(|lua, engine, id, _| {
-        project::materialize_deep(engine, id);
+        if needs_materialize_deep(&engine.state.borrow(), id) {
+            project::materialize_deep(engine, id);
+        }
         let mut descendants = engine.state.borrow().dom.descendants(id);
         if let Some(hidden) = crate::services::studio_view::hidden_for(lua, engine) {
             crate::services::studio_view::without(engine, &mut descendants, &hidden);

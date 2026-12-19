@@ -67,6 +67,7 @@ pub fn materialized(engine: &Engine, id: InstanceId, before: usize) {
             (true, Some(node)) => {
                 lazy.origin.insert(child, (id, node));
                 lazy.made.insert((id, node), child);
+                endpoint.has_lazy.set(true);
                 if server {
                     state.dom.at_mut(child).flags |= flags::REPLICATED | flags::SENT;
                 }
@@ -326,8 +327,18 @@ pub fn import_tagged_on_server(client: &Engine, tag: Option<&str>) {
 
 /// A client's message about to go: every instance it names that the client made of the snapshot is paired with the
 /// server's now (the server's mapping reads only the pairs)
+#[inline]
 pub fn pair_sent(client: &Engine, endpoint: &Rc<Endpoint>, message: &Msg) {
-    if endpoint.side != Side::Client || endpoint.lazy.borrow().origin.is_empty() {
+    if endpoint.side != Side::Client || !endpoint.has_lazy.get() {
+        return;
+    }
+    pair_sent_slow(client, endpoint, message);
+}
+
+#[cold]
+#[inline(never)]
+fn pair_sent_slow(client: &Engine, endpoint: &Rc<Endpoint>, message: &Msg) {
+    if endpoint.lazy.borrow().origin.is_empty() {
         return;
     }
     let mut pair = |id: InstanceId| {

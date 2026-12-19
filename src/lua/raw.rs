@@ -150,6 +150,8 @@ enum Base {
     HasTag,
     /// BindableEvent:Fire (services/mod.rs): fires Event with the arguments
     FireBindable,
+    /// Loopback client RemoteEvent:FireServer (loopback/remotes.rs): queues Msg::Event directly
+    FireServer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -294,6 +296,12 @@ fn compute_member(engine: &Engine, class: ClassId, key: NameId) -> Member {
                     }
                 } else if owner.is_some() && owner == reflection.class_id("BindableEvent") && name == K::Fire as NameId {
                     member.call = Call::Base(Base::FireBindable);
+                } else if owner.is_some()
+                    && owner == reflection.class_id("RemoteEvent")
+                    && reflection.name_id("FireServer") == Some(name)
+                    && engine.loopback.borrow().as_ref().is_some_and(|ep| ep.side == crate::loopback::Side::Client)
+                {
+                    member.call = Call::Base(Base::FireServer);
                 }
             }
         }
@@ -1028,6 +1036,43 @@ pub fn instance_value(lua: &Lua, engine: &Engine, id: InstanceId) -> LuaResult<L
     create.call::<LuaValue>((id.index, id.generation))
 }
 
+/// Builds a 1-based Luau array of Instance userdata directly via the C API (one `engine.state`
+/// borrow, direct userdata cache lookup, zero per-element mlua/closure overhead).
+pub(crate) fn create_instance_table(lua: &Lua, engine: &Engine, ids: &[InstanceId]) -> LuaResult<LuaTable> {
+    let dom_state = engine.state.borrow();
+    create_instance_table_with_state(lua, engine, &dom_state, ids)
+}
+
+/// [`create_instance_table`] when the caller already holds `&State`.
+pub(crate) fn create_instance_table_with_state(lua: &Lua, engine: &Engine, dom_state: &State, ids: &[InstanceId]) -> LuaResult<LuaTable> {
+    let table = lua.create_table_with_capacity(ids.len(), 0)?;
+    if ids.is_empty() {
+        return Ok(table);
+    }
+    if let Some(api) = api(engine) {
+        let state = lua.state();
+        // SAFETY: `state` is the live Luau VM owning `api`; we check stack space for the table,
+        // instance cache, and `push_instance_with`'s slots (which never allocates a closure or pcalls).
+        unsafe {
+            if ffi::lua_checkstack(state, 8) != 0 && api.bridge.push(state, &table) {
+                let table_idx = ffi::lua_gettop(state);
+                ffi::lua_rawgeti_(state, REGISTRY, api.refs.instances);
+                let cache = ffi::lua_gettop(state);
+                for (index, &child) in ids.iter().enumerate() {
+                    push_instance_with(state, &api, Some(dom_state), child, cache);
+                    ffi::lua_rawseti_(state, table_idx, index as c_int + 1);
+                }
+                ffi::lua_pop(state, 2);
+                return Ok(table);
+            }
+        }
+    }
+    for &id in ids {
+        table.raw_push(instance_value(lua, engine, id)?)?;
+    }
+    Ok(table)
+}
+
 /// The userdata of an enum item (nil: none yet); `None` without the raw API.
 pub fn enum_item_userdata(engine: &Engine, item: u32) -> LuaResult<Option<LuaValue>> {
     match api(engine) {
@@ -1508,33 +1553,122 @@ unsafe fn index_fast(state: *mut ffi::lua_State) -> Out {
     unsafe {
         let Some((api, id)) = this(state) else { return Out::Slow };
         let engine = api.engine();
-        let (mut class, placeholder, serial) = {
-            let dom_state = engine.state.borrow();
-            let instance = dom_state.dom.at(id);
-            (instance.class, instance.has(flags::BUNDLE_ROOT), instance.serial)
-        };
-        let cost = crate::cost::READ + api.touched.borrow_mut().touch(id.index, class, serial);
-        api.charge(cost);
         let mut atom: c_int = 0;
         let key = ffi::lua_tostringatom(state, 2, &mut atom);
+        let dom_state = engine.state.borrow();
+        let instance = dom_state.dom.at(id);
+        let (mut class, placeholder, serial) = (instance.class, instance.has(flags::BUNDLE_ROOT), instance.serial);
         if key.is_null() {
+            drop(dom_state);
+            let cost = crate::cost::READ + api.touched.borrow_mut().touch(id.index, class, serial);
+            api.charge(cost);
             return Out::Slow;
         }
-        let name = name_of(api, key, atom);
+        let mut name = name_of(api, key, atom);
         // (a bundle's placeholder a script holds becomes the bundle's instance before anything but
         // its name or parent, which are the instance's too, is read)
-        if placeholder && name != Some(K::Name as NameId) && name != Some(K::Parent as NameId) {
-            linstance::reveal_bundle(engine, id);
-            class = engine.state.borrow().dom.at(id).class;
+        let mut read = match name {
+            Some(name) if !placeholder => api.member(class, name),
+            _ => EMPTY_MEMBER,
+        };
+        if !placeholder && !read.placed && !matches!(read.read, Read::Child | Read::Event | Read::Slow) {
+            // Fast path: known member on non-placeholder, non-placed instance -> 1 dom_state borrow, 1 touched borrow!
+            if crate::cost::tally_enabled() {
+                crate::cost::tally_member("read", &engine.reflection.class(class).name, || std::ffi::CStr::from_ptr(key).to_string_lossy().into_owned());
+            }
+            let used = name.unwrap_or(crate::cost::CHILD_LOOKUP);
+            let (touch, first) = {
+                let mut touched = api.touched.borrow_mut();
+                (touched.touch(id.index, class, serial), touched.first_use(crate::cost::MemberUse::Read, used))
+            };
+            let total = crate::cost::READ + touch + first;
+            api.charge(total);
+            api.cross(crate::boundary::Kind::Get, class, name, false, id, total, true);
+            return match read.read {
+                Read::Plain => {
+                    let prop = read.name;
+                    let value = dom_state.dom.raw_get(id, prop);
+                    read_extra(api, crate::cost::read_value(value));
+                    if push_value(state, api, &dom_state, id, prop, value) { Out::Ret(1) } else { Out::Slow }
+                }
+                Read::Name => {
+                    read_extra(api, crate::cost::READ_STRING_EXTRA);
+                    let instance = dom_state.dom.at(id);
+                    match instance.stored(K::Name as NameId) {
+                        Some(Value::String(name)) => push_bytes(state, name.as_bytes()),
+                        Some(_) => push_bytes(state, b""),
+                        None => push_bytes(state, instance.name.as_bytes()),
+                    }
+                    Out::Ret(1)
+                }
+                Read::Parent => {
+                    match dom_state.dom.at(id).parent {
+                        Some(parent) => {
+                            read_extra(api, crate::cost::READ_INSTANCE_EXTRA);
+                            push_instance(state, api, Some(&dom_state), parent)
+                        }
+                        None => ffi::lua_pushnil(state),
+                    }
+                    Out::Ret(1)
+                }
+                Read::ClassName => {
+                    read_extra(api, crate::cost::READ_STRING_EXTRA);
+                    push_bytes(state, engine.reflection.class(class).name.as_bytes());
+                    Out::Ret(1)
+                }
+                Read::SoundTimePosition => {
+                    ffi::lua_pushnumber(state, crate::world::sound::fast_time_position(&dom_state, id, read.name));
+                    Out::Ret(1)
+                }
+                Read::SoundIsPlaying => {
+                    ffi::lua_pushboolean(state, crate::world::sound::fast_is_playing(&dom_state, id) as c_int);
+                    Out::Ret(1)
+                }
+                Read::SoundIsPaused => {
+                    ffi::lua_pushboolean(state, (!crate::world::sound::fast_is_playing(&dom_state, id)) as c_int);
+                    Out::Ret(1)
+                }
+                Read::SoundIsLoaded => match crate::world::sound::fast_is_loaded(&dom_state, id) {
+                    Some(loaded) => {
+                        ffi::lua_pushboolean(state, loaded as c_int);
+                        Out::Ret(1)
+                    }
+                    None => Out::Slow,
+                },
+                Read::SoundTimeLength => match crate::world::sound::fast_time_length(&dom_state, id) {
+                    Some(length) => {
+                        ffi::lua_pushnumber(state, length);
+                        Out::Ret(1)
+                    }
+                    None => Out::Slow,
+                },
+                Read::Method => {
+                    if read.index_fn == 0 {
+                        return Out::Slow;
+                    }
+                    ffi::lua_rawgeti_(state, REGISTRY, api.refs.functions);
+                    ffi::lua_rawgeti_(state, -1, read.index_fn);
+                    Out::Ret(1)
+                }
+                _ => Out::Slow,
+            };
+        }
+        drop(dom_state);
+        let cost = crate::cost::READ + api.touched.borrow_mut().touch(id.index, class, serial);
+        api.charge(cost);
+        if placeholder {
+            if name != Some(K::Name as NameId) && name != Some(K::Parent as NameId) {
+                linstance::reveal_bundle(engine, id);
+                class = engine.state.borrow().dom.at(id).class;
+            }
+            read = match name {
+                Some(name) => api.member(class, name),
+                None => EMPTY_MEMBER,
+            };
         }
         if crate::cost::tally_enabled() {
             crate::cost::tally_member("read", &engine.reflection.class(class).name, || std::ffi::CStr::from_ptr(key).to_string_lossy().into_owned());
         }
-        let mut name = name;
-        let mut read = match name {
-            Some(name) => api.member(class, name),
-            None => EMPTY_MEMBER,
-        };
         // A key that names no member and no child reads the member it names with its first letter upper-cased
         // (`part.anchored`, instance.rs `get`): only after the child lookup has missed, so exact names never pay for it
         let mut child = None;
@@ -2079,17 +2213,17 @@ unsafe fn namecall_fast(state: *mut ffi::lua_State) -> Out {
             return Out::NotMethod;
         }
         let engine = api.engine();
-        let (mut class, placeholder) = {
+        let (mut class, placeholder, serial) = {
             let dom_state = engine.state.borrow();
             let instance = dom_state.dom.at(id);
-            (instance.class, instance.has(flags::BUNDLE_ROOT))
+            (instance.class, instance.has(flags::BUNDLE_ROOT), instance.serial)
         };
         if placeholder {
             linstance::reveal_bundle(engine, id);
             class = engine.state.borrow().dom.at(id).class;
         }
         let Some((name, member, lower_first)) = method_member(api, class, key, exact) else { return Out::NotMethod };
-        charge_method(api, engine, id, class, name, &member, lower_first, true);
+        charge_method(api, engine, id, class, serial, name, &member, lower_first, true);
         match member.call {
             Call::Base(base) => base_call(state, api, engine, id, class, base),
             Call::Function => Out::General,
@@ -2101,21 +2235,21 @@ unsafe fn namecall_fast(state: *mut ffi::lua_State) -> Out {
 /// What a method's call costs the work clock beyond the call itself, charged (and crossed for the boundary profile): the method's own
 /// price (cost.rs method, `extra` beside it), the instance's first touch in the frame, with `first_call` the method's first call in the
 /// frame (its code cold: cost.rs FIRST_CALL), and PivotTo's cold parts.
-fn charge_method(api: &Api, engine: &Engine, id: InstanceId, class: ClassId, name: NameId, member: &Member, extra: f64, first_call: bool) {
+#[allow(clippy::too_many_arguments)]
+fn charge_method(api: &Api, engine: &Engine, id: InstanceId, class: ClassId, serial: u32, name: NameId, member: &Member, extra: f64, first_call: bool) {
     if crate::cost::tally_enabled() {
         crate::cost::tally_member("call", &engine.reflection.class(class).name, || engine.reflection.name(name).to_string());
     }
-    let serial = engine.state.borrow().dom.at(id).serial;
-    let cost = {
+    let (cost, is_pivot) = {
         let mut touched = api.touched.borrow_mut();
         // (where the method's own price came from: cost.rs method_kinds)
         touched.book_kinds_with(member.cost as f64, || crate::cost::method_kinds(engine.reflection.name(name)));
         let first = if first_call { touched.first_use(crate::cost::MemberUse::Call, name) } else { 0.0 };
-        member.cost as f64 + touched.touch(id.index, class, serial) + first + extra
+        (member.cost as f64 + touched.touch(id.index, class, serial) + first + extra, touched.pivot_to == Some(name))
     };
     // (PivotTo: the frame's first one, and the parts it carries and what hangs on them that the frame had not touched: cost.rs
     // Path::Pivot, priced here so the engine's Luau body is unchanged)
-    let cost = if api.touched.borrow().pivot_to == Some(name) { cost + linstance::pivot_cold(engine, id) } else { cost };
+    let cost = if is_pivot { cost + linstance::pivot_cold(engine, id) } else { cost };
     api.charge(cost);
     api.cross(crate::boundary::Kind::Method, class, Some(name), false, id, cost, true);
 }
@@ -2149,10 +2283,10 @@ pub(crate) fn namecalled(name: NameId) -> bool {
 /// path does ([`base_call`]: a list's entries, a property signal, the ancestors walked). Charged once self passed its check.
 pub(crate) fn charge_value_call(engine: &Engine, id: InstanceId, name: NameId) {
     let Some(api) = api(engine) else { return };
-    let class = {
+    let (class, serial) = {
         let state = engine.state.borrow();
         let Some(instance) = state.dom.get(id) else { return };
-        (!instance.has(flags::BUNDLE_ROOT)).then_some(instance.class)
+        ((!instance.has(flags::BUNDLE_ROOT)).then_some(instance.class), instance.serial)
     };
     let class = match class {
         Some(class) => class,
@@ -2163,7 +2297,7 @@ pub(crate) fn charge_value_call(engine: &Engine, id: InstanceId, name: NameId) {
     };
     let member = api.member(class, name);
     if !matches!(member.call, Call::NotMethod) {
-        charge_method(&api, engine, id, class, name, &member, 0.0, false);
+        charge_method(&api, engine, id, class, serial, name, &member, 0.0, false);
     }
 }
 
@@ -2176,10 +2310,10 @@ pub(crate) unsafe fn charge_luau_value_call(state: *mut ffi::lua_State, name: Na
         }
         let Some((api, id)) = this(state) else { return };
         let engine = api.engine();
-        let Some(class) = engine.state.try_borrow().ok().and_then(|state| state.dom.get(id).map(|instance| instance.class)) else { return };
+        let Some((class, serial)) = engine.state.try_borrow().ok().and_then(|state| state.dom.get(id).map(|instance| (instance.class, instance.serial))) else { return };
         let member = api.member(class, name);
         if !matches!(member.call, Call::NotMethod) {
-            charge_method(api, engine, id, class, name, &member, 0.0, false);
+            charge_method(api, engine, id, class, serial, name, &member, 0.0, false);
         }
     }
 }
@@ -2250,8 +2384,42 @@ unsafe fn base_call(state: *mut ffi::lua_State, api: &Api, engine: &Engine, id: 
                     Ok(name) => name,
                     Err(out) => return out,
                 };
-                let (recursive, mut looked) = (ffi::lua_toboolean(state, 3) != 0, 0);
+                let recursive = ffi::lua_toboolean(state, 3) != 0;
                 let hidden = crate::services::studio_view::hidden_from(engine, state);
+                if !recursive && hidden.is_none() {
+                    let dom_state = engine.state.borrow();
+                    if !linstance::needs_materialize(&dom_state, id) {
+                        let (found, looked) = dom_state.dom.find_child_counting(id, &name);
+                        match found {
+                            Some(child) if dom_state.dom.at(child).flags & (flags::BUNDLE_ROOT | flags::STUDIO_ONLY) == 0 => {
+                                let seconds = looked.saturating_sub(1) as f64 * crate::cost::FIND_CHILD;
+                                if seconds > 0.0 {
+                                    api.charge(seconds);
+                                    crate::boundary::add_cost(seconds);
+                                }
+                                push_instance(state, api, Some(&dom_state), child);
+                                return Out::Ret(1);
+                            }
+                            None => {
+                                #[cfg(feature = "bundles")]
+                                let has_aliases = dom_state.project.model_assets.has_aliases();
+                                #[cfg(not(feature = "bundles"))]
+                                let has_aliases = false;
+                                if !has_aliases {
+                                    let seconds = looked.saturating_sub(1) as f64 * crate::cost::FIND_CHILD;
+                                    if seconds > 0.0 {
+                                        api.charge(seconds);
+                                        crate::boundary::add_cost(seconds);
+                                    }
+                                    ffi::lua_pushnil(state);
+                                    return Out::Ret(1);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut looked = 0;
                 let found = linstance::find_first_child_counting(engine, id, Some(&name), recursive, &mut looked, hidden.as_deref());
                 linstance::charge_find(engine, looked, recursive);
                 push_optional_instance(state, api, engine, found)
@@ -2303,7 +2471,9 @@ unsafe fn base_call(state: *mut ffi::lua_State, api: &Api, engine: &Engine, id: 
                 Out::Ret(1)
             }
             Base::GetDescendants => {
-                crate::project::materialize_deep(engine, id);
+                if linstance::needs_materialize_deep(&engine.state.borrow(), id) {
+                    crate::project::materialize_deep(engine, id);
+                }
                 let mut descendants = engine.state.borrow().dom.descendants(id);
                 if let Some(hidden) = crate::services::studio_view::hidden_from(engine, state) {
                     crate::services::studio_view::without(engine, &mut descendants, &hidden);
@@ -2472,7 +2642,7 @@ unsafe fn base_call(state: *mut ffi::lua_State, api: &Api, engine: &Engine, id: 
                     ffi::LUA_TSTRING => Value::String(Str::new(arg_bytes(state, 3).unwrap_or_default())),
                     _ => return Out::General,
                 };
-                linstance::set_attribute(engine, id, Str::new(name), value);
+                linstance::set_attribute_bytes(engine, id, name, value);
                 Out::Ret(0)
             }
             Base::FireBindable => {
@@ -2501,6 +2671,102 @@ unsafe fn base_call(state: *mut ffi::lua_State, api: &Api, engine: &Engine, id: 
                 core::fire_event_measured(&mut engine.state.borrow_mut(), id, K::Event as NameId, arguments, crate::cost::SignalKind::Bindable);
                 Out::Ret(0)
             }
+            Base::FireServer => {
+                // Fast inline path for loopback client RemoteEvent:FireServer (primitives, vectors, buffers, pure tables, instances)
+                use crate::loopback::{Side, bridge::Msg, copier, wire::Wire};
+                let count = ffi::lua_gettop(state);
+                let args: Box<[Wire]> = if count <= 1 {
+                    Box::default()
+                } else {
+                    let mut tally = super::bindable::Tally::default();
+                    let mut vec = Vec::with_capacity(count as usize - 1);
+                    for index in 2..=count {
+                        let kind = ffi::lua_type(state, index);
+                        let wire = match kind {
+                            ffi::LUA_TNIL => {
+                                if tally.add(0).is_err() {
+                                    return Out::General;
+                                }
+                                Wire::Nil
+                            }
+                            ffi::LUA_TBOOLEAN => {
+                                if tally.add(0).is_err() {
+                                    return Out::General;
+                                }
+                                Wire::Bool(ffi::lua_toboolean(state, index) != 0)
+                            }
+                            ffi::LUA_TNUMBER => {
+                                if tally.add(0).is_err() {
+                                    return Out::General;
+                                }
+                                let n = ffi::lua_tonumberx(state, index, std::ptr::null_mut());
+                                Wire::Number(if n != 0.0 && n.is_finite() && n.abs() < f64::MIN_POSITIVE { 0.0 } else { n })
+                            }
+                            ffi::LUA_TSTRING => {
+                                let bytes = arg_bytes(state, index).unwrap_or_default();
+                                if tally.add(bytes.len()).is_err() {
+                                    return Out::General;
+                                }
+                                Wire::String(Str::new(bytes))
+                            }
+                            ffi::LUA_TVECTOR => {
+                                if tally.add(0).is_err() {
+                                    return Out::General;
+                                }
+                                let v = ffi::lua_tovector(state, index);
+                                Wire::Vector([*v, *v.add(1), *v.add(2)])
+                            }
+                            ffi::LUA_TBUFFER => {
+                                let mut length = 0usize;
+                                let data = ffi::lua_tobuffer(state, index, &mut length) as *const u8;
+                                if tally.add(length).is_err() {
+                                    return Out::General;
+                                }
+                                Wire::Buffer(std::rc::Rc::from(std::slice::from_raw_parts(data, length)))
+                            }
+                            ffi::LUA_TTABLE => {
+                                if tally.add(0).is_err() {
+                                    return Out::General;
+                                }
+                                match copier::try_capture_table_on_stack(state, index, count as usize, &mut tally) {
+                                    Some(wire) => wire,
+                                    None => return Out::General,
+                                }
+                            }
+                            ffi::LUA_TUSERDATA => match arg_instance(state, index) {
+                                Some(target) => {
+                                    if tally.add(0).is_err() {
+                                        return Out::General;
+                                    }
+                                    Wire::Instance(target)
+                                }
+                                None => return Out::General,
+                            },
+                            _ => return Out::General,
+                        };
+                        vec.push(wire);
+                    }
+                    vec.into_boxed_slice()
+                };
+                let (parentless, lazy_pending) = {
+                    let dom_state = engine.state.borrow();
+                    let inst = dom_state.dom.at(id);
+                    (inst.parent.is_none(), inst.has(flags::LAZY_PENDING))
+                };
+                if lazy_pending {
+                    return Out::General;
+                }
+                if parentless {
+                    return Out::Ret(0);
+                }
+                let ep_ref = engine.loopback.borrow();
+                let Some(ep) = ep_ref.as_ref() else { return Out::General };
+                if ep.side != Side::Client || ep.has_lazy.get() {
+                    return Out::General;
+                }
+                ep.bridge.send(Side::Client, Msg::Event { remote: id, args });
+                Out::Ret(0)
+            }
             Base::GetFullName => {
                 let name = linstance::full_name(engine, id);
                 push_bytes(state, name.as_bytes());
@@ -2525,7 +2791,9 @@ unsafe fn base_call(state: *mut ffi::lua_State, api: &Api, engine: &Engine, id: 
                     Ok(tag) => tag,
                     Err(out) => return out,
                 };
-                let has = engine.state.borrow().dom.at(id).cold().tags.iter().any(|t| t.as_bytes() == &*tag);
+                let dom_state = engine.state.borrow();
+                let inst = dom_state.dom.at(id);
+                let has = inst.has_cold() && inst.cold().tags.iter().any(|t| t.as_bytes() == &*tag);
                 ffi::lua_pushboolean(state, has as c_int);
                 Out::Ret(1)
             }

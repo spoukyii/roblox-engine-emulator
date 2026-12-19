@@ -271,6 +271,32 @@ struct CachedBytecode {
 static BYTECODE_CACHE: OnceLock<RwLock<FxHashMap<u64, Vec<CachedBytecode>>>> = OnceLock::new();
 
 #[derive(Clone)]
+struct CachedWrapped {
+    raw: Arc<[u8]>,
+    /// `Some(bc)` when wrapped with `local require=...` and compiled cleanly at opt=2, dbg=1, cov=0;
+    /// `None` when raw source contains `getfenv`/`setfenv` or wrapper compilation failed.
+    wrapped_bc: Option<Arc<[u8]>>,
+}
+
+static WRAPPED_BYTECODE_CACHE: OnceLock<RwLock<FxHashMap<u64, Vec<CachedWrapped>>>> = OnceLock::new();
+
+fn compile_static_once(cell: &'static OnceLock<Vec<u8>>, source: &'static str, opt: u8) -> &'static [u8] {
+    cell.get_or_init(|| {
+        mlua::chunk::Compiler::new()
+            .set_optimization_level(opt)
+            .set_debug_level(1)
+            .set_coverage_level(0)
+            .compile(source.as_bytes())
+            .expect("static lune helper chunk must compile")
+    })
+}
+
+static ENUM_WRAPPER_BC: OnceLock<Vec<u8>> = OnceLock::new();
+static ENV_HELPERS_BC: OnceLock<Vec<u8>> = OnceLock::new();
+static WAIT_FACTORY_BC: OnceLock<Vec<u8>> = OnceLock::new();
+static CANCEL_FACTORY_BC: OnceLock<Vec<u8>> = OnceLock::new();
+
+#[derive(Clone)]
 struct CachedProcessOutput {
     ok: bool,
     code: i32,
@@ -632,6 +658,29 @@ impl TraceState {
 }
 
 fn normalize_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    // Fast path: already-normalized relative or simple path (no backslashes, no //, no leading/trailing /, no . or .. segments)
+    if !bytes.is_empty() && bytes[0] != b'/' && bytes[bytes.len() - 1] != b'/' {
+        let mut clean = true;
+        let mut prev = 0u8;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\\' || (b == b'/' && prev == b'/') {
+                clean = false;
+                break;
+            }
+            if b == b'.' && (i == 0 || prev == b'/') {
+                let next = bytes.get(i + 1).copied();
+                if matches!(next, None | Some(b'/')) || (next == Some(b'.') && matches!(bytes.get(i + 2).copied(), None | Some(b'/'))) {
+                    clean = false;
+                    break;
+                }
+            }
+            prev = b;
+        }
+        if clean {
+            return raw.to_string();
+        }
+    }
     let mut path = raw.replace('\\', "/");
     let prefix = if path.starts_with('/') {
         "/".to_string()
@@ -1091,11 +1140,16 @@ fn bytes_from_lua(val: &LuaValue) -> LuaResult<Vec<u8>> {
 
 fn build_roblox_module(lua: &Lua) -> LuaResult<LuaTable> {
     let base = lune_roblox::module(lua.clone())?;
-    let module = lua.create_table()?;
-    for pair in base.pairs::<LuaValue, LuaValue>() {
-        let (k, v) = pair?;
-        module.raw_set(k, v)?;
-    }
+    let module = if base.is_readonly() {
+        let copy = lua.create_table_with_capacity(0, 48)?;
+        for pair in base.pairs::<LuaValue, LuaValue>() {
+            let (k, v) = pair?;
+            copy.raw_set(k, v)?;
+        }
+        copy
+    } else {
+        base.clone()
+    };
 
     install_native_vector3(lua, &module)?;
 
@@ -1188,9 +1242,9 @@ fn build_roblox_module(lua: &Lua) -> LuaResult<LuaTable> {
     module.raw_set("NumberRange", nr_tbl)?;
 
     let real_enums: LuaValue = module.raw_get("Enum")?;
-    let enum_wrapper: LuaValue = lua
-        .load(
-            r#"
+    let enum_bc = compile_static_once(
+        &ENUM_WRAPPER_BC,
+        r#"
             local real = ...
             local function makeEnum(enumName, items)
                 local enumObj
@@ -1249,7 +1303,11 @@ fn build_roblox_module(lua: &Lua) -> LuaResult<LuaTable> {
                 end,
             })
             "#,
-        )
+        1,
+    );
+    let enum_wrapper: LuaValue = lua
+        .load(enum_bc)
+        .set_mode(mlua::chunk::ChunkMode::Binary)
         .call(real_enums)?;
     module.raw_set("Enum", enum_wrapper)?;
 
@@ -1802,9 +1860,9 @@ struct EnvHelpers {
 }
 
 fn create_env_helpers(lua: &Lua, globals_mt: LuaTable) -> LuaResult<EnvHelpers> {
-    let factory: LuaFunction = lua
-        .load(
-            r#"
+    let bc = compile_static_once(
+        &ENV_HELPERS_BC,
+        r#"
             local globals, globals_mt = ...
             local clone = table.clone
             local setmt = setmetatable
@@ -1822,7 +1880,11 @@ fn create_env_helpers(lua: &Lua, globals_mt: LuaTable) -> LuaResult<EnvHelpers> 
             end
             return merge_with_globals, clone
             "#,
-        )
+        2,
+    );
+    let factory: LuaFunction = lua
+        .load(bc)
+        .set_mode(mlua::chunk::ChunkMode::Binary)
         .into_function()?;
     apply_codegen(lua, &factory, true);
     let (merge_with_globals, clone_table): (LuaFunction, LuaFunction) =
@@ -1832,6 +1894,18 @@ fn create_env_helpers(lua: &Lua, globals_mt: LuaTable) -> LuaResult<EnvHelpers> 
         merge_with_globals,
         clone_table,
     })
+}
+
+fn ensure_env_helpers(lua: &Lua, rt: &LuneRuntime) -> LuaResult<Rc<EnvHelpers>> {
+    if let Some(existing) = rt.env_helpers.borrow().as_ref() {
+        return Ok(existing.clone());
+    }
+    let globals_mt = lua.create_table_with_capacity(0, 1)?;
+    globals_mt.raw_set("__index", lua.globals())?;
+    globals_mt.set_readonly(true);
+    let helpers = Rc::new(create_env_helpers(lua, globals_mt)?);
+    *rt.env_helpers.borrow_mut() = Some(helpers.clone());
+    Ok(helpers)
 }
 
 fn build_chunk_env(lua: &Lua, env: LuaTable, inject_globals: bool, helpers: &EnvHelpers) -> LuaResult<LuaTable> {
@@ -2006,95 +2080,6 @@ fn build_luau_module(lua: &Lua, helpers: Rc<EnvHelpers>, rt: &Rc<LuneRuntime>) -
 // @lune/serde
 // ---------------------------------------------------------------------------
 
-fn json_to_lua(lua: &Lua, val: &Json) -> LuaResult<LuaValue> {
-    match val {
-        Json::Null => Ok(LuaValue::Nil),
-        Json::Bool(b) => Ok(LuaValue::Boolean(*b)),
-        Json::Number(n) => Ok(LuaValue::Number(n.as_f64().unwrap_or(0.0))),
-        Json::String(s) => Ok(LuaValue::String(lua.create_string(s)?)),
-        Json::Array(arr) => {
-            let tbl = lua.create_table_with_capacity(arr.len(), 0)?;
-            for (i, item) in arr.iter().enumerate() {
-                tbl.raw_set(i + 1, json_to_lua(lua, item)?)?;
-            }
-            Ok(LuaValue::Table(tbl))
-        }
-        Json::Object(map) => {
-            let tbl = lua.create_table_with_capacity(0, map.len())?;
-            for (k, v) in map {
-                tbl.raw_set(k.as_str(), json_to_lua(lua, v)?)?;
-            }
-            Ok(LuaValue::Table(tbl))
-        }
-    }
-}
-
-fn lua_to_json(val: &LuaValue, depth: usize) -> LuaResult<Json> {
-    if depth > 128 {
-        return Err(LuaError::runtime("serde.encode: recursion limit exceeded"));
-    }
-    match val {
-        LuaValue::Nil => Ok(Json::Null),
-        LuaValue::Boolean(b) => Ok(Json::Bool(*b)),
-        LuaValue::Integer(i) => Ok(Json::Number((*i).into())),
-        LuaValue::Number(n) => {
-            if !n.is_finite() {
-                return Ok(Json::Null);
-            }
-            if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) && *n != -0.0 {
-                Ok(Json::Number((*n as i64).into()))
-            } else {
-                serde_json::Number::from_f64(*n)
-                    .map(Json::Number)
-                    .ok_or_else(|| LuaError::runtime("serde.encode: invalid float"))
-            }
-        }
-        LuaValue::String(s) => Ok(Json::String(s.to_string_lossy())),
-        LuaValue::Table(t) => {
-            let len = t.raw_len();
-            let mut count = 0usize;
-            let mut all_array = true;
-            for pair in t.pairs::<LuaValue, LuaValue>() {
-                let (k, _) = pair?;
-                count += 1;
-                match k {
-                    LuaValue::Integer(i) if i >= 1 && (i as usize) <= len => {}
-                    LuaValue::Number(n) if n.fract() == 0.0 && n >= 1.0 && (n as usize) <= len => {}
-                    _ => all_array = false,
-                }
-            }
-            if count == 0 {
-                return Ok(Json::Array(Vec::new()));
-            }
-            if all_array && count == len {
-                let mut arr = Vec::with_capacity(len);
-                for i in 1..=len {
-                    let v: LuaValue = t.raw_get(i)?;
-                    arr.push(lua_to_json(&v, depth + 1)?);
-                }
-                Ok(Json::Array(arr))
-            } else {
-                let mut map = JsonMap::with_capacity(count);
-                for pair in t.pairs::<LuaValue, LuaValue>() {
-                    let (k, v) = pair?;
-                    let key_str = match k {
-                        LuaValue::String(s) => s.to_string_lossy(),
-                        LuaValue::Integer(i) => i.to_string(),
-                        LuaValue::Number(n) => n.to_string(),
-                        other => return Err(LuaError::runtime(format!("serde.encode: unsupported key type {}", other.type_name()))),
-                    };
-                    map.insert(key_str, lua_to_json(&v, depth + 1)?);
-                }
-                Ok(Json::Object(map))
-            }
-        }
-        other => Err(LuaError::runtime(format!(
-            "serde.encode: unsupported value type {}",
-            other.type_name()
-        ))),
-    }
-}
-
 /// Minimal RFC 3174 SHA-1 for `@lune/serde`'s `hash("sha1", ...)`.
 fn sha1_hex(data: &[u8]) -> String {
     let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
@@ -2143,32 +2128,36 @@ fn build_serde_module(lua: &Lua) -> LuaResult<LuaTable> {
 
     m.raw_set(
         "encode",
-        crate::lua::lua_fn(lua, |_, (fmt, val, pretty): (String, LuaValue, Option<bool>)| match fmt.as_str() {
-            "json" => {
-                let json = lua_to_json(&val, 0)?;
-                if pretty.unwrap_or(false) {
-                    serde_json::to_string_pretty(&json).map_err(LuaError::external)
-                } else {
-                    serde_json::to_string(&json).map_err(LuaError::external)
-                }
-            }
+        crate::lua::lua_fn(lua, |lua, (fmt, val, pretty): (String, LuaValue, Option<bool>)| match fmt.as_str() {
+            "json" => crate::lune_json::encode_from_lua(lua, &val, pretty.unwrap_or(false)),
             other => Err(LuaError::runtime(format!("serde.encode: unsupported format '{other}'"))),
         })?,
     )?;
 
     m.raw_set(
         "decode",
-        crate::lua::lua_fn(lua, |lua, (fmt, text): (String, LuaValue)| {
-            let bytes = bytes_from_lua(&text)?;
-            let s = String::from_utf8(bytes).map_err(|e| LuaError::runtime(format!("serde.decode: invalid utf-8: {e}")))?;
-            match fmt.as_str() {
-                "json" => {
-                    let parsed = crate::lune_json::decode(&s)
-                        .map_err(|e| LuaError::runtime(format!("serde.decode(json): {e}")))?;
-                    json_to_lua(lua, &parsed)
+        crate::lua::lua_fn(lua, |lua, (fmt, text): (String, LuaValue)| match fmt.as_str() {
+            "json" => match &text {
+                LuaValue::String(s) => {
+                    let bytes = s.as_bytes();
+                    let text = std::str::from_utf8(&bytes)
+                        .map_err(|e| LuaError::runtime(format!("serde.decode: invalid utf-8: {e}")))?;
+                    crate::lune_json::decode_to_lua(lua, text)
+                        .map_err(|e| LuaError::runtime(format!("serde.decode(json): {e}")))
                 }
-                other => Err(LuaError::runtime(format!("serde.decode: unsupported format '{other}'"))),
-            }
+                LuaValue::Buffer(b) => {
+                    let bytes = b.to_vec();
+                    let text = std::str::from_utf8(&bytes)
+                        .map_err(|e| LuaError::runtime(format!("serde.decode: invalid utf-8: {e}")))?;
+                    crate::lune_json::decode_to_lua(lua, text)
+                        .map_err(|e| LuaError::runtime(format!("serde.decode(json): {e}")))
+                }
+                other => Err(LuaError::runtime(format!(
+                    "expected string or buffer, got {}",
+                    other.type_name()
+                ))),
+            },
+            other => Err(LuaError::runtime(format!("serde.decode: unsupported format '{other}'"))),
         })?,
     )?;
 
@@ -2354,8 +2343,14 @@ fn build_task_module(lua: &Lua, rt: &Rc<LuneRuntime>) -> LuaResult<LuaTable> {
         });
         Ok(())
     })?;
+    let wait_bc = compile_static_once(
+        &WAIT_FACTORY_BC,
+        "local reg = ...; return function(secs) reg(coroutine.running(), secs); return coroutine.yield() end",
+        1,
+    );
     let wait_factory: LuaFunction = lua
-        .load("local reg = ...; return function(secs) reg(coroutine.running(), secs); return coroutine.yield() end")
+        .load(wait_bc)
+        .set_mode(mlua::chunk::ChunkMode::Binary)
         .into_function()?;
     let wait_fn: LuaFunction = wait_factory.call(register_wait)?;
     m.raw_set("wait", wait_fn)?;
@@ -2365,8 +2360,14 @@ fn build_task_module(lua: &Lua, rt: &Rc<LuneRuntime>) -> LuaResult<LuaTable> {
         r.tasks.borrow_mut().cancelled.insert(thread.to_pointer());
         Ok(())
     })?;
+    let cancel_bc = compile_static_once(
+        &CANCEL_FACTORY_BC,
+        "local mark = ...; return function(th) mark(th); if coroutine.status(th) == 'suspended' then pcall(coroutine.close, th) end end",
+        1,
+    );
     let cancel_factory: LuaFunction = lua
-        .load("local mark = ...; return function(th) mark(th); if coroutine.status(th) == 'suspended' then pcall(coroutine.close, th) end end")
+        .load(cancel_bc)
+        .set_mode(mlua::chunk::ChunkMode::Binary)
         .into_function()?;
     let cancel_fn: LuaFunction = cancel_factory.call(cancel_mark)?;
     m.raw_set("cancel", cancel_fn)?;
@@ -2546,15 +2547,41 @@ fn resolve_relative_module(rt: &LuneRuntime, base_dir: &str, target: &str) -> Lu
     )))
 }
 
+fn get_or_build_builtin(lua: &Lua, rt: &Rc<LuneRuntime>, target: &str) -> LuaResult<Option<LuaValue>> {
+    if !target.starts_with("@lune/") {
+        return Ok(None);
+    }
+    if let Some(builtins) = rt.builtins.borrow().as_ref() {
+        let hit: LuaValue = builtins.raw_get(target)?;
+        if !matches!(hit, LuaValue::Nil) {
+            return Ok(Some(hit));
+        }
+    }
+    let built: LuaTable = match target {
+        "@lune/fs" => build_fs_module(lua, rt)?,
+        "@lune/luau" => {
+            let helpers = ensure_env_helpers(lua, rt)?;
+            build_luau_module(lua, helpers, rt)?
+        }
+        "@lune/process" => build_process_module(lua, rt)?,
+        "@lune/roblox" => build_roblox_module(lua)?,
+        "@lune/serde" => build_serde_module(lua)?,
+        "@lune/stdio" => build_stdio_module(lua, rt)?,
+        "@lune/task" => build_task_module(lua, rt)?,
+        _ => return Ok(None),
+    };
+    if let Some(builtins) = rt.builtins.borrow().as_ref() {
+        builtins.raw_set(target, built.clone())?;
+    }
+    Ok(Some(LuaValue::Table(built)))
+}
+
 fn make_require(lua: &Lua, rt: &Rc<LuneRuntime>, module_path: String) -> LuaResult<LuaFunction> {
     let (parent_dir, self_dir) = module_bases(&module_path);
     let rt = rt.clone();
     crate::lua::lua_fn(lua, move |lua, target: String| -> LuaResult<LuaValue> {
-        if let Some(builtins) = rt.builtins.borrow().as_ref() {
-            let hit: LuaValue = builtins.raw_get(target.as_str())?;
-            if !matches!(hit, LuaValue::Nil) {
-                return Ok(hit);
-            }
+        if let Some(hit) = get_or_build_builtin(lua, &rt, &target)? {
+            return Ok(hit);
         }
         let resolved = if target.starts_with("./") || target.starts_with("../") {
             resolve_relative_module(&rt, &parent_dir, &target)?
@@ -2581,37 +2608,61 @@ fn make_require(lua: &Lua, rt: &Rc<LuneRuntime>, module_path: String) -> LuaResu
     })
 }
 
+fn wrapped_bytecode_cached(raw_bytes: &Arc<[u8]>) -> Option<Arc<[u8]>> {
+    let cache = WRAPPED_BYTECODE_CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
+    let key = hash_bytes(raw_bytes, 2, 1, 0);
+    if let Ok(guard) = cache.read()
+        && let Some(bucket) = guard.get(&key)
+        && let Some(entry) = bucket.iter().find(|e| Arc::ptr_eq(&e.raw, raw_bytes) || e.raw.as_ref() == raw_bytes.as_ref())
+    {
+        return entry.wrapped_bc.clone();
+    }
+    let source = String::from_utf8_lossy(raw_bytes);
+    let wrapped_bc = if !source.contains("getfenv") && !source.contains("setfenv") {
+        let wrapped = format!(
+            "local require=...;return function(...){}\nend",
+            sanitize_for_wrapper(&source)
+        );
+        compile_cached(wrapped.as_bytes(), 2, 1, 0).ok()
+    } else {
+        None
+    };
+    if let Ok(mut guard) = cache.write() {
+        let bucket = guard.entry(key).or_default();
+        if !bucket.iter().any(|e| Arc::ptr_eq(&e.raw, raw_bytes) || e.raw.as_ref() == raw_bytes.as_ref()) {
+            bucket.push(CachedWrapped {
+                raw: raw_bytes.clone(),
+                wrapped_bc: wrapped_bc.clone(),
+            });
+        }
+    }
+    wrapped_bc
+}
+
 fn load_file_chunk(lua: &Lua, rt: &Rc<LuneRuntime>, file_path: &str) -> LuaResult<LuaFunction> {
     let (norm, raw_bytes) = rt
         .cached_read_file(file_path)
         .map_err(|e| LuaError::runtime(format!("cannot read '{file_path}': {e}")))?;
     rt.trace.borrow_mut().record_file_read_norm(&norm);
-    let source = String::from_utf8_lossy(&raw_bytes);
     let child_require = make_require(lua, rt, norm.clone())?;
 
     // Keep Luau safeenv + native JIT by binding `local require = ...` whenever getfenv/setfenv are absent.
-    if !source.contains("getfenv") && !source.contains("setfenv") {
-        let wrapped = format!(
-            "local require=...;return function(...){}\nend",
-            sanitize_for_wrapper(&source)
-        );
-        if let Ok(bc) = compile_cached(wrapped.as_bytes(), 2, 1, 0)
-            && let Ok(factory) = lua
-                .load(&*bc)
-                .set_mode(mlua::chunk::ChunkMode::Binary)
-                .set_name(format!("={norm}"))
-                .into_function()
-        {
-            apply_codegen(lua, &factory, true);
-            let chunk: LuaFunction = factory.call(child_require.clone())?;
-            return Ok(chunk);
-        }
+    if let Some(bc) = wrapped_bytecode_cached(&raw_bytes)
+        && let Ok(factory) = lua
+            .load(&*bc)
+            .set_mode(mlua::chunk::ChunkMode::Binary)
+            .set_name(format!("={norm}"))
+            .into_function()
+    {
+        apply_codegen(lua, &factory, true);
+        let chunk: LuaFunction = factory.call(child_require.clone())?;
+        return Ok(chunk);
     }
 
-    let bc = compile_cached(source.as_bytes(), 2, 1, 0)?;
+    let bc = compile_cached(&raw_bytes, 2, 1, 0)?;
     let env = lua.create_table_with_capacity(0, 1)?;
     env.raw_set("require", child_require)?;
-    let env_helpers = rt.env_helpers.borrow().clone().expect("env_helpers initialized");
+    let env_helpers = ensure_env_helpers(lua, rt)?;
     let merged = build_chunk_env(lua, env, true, &env_helpers)?;
     let chunk = lua
         .load(&*bc)
@@ -2730,12 +2781,6 @@ fn run_one(
         })?;
         globals.raw_set("getfenv", wrapped_getfenv)?;
 
-        let globals_mt = lua.create_table_with_capacity(0, 1)?;
-        globals_mt.raw_set("__index", globals.clone())?;
-        globals_mt.set_readonly(true);
-        let env_helpers = Rc::new(create_env_helpers(&lua, globals_mt)?);
-        *rt.env_helpers.borrow_mut() = Some(env_helpers.clone());
-
         let r = rt.clone();
         globals.raw_set(
             "print",
@@ -2753,15 +2798,7 @@ fn run_one(
             })?,
         )?;
 
-        let builtins = lua.create_table()?;
-        builtins.raw_set("@lune/fs", build_fs_module(&lua, &rt)?)?;
-        builtins.raw_set("@lune/luau", build_luau_module(&lua, env_helpers, &rt)?)?;
-        builtins.raw_set("@lune/process", build_process_module(&lua, &rt)?)?;
-        builtins.raw_set("@lune/roblox", build_roblox_module(&lua)?)?;
-        builtins.raw_set("@lune/serde", build_serde_module(&lua)?)?;
-        builtins.raw_set("@lune/stdio", build_stdio_module(&lua, &rt)?)?;
-        builtins.raw_set("@lune/task", build_task_module(&lua, &rt)?)?;
-        builtins.set_readonly(true);
+        let builtins = lua.create_table_with_capacity(0, 8)?;
         *rt.builtins.borrow_mut() = Some(builtins);
 
         let entry_norm = normalize_path(script);
@@ -2892,23 +2929,25 @@ fn batch_cli(spec_path: &str) -> i32 {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
         .clamp(1, total);
 
-    let queue = Arc::new(Mutex::new(spec.jobs.into_iter().enumerate().collect::<VecDeque<_>>()));
+    let jobs = Arc::new(spec.jobs);
+    let next_idx = Arc::new(AtomicUsize::new(0));
     let results: Arc<Mutex<Vec<Option<Json>>>> = Arc::new(Mutex::new(vec![None; total]));
     let fs_cache = Arc::new(BatchFsCache::new());
     let mut handles = Vec::with_capacity(workers);
 
     for worker_idx in 0..workers {
-        let queue = queue.clone();
+        let jobs = jobs.clone();
+        let next_idx = next_idx.clone();
         let results = results.clone();
         let fs_cache = fs_cache.clone();
         let handle = std::thread::Builder::new()
             .name(format!("ree-lune-{worker_idx}"))
             .stack_size(64 << 20)
             .spawn(move || loop {
-                let next = queue.lock().ok().and_then(|mut q| q.pop_front());
-                let Some((index, job)) = next else { break };
+                let index = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(job) = jobs.get(index) else { break };
                 let started = Instant::now();
-                let outcome = run_one(&job.script, job.args, true, job.trace, Some(fs_cache.clone()));
+                let outcome = run_one(&job.script, job.args.clone(), true, job.trace, Some(fs_cache.clone()));
                 let wall = started.elapsed().as_secs_f64();
                 let mut obj = json!({
                     "id": job.id,

@@ -228,6 +228,12 @@ impl IdMap {
         (generation == from.generation).then_some(to)
     }
 
+    pub fn reserve(&mut self, slots: usize) {
+        if self.slots.capacity() < slots {
+            self.slots.reserve(slots - self.slots.len());
+        }
+    }
+
     pub fn set(&mut self, from: InstanceId, to: InstanceId) {
         let index = from.index as usize;
         if self.slots.len() <= index {
@@ -292,6 +298,10 @@ pub struct Bridge {
     pub server: RefCell<Option<(mlua::WeakLua, std::rc::Weak<crate::Engine>)>>,
     /// [server to client, client to server]
     streams: [RefCell<Stream>; 2],
+    /// Fast idle-frame guards: whether each sender side has open/unreliable messages to seal
+    has_open: [Cell<bool>; 2],
+    /// Earliest due receiver frame in each sender stream's sealed queue (`u64::MAX` when empty)
+    next_due: [Cell<u64>; 2],
     /// Frames each side started (its receive points so far)
     frames: [Cell<u64>; 2],
     pub ids: RefCell<Ids>,
@@ -354,6 +364,8 @@ impl Bridge {
             bit: std::cell::Cell::new(1),
             server: RefCell::new(None),
             streams: Default::default(),
+            has_open: [Cell::new(false), Cell::new(false)],
+            next_due: [Cell::new(u64::MAX), Cell::new(u64::MAX)],
             frames: Default::default(),
             ids: Default::default(),
             player: Cell::new(None),
@@ -383,16 +395,22 @@ impl Bridge {
     }
 
     /// Queues a reliable message `from` a side, in order with its others (dropped once the client is cut off)
+    #[inline]
     pub fn send(&self, from: Side, message: Msg) {
         if !self.cut.get() {
-            self.streams[from.index()].borrow_mut().open.push(message);
+            let idx = from.index();
+            self.streams[idx].borrow_mut().open.push(message);
+            self.has_open[idx].set(true);
         }
     }
 
     /// Queues an unreliable event: after the frame's reliable messages (dropped once the client is cut off)
+    #[inline]
     pub fn send_unreliable(&self, from: Side, message: Msg) {
         if !self.cut.get() {
-            self.streams[from.index()].borrow_mut().unreliable.push(message);
+            let idx = from.index();
+            self.streams[idx].borrow_mut().unreliable.push(message);
+            self.has_open[idx].set(true);
         }
     }
 
@@ -401,31 +419,74 @@ impl Bridge {
     /// waiting calls never return). Batches already sealed still arrive.
     pub fn cut_off(&self) {
         self.cut.set(true);
-        for stream in &self.streams {
+        for (idx, stream) in self.streams.iter().enumerate() {
             let mut stream = stream.borrow_mut();
             stream.open.clear();
             stream.unreliable.clear();
+            self.has_open[idx].set(false);
         }
     }
 
     /// The sender's frame ended: what it sent goes out, due at the other side's frame `latency` frames after its last
     /// started one
+    #[inline]
     pub fn seal(&self, from: Side) {
+        let idx = from.index();
+        if !self.has_open[idx].get() {
+            return;
+        }
+        self.seal_slow(from);
+    }
+
+    #[inline(never)]
+    fn seal_slow(&self, from: Side) {
+        let idx = from.index();
+        self.has_open[idx].set(false);
         let receiver = from.other();
         let due = self.frames[receiver.index()].get() + u64::from(self.latency);
-        let mut stream = self.streams[from.index()].borrow_mut();
+        let mut stream = self.streams[idx].borrow_mut();
         let count = stream.open.len() + stream.unreliable.len();
         if count > 0 {
-            self.stats.borrow_mut().messages[from.index()] += count as u64;
+            self.stats.borrow_mut().messages[idx] += count as u64;
+            stream.seal(due);
+            self.next_due[idx].set(stream.sealed.front().map_or(u64::MAX, |b| b.due));
         }
-        stream.seal(due);
+    }
+
+    /// Appends `extra` reliable messages to `from`'s open batch and seals in one stream borrow.
+    pub(super) fn seal_with(&self, from: Side, extra: Vec<Msg>) {
+        let idx = from.index();
+        if extra.is_empty() && !self.has_open[idx].get() {
+            return;
+        }
+        self.has_open[idx].set(false);
+        let due = self.frames[from.other().index()].get() + u64::from(self.latency);
+        let mut stream = self.streams[idx].borrow_mut();
+        if !extra.is_empty() {
+            if stream.open.is_empty() {
+                stream.open = extra;
+            } else {
+                stream.open.extend(extra);
+            }
+        }
+        let count = stream.open.len() + stream.unreliable.len();
+        if count > 0 {
+            self.stats.borrow_mut().messages[idx] += count as u64;
+            stream.seal(due);
+            self.next_due[idx].set(stream.sealed.front().map_or(u64::MAX, |b| b.due));
+        }
     }
 
     /// The server's frame ended in a session of several clients: its messages for this bridge's client (those of `shared` its bit
     /// names, and the unreliable events the server sent it) go out, due as [`Bridge::seal`]'s; `count` of them are its client's
     pub fn seal_shared(&self, shared: &std::rc::Rc<Shared>, count: usize) {
+        let idx = Side::Server.index();
+        if count == 0 && !self.has_open[idx].get() {
+            return;
+        }
+        self.has_open[idx].set(false);
         let due = self.frames[Side::Client.index()].get() + u64::from(self.latency);
-        let mut stream = self.streams[Side::Server.index()].borrow_mut();
+        let mut stream = self.streams[idx].borrow_mut();
         // (a session's server sends its reliable messages through the shared list: its own open list stays empty)
         let open = std::mem::take(&mut stream.open);
         let unreliable = std::mem::take(&mut stream.unreliable);
@@ -433,7 +494,7 @@ impl Bridge {
         if total == 0 {
             return;
         }
-        self.stats.borrow_mut().messages[Side::Server.index()] += total as u64;
+        self.stats.borrow_mut().messages[idx] += total as u64;
         if count > 0 || !open.is_empty() {
             let shared = (count > 0).then(|| (shared.clone(), self.bit.get()));
             stream.sealed.push_back(Batch { due, messages: open, shared });
@@ -442,20 +503,41 @@ impl Bridge {
         if !unreliable.is_empty() {
             stream.sealed.push_back(Batch { due, messages: unreliable, shared: None });
         }
+        self.next_due[idx].set(stream.sealed.front().map_or(u64::MAX, |b| b.due));
     }
 
     /// `side` starts a frame: the messages due for it now, in order (none: one compare, no allocation)
     pub fn begin_frame(&self, side: Side) -> Option<Vec<Msg>> {
         let frame = self.frames[side.index()].get() + 1;
         self.frames[side.index()].set(frame);
-        self.streams[side.other().index()].borrow_mut().take_due(frame)
+        let from = side.other().index();
+        if self.next_due[from].get() > frame {
+            return None;
+        }
+        let mut stream = self.streams[from].borrow_mut();
+        let out = stream.take_due(frame);
+        self.next_due[from].set(stream.sealed.front().map_or(u64::MAX, |b| b.due));
+        out
     }
 
     /// `side` starts a frame: the messages due for it now without cloning shared server lists (none: one compare, no allocation)
+    #[inline]
     pub(super) fn take_due(&self, side: Side) -> Option<Due> {
         let frame = self.frames[side.index()].get() + 1;
         self.frames[side.index()].set(frame);
-        self.streams[side.other().index()].borrow_mut().take_due_raw(frame)
+        let from = side.other().index();
+        if self.next_due[from].get() > frame {
+            return None;
+        }
+        self.take_due_slow(from, frame)
+    }
+
+    #[inline(never)]
+    fn take_due_slow(&self, from: usize, frame: u64) -> Option<Due> {
+        let mut stream = self.streams[from].borrow_mut();
+        let out = stream.take_due_raw(frame);
+        self.next_due[from].set(stream.sealed.front().map_or(u64::MAX, |b| b.due));
+        out
     }
 
     /// Messages on their way, both ways (tests)

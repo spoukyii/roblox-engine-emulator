@@ -554,20 +554,59 @@ impl<T> Distinct<T> {
 }
 
 /// The text of a plan being converted: distinct byte strings, one after another.
+/// Bucketed by content hash into `bytes` directly (zero per-string `Box<[u8]>` heap allocations).
 #[derive(Default)]
 struct Text {
     bytes: Vec<u8>,
-    index: FxHashMap<Box<[u8]>, Span>,
+    index: FxHashMap<u64, TextBucket>,
+}
+
+enum TextBucket {
+    One(Span),
+    Many(Vec<Span>),
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(bytes);
+    h.finish()
 }
 
 impl Text {
     fn add(&mut self, bytes: &[u8]) -> Span {
-        if let Some(&span) = self.index.get(bytes) {
-            return span;
+        let hash = hash_bytes(bytes);
+        if let Some(bucket) = self.index.get(&hash) {
+            match bucket {
+                TextBucket::One(span) => {
+                    if &self.bytes[span.range()] == bytes {
+                        return *span;
+                    }
+                }
+                TextBucket::Many(spans) => {
+                    for &span in spans {
+                        if &self.bytes[span.range()] == bytes {
+                            return span;
+                        }
+                    }
+                }
+            }
         }
         let span = Span { start: self.bytes.len() as u32, len: bytes.len() as u32 };
         self.bytes.extend_from_slice(bytes);
-        self.index.insert(bytes.into(), span);
+        match self.index.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(TextBucket::One(span));
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => match e.get_mut() {
+                TextBucket::One(existing) => {
+                    let prev = *existing;
+                    *e.get_mut() = TextBucket::Many(vec![prev, span]);
+                }
+                TextBucket::Many(list) => list.push(span),
+            },
+        }
         span
     }
 }
@@ -786,7 +825,7 @@ impl ModelPlan {
         let mut values: Distinct<PlanVal> = Distinct::default();
         let mut shared: Distinct<FlatVariant> = Distinct::default();
         let mut others: Distinct<FlatVariant> = Distinct::default();
-        let mut props: Vec<Prop> = Vec::new();
+        let mut props: Vec<Prop> = Vec::with_capacity(nodes.len().saturating_mul(4));
         let mut attributes: Vec<(Span, PlanAttribute)> = Vec::new();
         let mut tags: Vec<Span> = Vec::new();
         let mut extras: Vec<PlanExtra> = Vec::new();
@@ -1176,9 +1215,11 @@ impl ModelPlan {
         let mut result = Vec::new();
         {
             let mut state = engine.state.borrow_mut();
+            state.dom.reserve(self.nodes.len());
             for node in self.nodes.iter() {
                 let name = texts.get(self, node.name);
-                let id = core::create_named_str(&mut state, reflection, node.class, name);
+                let id = core::create(&mut state, reflection, node.class);
+                state.dom.at_mut(id).name = name;
                 match node.parent() {
                     Some(index) => state.dom.attach(id, ids[index as usize]),
                     None => {
@@ -1190,13 +1231,16 @@ impl ModelPlan {
                 }
                 ids.push(id);
             }
+            if !ids.is_empty() {
+                state.dom.name_version = state.dom.name_version.wrapping_add(1);
+            }
         }
         for warning in &self.warnings {
             engine.warn(warning.clone());
         }
         let mut state = engine.state.borrow_mut();
         for (index, &id) in ids.iter().enumerate() {
-            fill(&mut state, reflection, self, index as u32, id, &mut texts, None, |target| ids[target as usize]);
+            fill_direct(&mut state, reflection, self, index as u32, id, &mut texts, |target| ids[target as usize]);
         }
         // (the instances holding Rojo's Ref attributes, which a project's mount resolves: project::resolve_rojo_refs)
         for (index, &id) in ids.iter().enumerate() {
@@ -1617,6 +1661,74 @@ fn made_or_nil(id: InstanceId) -> Value {
     if id == UNMADE { Value::Nil } else { Value::Instance(id) }
 }
 
+/// Fast single-allocation [`fill`] for eager [`ModelPlan::instantiate`] where `id` was created
+/// with empty `props` and `instance.name` already set (avoids per-node `raw_set_silent` + `Props` reallocation).
+fn fill_direct(state: &mut State, reflection: &Reflection, plan: &ModelPlan, index: u32, id: InstanceId, texts: &mut Texts, resolve: impl Fn(u32) -> InstanceId) {
+    let node = &plan.nodes[index as usize];
+    let extra = plan.extra(node).copied().unwrap_or_default();
+    let tag_slice = &plan.tags[extra.tags.range()];
+    let tags: Vec<Str> = if tag_slice.is_empty() {
+        Vec::new()
+    } else {
+        let tags: Vec<Str> = tag_slice.iter().map(|&tag| texts.get(plan, tag)).collect();
+        for tag in &tags {
+            services::note_tag(state, id, tag);
+        }
+        tags
+    };
+    let own = &plan.props[node.props.range()];
+    let instance = state.dom.at_mut(id);
+    const NAME: NameId = K::Name as NameId;
+    let mut props = Vec::with_capacity(own.len() + 1);
+    let mut name_inserted = false;
+    for &Prop { name, value } in own {
+        if !name_inserted && name >= NAME {
+            name_inserted = true;
+            if name > NAME {
+                props.push((NAME, Value::String(instance.name.clone())));
+            }
+        }
+        let value = if value & NODE_REF != 0 {
+            made_or_nil(resolve(value & !NODE_REF))
+        } else {
+            plan.value(reflection, texts, value)
+        };
+        props.push((name, value));
+    }
+    if !name_inserted {
+        props.push((NAME, Value::String(instance.name.clone())));
+    }
+    instance.props = Props::Own(props);
+    if node.refs != 0 {
+        instance.flags |= flags::HOLDS_REFS;
+    }
+    let attr_slice = &plan.attributes[extra.attributes.range()];
+    if !attr_slice.is_empty() {
+        let attributes = attr_slice
+            .iter()
+            .map(|attribute| {
+                let value = match attribute.get() {
+                    Some(PlanAttribute::Value(value)) => plan_value(plan, reflection, texts, &value),
+                    Some(PlanAttribute::Instance(target)) => made_or_nil(resolve(target)),
+                    None => Value::Nil,
+                };
+                (texts.get(plan, attribute.name), value)
+            })
+            .collect::<Vec<_>>()
+            .into();
+        instance.set_attributes(attributes);
+    }
+    if !tags.is_empty() {
+        instance.set_tags(tags.into());
+    }
+    if let Some(code) = extra.code() {
+        instance.set_source(Some(Rc::from(plan.bytes(code))));
+    }
+    if node.unmodeled.len > 0 {
+        instance.cold_mut().unmodeled = Some(Unmodeled { table: plan.unmodeled.clone(), span: node.unmodeled });
+    }
+}
+
 /// Stores a made plan node's properties, attributes, tags, source and unmodeled values on `id`
 /// (`resolve` gives the instance made for a node it references). With `table` (a lazy import's), a node
 /// without instance references whose instance stores only its Name reads its properties through it.
@@ -1946,9 +2058,233 @@ fn full_dom_name(model: &WeakDom, referent: Ref) -> String {
     parts.join(".")
 }
 
-/// ConvertLune for `roots` of a decoded model.
+/// Converts a single `rbx_dom_weak::Variant` directly into an engine `Value` without building a `ModelPlan`.
+#[inline]
+fn direct_dom_value(reflection: &Reflection, variant: &Variant) -> Option<Value> {
+    Some(match variant {
+        Variant::String(s) => Value::String(Str::from(s.as_str())),
+        Variant::BinaryString(s) => Value::String(Str::new(s.as_ref())),
+        Variant::Attributes(attributes) => Value::String(Str::new(&value::attribute_bytes(attributes))),
+        Variant::ContentId(s) => Value::String(Str::from(s.as_str())),
+        Variant::CFrame(c) | Variant::OptionalCFrame(Some(c)) => Value::Dom(Rc::new(Variant::CFrame(*c))),
+        other => value::from_dom(reflection, other)?,
+    })
+}
+
+/// ConvertLune for `roots` of a decoded model: converts directly from `WeakDom` into `Dom`
+/// without building and discarding an intermediate serialized `ModelPlan`.
 pub fn convert_instances(engine: &Engine, model: &WeakDom, roots: &[Ref], parent: Option<InstanceId>) -> Vec<InstanceId> {
-    Arc::new(ModelPlan::new(&engine.reflection, model, roots)).instantiate(engine, parent)
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let reflection = &engine.reflection;
+    let folder = reflection.class_id("Folder").expect("Folder");
+    let mut memo = ConvertMemo::default();
+    let mut order: Vec<(Ref, u32, ClassId)> = Vec::new();
+    let mut warnings = Vec::new();
+    let mut stack: Vec<(Ref, u32)> = roots.iter().rev().map(|&root| (root, NO_PARENT)).collect();
+    while let Some((referent, parent_idx)) = stack.pop() {
+        let source = model.get_by_ref(referent).expect("model instance");
+        let known = *memo.classes.entry(source.class).or_insert_with(|| reflection.class_id(source.class.as_str()));
+        let class = known.unwrap_or_else(|| {
+            let full = full_dom_name(model, referent);
+            warnings.push(format!("snapshot: unknown class {} ({full}); imported as Folder", source.class));
+            folder
+        });
+        let index = order.len() as u32;
+        order.push((referent, parent_idx, class));
+        let children = source.children();
+        if !children.is_empty() {
+            stack.extend(children.iter().rev().map(|&child| (child, index)));
+        }
+    }
+    let count = order.len();
+    let mut ids: Vec<InstanceId> = Vec::with_capacity(count);
+    let mut indices: FxHashMap<Ref, InstanceId> = FxHashMap::with_capacity_and_hasher(count, Default::default());
+    let mut result = Vec::with_capacity(roots.len());
+    {
+        let mut state = engine.state.borrow_mut();
+        state.dom.reserve(count);
+        for &(referent, parent_idx, class) in &order {
+            let source = model.get_by_ref(referent).expect("model instance");
+            let id = core::create(&mut state, reflection, class);
+            state.dom.at_mut(id).name = Str::from(source.name.as_str());
+            if parent_idx != NO_PARENT {
+                state.dom.attach(id, ids[parent_idx as usize]);
+            } else {
+                if let Some(parent) = parent {
+                    state.dom.attach(id, parent);
+                }
+                result.push(id);
+            }
+            ids.push(id);
+            indices.insert(referent, id);
+        }
+        if !ids.is_empty() {
+            state.dom.name_version = state.dom.name_version.wrapping_add(1);
+        }
+    }
+    for warning in warnings {
+        engine.warn(warning);
+    }
+    let (attributes_key, tags_key, source_key) = (rbx_dom_weak::ustr("Attributes"), rbx_dom_weak::ustr("Tags"), rbx_dom_weak::ustr("Source"));
+    const NAME: NameId = K::Name as NameId;
+    let mut own: Vec<(NameId, Value)> = Vec::new();
+    let mut unmodeled_list: Vec<(String, Variant)> = Vec::new();
+    let mut tag_list: Vec<Str> = Vec::new();
+    let mut state = engine.state.borrow_mut();
+    for (idx, &(referent, _, class)) in order.iter().enumerate() {
+        let id = ids[idx];
+        let source = model.get_by_ref(referent).expect("model instance");
+        own.clear();
+        unmodeled_list.clear();
+        let mut has_refs = false;
+        for (&name, variant) in &source.properties {
+            let name_id = match memo.plan(reflection, class, name) {
+                PropertyPlan::Skip => continue,
+                PropertyPlan::Unmodeled => {
+                    if !matches!(variant, Variant::Ref(_)) {
+                        unmodeled_list.push((name.as_str().to_string(), variant.clone()));
+                    }
+                    continue;
+                }
+                PropertyPlan::Modeled(name_id) => name_id,
+            };
+            let converted = match variant {
+                Variant::Ref(target) => indices.get(target).map(|&target_id| {
+                    has_refs = true;
+                    Value::Instance(target_id)
+                }),
+                Variant::Enum(item) => memo.enum_value(reflection, source.class, name, item.to_u32()).map(Value::EnumItem),
+                other => direct_dom_value(reflection, other),
+            };
+            if let Some(value) = converted {
+                own.push((name_id, value));
+            }
+        }
+        for &(name_id, string, sibling) in memo.content(reflection, class).iter() {
+            let stored = match source.properties.get(&string) {
+                Some(Variant::ContentId(id)) => !id.as_str().is_empty(),
+                Some(Variant::String(id)) => !id.is_empty(),
+                Some(_) => true,
+                None => false,
+            };
+            if stored {
+                continue;
+            }
+            if let Some(Variant::Content(content)) = source.properties.get(&sibling)
+                && let Some(uri) = content.as_uri()
+            {
+                let value = Value::String(Str::from(uri));
+                match own.iter_mut().find(|(n, _)| *n == name_id) {
+                    Some(entry) => entry.1 = value,
+                    None => own.push((name_id, value)),
+                }
+            }
+        }
+        if own.len() > 1 {
+            own.sort_by_key(|(name, _)| *name);
+            own.dedup_by_key(|(name, _)| *name);
+        }
+        // Merge stored Name in sorted NameId order into one exact-sized Props::Own Vec.
+        let mut props = Vec::with_capacity(own.len() + 1);
+        let mut name_inserted = false;
+        let name_val = state.dom.at(id).name.clone();
+        for (name, value) in own.drain(..) {
+            if !name_inserted && name >= NAME {
+                name_inserted = true;
+                if name > NAME {
+                    props.push((NAME, Value::String(name_val.clone())));
+                }
+            }
+            props.push((name, value));
+        }
+        if !name_inserted {
+            props.push((NAME, Value::String(name_val)));
+        }
+        {
+            let instance = state.dom.at_mut(id);
+            instance.props = Props::Own(props);
+            if has_refs {
+                instance.flags |= flags::HOLDS_REFS;
+            }
+        }
+        // Attributes (also note Rojo_Id / Rojo_Target_* refs)
+        let mut holds_rojo = false;
+        if let Some(Variant::Attributes(list)) = source.properties.get(&attributes_key) {
+            let mut attrs: Vec<(Str, Value)> = Vec::new();
+            for (attr_name, variant) in list.iter() {
+                let nb = attr_name.as_bytes();
+                if nb == b"Rojo_Id" || nb.starts_with(b"Rojo_Target_") {
+                    holds_rojo = true;
+                }
+                let converted = match variant {
+                    Variant::Ref(target) => indices.get(target).map(|&target_id| {
+                        has_refs = true;
+                        Value::Instance(target_id)
+                    }),
+                    Variant::Enum(item) => dom_enum_value(reflection, source.class.as_str(), attr_name, item.to_u32()),
+                    Variant::EnumItem(item) => reflection
+                        .enum_id(&item.ty)
+                        .and_then(|eid| reflection.enums[eid as usize].by_value.get(&(item.value as i64)).copied())
+                        .map(Value::EnumItem),
+                    other => direct_dom_value(reflection, other),
+                };
+                if let Some(value) = converted {
+                    attrs.push((Str::from(attr_name.as_str()), value));
+                }
+            }
+            if !attrs.is_empty() {
+                let instance = state.dom.at_mut(id);
+                if has_refs {
+                    instance.flags |= flags::HOLDS_REFS;
+                }
+                instance.set_attributes(attrs.into());
+            }
+        }
+        // Tags (deduplicated preserving first occurrence)
+        tag_list.clear();
+        match source.properties.get(&tags_key) {
+            Some(Variant::Tags(list)) => {
+                for tag in list.iter() {
+                    let s = Str::from(tag);
+                    if !tag_list.contains(&s) {
+                        tag_list.push(s);
+                    }
+                }
+            }
+            Some(Variant::SharedString(names)) => {
+                for name in names.data().split(|&byte| byte == 0).filter(|name| !name.is_empty()) {
+                    let s = Str::new(name);
+                    if !tag_list.contains(&s) {
+                        tag_list.push(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !tag_list.is_empty() {
+            for tag in &tag_list {
+                services::note_tag(&mut state, id, tag);
+            }
+            state.dom.at_mut(id).set_tags(std::mem::take(&mut tag_list).into());
+        }
+        // Script Source
+        if let Some(Variant::String(code)) = source.properties.get(&source_key)
+            && !code.is_empty()
+            && memo.script(reflection, class)
+        {
+            state.dom.at_mut(id).set_source(Some(Rc::from(code.as_bytes())));
+        }
+        // Unmodeled properties
+        if !unmodeled_list.is_empty() {
+            state.dom.at_mut(id).cold_mut().unmodeled = Some(Unmodeled::of(&unmodeled_list));
+        }
+        if holds_rojo {
+            crate::project::note_rojo_ref(&mut state, id);
+        }
+    }
+    result
 }
 
 #[cfg(test)]

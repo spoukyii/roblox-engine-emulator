@@ -142,6 +142,15 @@ impl Starting {
         id.index <= self.highest && self.waiting.contains(&id)
     }
 
+    /// Whether `root` or any descendant of `root` holds starting children that are not made yet
+    #[inline]
+    pub fn any_under(&self, dom: &crate::dom::Dom, root: InstanceId) -> bool {
+        if self.waiting.is_empty() {
+            return false;
+        }
+        self.waiting.iter().any(|&id| id == root || dom.is_descendant_of(id, root))
+    }
+
     /// `id`, of class `class`, was made by the engine: its starting children are made when something looks for them
     pub fn note(&mut self, id: InstanceId, class: &str) {
         let holds = match class {
