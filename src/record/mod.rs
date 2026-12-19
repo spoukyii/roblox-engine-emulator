@@ -1437,9 +1437,96 @@ fn indented(value: &Json, out: &mut Vec<u8>) {
     indented_serialize(value, out);
 }
 
+/// Formatter matching `serde_json::ser::CompactFormatter` byte-for-byte while accelerating 5-decimal
+/// rounded floats and common exact values (`0.0`, `1.0`, `-1.0`, `0.5`) via [`format_fixed5`].
+struct FastFloatFormatter;
+
+impl serde_json::ser::Formatter for FastFloatFormatter {
+    #[inline]
+    fn write_f64<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, value: f64) -> std::io::Result<()> {
+        let bits = value.to_bits();
+        if bits == 0.0f64.to_bits() {
+            writer.write_all(b"0.0")
+        } else if bits == 1.0f64.to_bits() {
+            writer.write_all(b"1.0")
+        } else if bits == (-1.0f64).to_bits() {
+            writer.write_all(b"-1.0")
+        } else if bits == 0.5f64.to_bits() {
+            writer.write_all(b"0.5")
+        } else if bits == (-0.0f64).to_bits() {
+            writer.write_all(b"-0.0")
+        } else if let Some((tmp, len)) = format_fixed5(bits) {
+            writer.write_all(&tmp[..len])
+        } else {
+            serde_json::ser::CompactFormatter.write_f64(writer, value)
+        }
+    }
+}
+
 /// Compact JSON of one playback array element (no pretty-print indentation or newlines).
 fn serialize_element<T: Serialize>(value: &T) -> Box<[u8]> {
-    serde_json::to_vec(value).unwrap_or_default().into_boxed_slice()
+    let mut buf = Vec::with_capacity(96);
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, FastFloatFormatter);
+    let _ = value.serialize(&mut ser);
+    buf.into_boxed_slice()
+}
+
+#[inline]
+fn write_json_str(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+        buf.push(b'"');
+        buf.extend_from_slice(bytes);
+        buf.push(b'"');
+    } else {
+        let _ = serde_json::to_writer(&mut *buf, s);
+    }
+}
+
+/// Direct byte-for-byte compact JSON serializer for `MotionTrack` / `MotionPiece`.
+pub(super) fn serialize_motion_bytes(keys: &[MotionKey], physics_from: Option<f64>, target: &str) -> Box<[u8]> {
+    let mut buf = Vec::with_capacity(48 + target.len() + keys.len() * 80);
+    buf.extend_from_slice(b"{\"keys\":[");
+    for (i, key) in keys.iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        buf.extend_from_slice(b"{\"at\":");
+        write_json_f64(&mut buf, key.at);
+        buf.extend_from_slice(b",\"cframe\":[");
+        for (j, &v) in key.cframe.iter().enumerate() {
+            if j > 0 {
+                buf.push(b',');
+            }
+            write_json_f64(&mut buf, v);
+        }
+        buf.extend_from_slice(b"]}");
+    }
+    buf.push(b']');
+    if let Some(pf) = physics_from {
+        buf.extend_from_slice(b",\"physicsFrom\":");
+        write_json_f64(&mut buf, pf);
+    }
+    buf.extend_from_slice(b",\"target\":");
+    write_json_str(&mut buf, target);
+    buf.push(b'}');
+    buf.into_boxed_slice()
+}
+
+/// Direct byte-for-byte compact JSON serializer for `StillMotionTrack`.
+fn serialize_still_motion_bytes(cframe: &[f64; 12], target: &str) -> Box<[u8]> {
+    let mut buf = Vec::with_capacity(112 + target.len());
+    buf.extend_from_slice(b"{\"keys\":[{\"at\":0,\"cframe\":[");
+    for (j, &v) in cframe.iter().enumerate() {
+        if j > 0 {
+            buf.push(b',');
+        }
+        write_json_f64(&mut buf, v);
+    }
+    buf.extend_from_slice(b"]}],\"target\":");
+    write_json_str(&mut buf, target);
+    buf.push(b'}');
+    buf.into_boxed_slice()
 }
 
 /// An output line as events.json holds it in its `output` array (pretty, 4 spaces in).
@@ -2725,14 +2812,50 @@ impl TerrainClouds {
 }
 
 /// Transparency as drawn: LocalTransparencyModifier over Transparency.
+struct HotNames {
+    transparency: Option<NameId>,
+    local_modifier: Option<NameId>,
+    cframe: Option<NameId>,
+    fov: Option<NameId>,
+    current_camera: Option<NameId>,
+}
+
+fn hot_names(reflection: &crate::Reflection) -> Option<&'static HotNames> {
+    static CACHE: std::sync::OnceLock<(usize, HotNames)> = std::sync::OnceLock::new();
+    let ptr = reflection as *const crate::Reflection as usize;
+    let (cached_ptr, names) = CACHE.get_or_init(|| {
+        (
+            ptr,
+            HotNames {
+                transparency: reflection.name_id("Transparency"),
+                local_modifier: reflection.name_id("LocalTransparencyModifier"),
+                cframe: reflection.name_id("CFrame"),
+                fov: reflection.name_id("FieldOfView"),
+                current_camera: reflection.name_id("CurrentCamera"),
+            },
+        )
+    });
+    (*cached_ptr == ptr).then_some(names)
+}
+
+#[inline]
 fn effective_transparency(state: &State, engine: &Engine, id: InstanceId) -> f64 {
-    let read = |name: &str| engine.reflection.name_id(name).and_then(|n| state.dom.number(id, n)).unwrap_or(0.0);
-    1.0 - (1.0 - read("Transparency")) * (1.0 - local_modifier(state, engine, id))
+    let (t_id, m_id) = match hot_names(&engine.reflection) {
+        Some(n) => (n.transparency, n.local_modifier),
+        None => (engine.reflection.name_id("Transparency"), engine.reflection.name_id("LocalTransparencyModifier")),
+    };
+    let t = t_id.and_then(|n| state.dom.number(id, n)).unwrap_or(0.0);
+    let m = m_id.and_then(|n| state.dom.number(id, n)).unwrap_or(0.0);
+    1.0 - (1.0 - t) * (1.0 - m)
 }
 
 /// A part's or decal's LocalTransparencyModifier (0 for anything else).
 fn local_modifier(state: &State, engine: &Engine, id: InstanceId) -> f64 {
-    engine.reflection.name_id("LocalTransparencyModifier").and_then(|n| state.dom.number(id, n)).unwrap_or(0.0)
+    let m_id = match hot_names(&engine.reflection) {
+        Some(n) => n.local_modifier,
+        None => engine.reflection.name_id("LocalTransparencyModifier"),
+    };
+    m_id.and_then(|n| state.dom.number(id, n)).unwrap_or(0.0)
 }
 
 /// The value a tracked property is recorded as (None: it cannot be played back).
@@ -3135,6 +3258,9 @@ fn backfill_carried(inner: &mut Inner, state: &State, engine: &Engine, index: us
         add_motion(&mut inner.records[index], f, cframe, &mut warnings);
     }
     inner.warnings = warnings;
+    if let Some(stream) = inner.stream.as_deref_mut() {
+        stream.mark_motion(index);
+    }
 }
 
 /// The parent record an instance's copy goes under: its parent's record, the file's roots for
@@ -3385,7 +3511,7 @@ fn appear(inner: &mut Inner, state: &State, engine: &Engine, id: InstanceId, par
 }
 
 fn transparency_name(engine: &Engine) -> NameId {
-    engine.reflection.name_id("Transparency").expect("Transparency")
+    hot_names(&engine.reflection).and_then(|n| n.transparency).unwrap_or_else(|| engine.reflection.name_id("Transparency").expect("Transparency"))
 }
 
 fn enabled_name(engine: &Engine) -> NameId {
@@ -3462,9 +3588,12 @@ fn resample(inner: &mut Inner, state: &State, engine: &Engine, index: usize) {
     let frame = inner.frame;
     let class = inner.records[index].class;
     let id = inner.records[index].id;
+    let mut action_dirty = false;
+    let mut motion_dirty = false;
     for slot in 0..inner.records[index].refs.len() {
         let now = state.dom.raw_get(id, inner.records[index].refs[slot].0).and_then(Value::as_instance);
         change_reference(&mut inner.records[index], slot, now, frame);
+        action_dirty = true;
     }
     for &(name, track, _) in tracked(inner, engine, class).iter() {
         match track {
@@ -3473,6 +3602,7 @@ fn resample(inner: &mut Inner, state: &State, engine: &Engine, index: usize) {
                 let mut warnings = std::mem::take(&mut inner.warnings);
                 add_motion(&mut inner.records[index], frame, cframe, &mut warnings);
                 inner.warnings = warnings;
+                motion_dirty = true;
             }
             Track::Attachment => {
                 inner.sampled.insert(index);
@@ -3481,8 +3611,17 @@ fn resample(inner: &mut Inner, state: &State, engine: &Engine, index: usize) {
             _ => {
                 if let Some(value) = current(state, engine, id, name, track) {
                     change(&mut inner.records[index], name, track, value, frame);
+                    action_dirty = true;
                 }
             }
+        }
+    }
+    if let Some(stream) = inner.stream.as_deref_mut() {
+        if action_dirty {
+            stream.mark_action(index);
+        }
+        if motion_dirty {
+            stream.mark_motion(index);
         }
     }
 }
@@ -3838,9 +3977,15 @@ fn walk_world(inner: &mut Inner, state: &State, engine: &Rc<Engine>, lighting: O
                     inner.records[index].parents.push((frame, parent, path.clone()));
                     inner.records[index].parent_id = current_parent;
                     inner.records[index].home = path;
+                    if let Some(stream) = inner.stream.as_deref_mut() {
+                        stream.mark_action(index);
+                    }
                 }
                 if !inner.present.get(index).copied().unwrap_or(false) {
                     show(&mut inner.records[index], state, engine, frame);
+                    if let Some(stream) = inner.stream.as_deref_mut() {
+                        stream.mark_action(index);
+                    }
                     resample(inner, state, engine, index);
                 }
                 mark_seen(inner, &mut found, index, walk);
@@ -3866,6 +4011,9 @@ fn walk_world(inner: &mut Inner, state: &State, engine: &Rc<Engine>, lighting: O
         if inner.seen[index] != walk {
             inner.present[index] = false;
             hide(&mut inner.records[index], engine, frame);
+            if let Some(stream) = inner.stream.as_deref_mut() {
+                stream.mark_action(index);
+            }
         }
     }
     let found = std::mem::take(&mut inner.present_list);
@@ -4110,7 +4258,10 @@ fn sample_changes(inner: &mut Inner, state: &State, engine: &Rc<Engine>, lightin
     let dirty = std::mem::take(&mut inner.dirty);
     inner.dirty_set.clear();
     let lighting_id = lighting;
-    let camera_names = (engine.reflection.name_id("CFrame"), engine.reflection.name_id("FieldOfView"), engine.reflection.name_id("CurrentCamera"));
+    let camera_names = match hot_names(&engine.reflection) {
+        Some(n) => (n.cframe, n.fov, n.current_camera),
+        None => (engine.reflection.name_id("CFrame"), engine.reflection.name_id("FieldOfView"), engine.reflection.name_id("CurrentCamera")),
+    };
     for (id, name) in dirty {
         // a moved camera moves the ViewportFrames that look through it; a frame given another camera
         // looks through that one
@@ -4119,6 +4270,9 @@ fn sample_changes(inner: &mut Inner, state: &State, engine: &Rc<Engine>, lightin
                 if inner.present.get(index).copied().unwrap_or(false) {
                     for (property, _, json) in camera_values(state, engine, id) {
                         change(&mut inner.records[index], property, Track::Plain, json, frame);
+                    }
+                    if let Some(stream) = inner.stream.as_deref_mut() {
+                        stream.mark_action(index);
                     }
                 }
             }
@@ -4132,6 +4286,9 @@ fn sample_changes(inner: &mut Inner, state: &State, engine: &Rc<Engine>, lightin
                 }
                 for (property, _, json) in camera_values(state, engine, camera) {
                     change(&mut inner.records[index], property, Track::Plain, json, frame);
+                }
+                if let Some(stream) = inner.stream.as_deref_mut() {
+                    stream.mark_action(index);
                 }
             }
             continue;
@@ -4169,6 +4326,9 @@ fn sample_changes(inner: &mut Inner, state: &State, engine: &Rc<Engine>, lightin
         if let Some(slot) = inner.records[index].refs.iter().position(|&(reference, _)| reference == name) {
             let now = state.dom.raw_get(id, name).and_then(Value::as_instance);
             change_reference(&mut inner.records[index], slot, now, frame);
+            if let Some(stream) = inner.stream.as_deref_mut() {
+                stream.mark_action(index);
+            }
             continue;
         }
         if !inner.tracked.contains_key(&class) {
@@ -4192,6 +4352,9 @@ fn sample_changes(inner: &mut Inner, state: &State, engine: &Rc<Engine>, lightin
             for (view, track) in content_views(inner, engine, class, name) {
                 if let Some(value) = current(state, engine, id, view, track) {
                     change(&mut inner.records[index], view, track, value, frame);
+                    if let Some(stream) = inner.stream.as_deref_mut() {
+                        stream.mark_action(index);
+                    }
                 }
             }
         }
@@ -4203,6 +4366,9 @@ fn sample_changes(inner: &mut Inner, state: &State, engine: &Rc<Engine>, lightin
                 let mut warnings = std::mem::take(&mut inner.warnings);
                 add_motion(&mut inner.records[index], frame, cframe, &mut warnings);
                 inner.warnings = warnings;
+                if let Some(stream) = inner.stream.as_deref_mut() {
+                    stream.mark_motion(index);
+                }
                 if inner.records[index].physics_from.is_none() && state.gravity.moved(id) {
                     inner.records[index].physics_from = Some(frame);
                 }
@@ -4216,9 +4382,17 @@ fn sample_changes(inner: &mut Inner, state: &State, engine: &Rc<Engine>, lightin
             Track::Effective => {
                 let value = json!(round(effective_transparency(&state, engine, id)));
                 change(&mut inner.records[index], transparency_name(engine), Track::Plain, value, frame);
+                if let Some(stream) = inner.stream.as_deref_mut() {
+                    stream.mark_action(index);
+                }
             }
             _ => match current(&state, engine, id, name, track) {
-                Some(value) => change(&mut inner.records[index], name, track, value, frame),
+                Some(value) => {
+                    change(&mut inner.records[index], name, track, value, frame);
+                    if let Some(stream) = inner.stream.as_deref_mut() {
+                        stream.mark_action(index);
+                    }
+                }
                 None => {
                     let label = format!("{}.{}", inner.records[index].class_name, engine.reflection.name(name));
                     inner.unsupported.insert(label);
@@ -4232,6 +4406,9 @@ fn sample_changes(inner: &mut Inner, state: &State, engine: &Rc<Engine>, lightin
         if let Some(&index) = inner.by_id.get(&id) {
             if is_present(inner, &id) {
                 inner.records[index].emits.push((frame, count, from));
+                if let Some(stream) = inner.stream.as_deref_mut() {
+                    stream.mark_action(index);
+                }
             }
         }
     }
@@ -4239,6 +4416,9 @@ fn sample_changes(inner: &mut Inner, state: &State, engine: &Rc<Engine>, lightin
         if let Some(&index) = inner.by_id.get(&id) {
             if is_present(inner, &id) {
                 inner.records[index].clears.push(frame);
+                if let Some(stream) = inner.stream.as_deref_mut() {
+                    stream.mark_action(index);
+                }
             }
         }
     }
@@ -4255,6 +4435,9 @@ fn sample_changes(inner: &mut Inner, state: &State, engine: &Rc<Engine>, lightin
             let mut warnings = std::mem::take(&mut inner.warnings);
             add_motion(&mut inner.records[index], frame, cframe, &mut warnings);
             inner.warnings = warnings;
+            if let Some(stream) = inner.stream.as_deref_mut() {
+                stream.mark_motion(index);
+            }
         }
     }
 
@@ -4346,6 +4529,9 @@ fn pseudo_records(inner: &mut Inner, state: &State, engine: &Engine, owner: Inst
         if *shown && !wanted.iter().any(|pseudo| pseudo.class == *class) {
             *shown = false;
             hide(&mut inner.records[*index], engine, frame);
+            if let Some(stream) = inner.stream.as_deref_mut() {
+                stream.mark_action(*index);
+            }
         }
     }
     for pseudo in wanted {
@@ -4359,9 +4545,11 @@ fn pseudo_records(inner: &mut Inner, state: &State, engine: &Engine, owner: Inst
             }
             Some((_, index, shown)) => {
                 let index = *index;
+                let mut touched = false;
                 if !*shown {
                     *shown = true;
                     show(&mut inner.records[index], state, engine, frame);
+                    touched = true;
                 }
                 for &(name, track, _) in tracked(inner, engine, class).iter() {
                     if matches!(track, Track::Motion | Track::Attachment | Track::Effective) {
@@ -4369,7 +4557,11 @@ fn pseudo_records(inner: &mut Inner, state: &State, engine: &Engine, owner: Inst
                     }
                     if let Some(json) = value_of(name).and_then(|value| to_json(engine, value)) {
                         change(&mut inner.records[index], name, track, json, frame);
+                        touched = true;
                     }
+                }
+                if touched && let Some(stream) = inner.stream.as_deref_mut() {
+                    stream.mark_action(index);
                 }
             }
         }
@@ -4731,29 +4923,9 @@ struct TweenTrack<'a> {
 }
 
 #[derive(Serialize)]
-struct MotionKey {
-    at: f64,
-    cframe: [f64; 12],
-}
-
-#[derive(Serialize)]
-struct MotionTrack<'a> {
-    keys: &'a [MotionKey],
-    #[serde(rename = "physicsFrom", skip_serializing_if = "Option::is_none")]
-    physics_from: Option<f64>,
-    target: &'a str,
-}
-
-#[derive(Serialize)]
-struct StillMotionKey {
-    at: u32,
-    cframe: [f64; 12],
-}
-
-#[derive(Serialize)]
-struct StillMotionTrack<'a> {
-    keys: [StillMotionKey; 1],
-    target: &'a str,
+pub(super) struct MotionKey {
+    pub(super) at: f64,
+    pub(super) cframe: [f64; 12],
 }
 
 /// Whether the keys strictly between `anchor` and `index + 1` all lie on the straight line between those two, each
@@ -4775,6 +4947,7 @@ fn motion_fits(keys: &[MotionKey], anchor: usize, index: usize) -> bool {
 
 /// [`motion_fits`] of a tween's keys, whose values are `values` (a key without numbers, or with another count of them
 /// than the anchor's, fits nothing)
+#[cfg(test)]
 #[inline]
 fn tween_fits(keys: &[TweenKey], values: &[Option<Vec<f64>>], anchor: usize, index: usize) -> bool {
     #[cfg(test)]
@@ -4973,6 +5146,7 @@ fn reduce_motion(keys: Vec<MotionKey>) -> Vec<MotionKey> {
 
 /// Drops tween keys a straight line between their neighbours reproduces, without cloning `Json` values: the keys
 /// [`tween_fits`] decides, answered by a [`Cone`] as [`reduce_motion`]'s are.
+#[cfg(test)]
 fn reduce_tween<'a>(keys: Vec<TweenKey<'a>>, values: &[Option<Vec<f64>>]) -> Vec<TweenKey<'a>> {
     if keys.len() <= 2 {
         return keys;
@@ -5010,6 +5184,124 @@ fn reduce_tween<'a>(keys: Vec<TweenKey<'a>>, values: &[Option<Vec<f64>>]) -> Vec
     let last = &keys[keys.len() - 1];
     kept.push(TweenKey { at: last.at, value: last.value });
     kept
+}
+
+#[inline]
+fn push_numbers_exact(value: &Json, expected: usize, out: &mut Vec<f64>) -> bool {
+    fn flatten(value: &Json, out: &mut Vec<f64>) -> bool {
+        match value {
+            Json::Number(n) => {
+                out.push(n.as_f64().unwrap_or_default());
+                true
+            }
+            Json::Array(items) => items.iter().all(|item| flatten(item, out)),
+            _ => false,
+        }
+    }
+    let start = out.len();
+    flatten(value, out) && out.len() - start == expected
+}
+
+fn tween_fits_flat(keys: &[TweenKey], shape: usize, flat: &[f64], offsets: &[u32], anchor: usize, index: usize) -> bool {
+    #[cfg(test)]
+    REPLAYED.with(|count| count.set(count.get() + (index - anchor) as u64));
+    let (oa, ob) = (offsets[anchor], offsets[index + 1]);
+    if oa == u32::MAX || ob == u32::MAX {
+        return false;
+    }
+    let a = &flat[oa as usize * shape..(oa as usize + 1) * shape];
+    let b = &flat[ob as usize * shape..(ob as usize + 1) * shape];
+    let (ta, tb) = (keys[anchor].at, keys[index + 1].at);
+    let span = (tb - ta).max(1e-9);
+    (anchor + 1..=index).all(|between| {
+        let ov = offsets[between];
+        if ov == u32::MAX {
+            return false;
+        }
+        let v = &flat[ov as usize * shape..(ov as usize + 1) * shape];
+        let alpha = (keys[between].at - ta) / span;
+        v.iter().zip(a.iter().zip(b.iter())).all(|(v, (a, b))| (a + (b - a) * alpha - v).abs() <= tween_allowance(0, *v))
+    })
+}
+
+/// Flat-buffer equivalent of [`reduce_tween`] (zero per-key `Vec<f64>` allocations).
+fn reduce_tween_flat<'a>(keys: Vec<TweenKey<'a>>, shape: usize, flat: &[f64], offsets: &[u32]) -> Vec<TweenKey<'a>> {
+    if keys.len() <= 2 {
+        return keys;
+    }
+    let mut cone = Cone::over(
+        shape,
+        offsets.iter().filter(|&&o| o != u32::MAX).map(|&o| &flat[o as usize * shape..(o as usize + 1) * shape]),
+        tween_allowance,
+    );
+    let mut kept = Vec::with_capacity(keys.len().min(64));
+    kept.push(TweenKey { at: keys[0].at, value: keys[0].value });
+    let mut anchor = 0usize;
+    let mut dead = offsets[0] == u32::MAX;
+    cone.reset(keys[0].at);
+    for index in 1..keys.len() - 1 {
+        if !dead {
+            let (oa, ov) = (offsets[anchor], offsets[index]);
+            if oa != u32::MAX && ov != u32::MAX {
+                let a = &flat[oa as usize * shape..(oa as usize + 1) * shape];
+                let v = &flat[ov as usize * shape..(ov as usize + 1) * shape];
+                cone.add(a, keys[index].at, v, tween_allowance);
+            } else {
+                dead = true;
+            }
+        }
+        let fits = !dead && {
+            let (oa, ob) = (offsets[anchor], offsets[index + 1]);
+            if oa != u32::MAX && ob != u32::MAX {
+                let a = &flat[oa as usize * shape..(oa as usize + 1) * shape];
+                let b = &flat[ob as usize * shape..(ob as usize + 1) * shape];
+                match cone.decide(a, keys[index + 1].at, b) {
+                    Some(fits) => fits,
+                    None => tween_fits_flat(&keys, shape, flat, offsets, anchor, index),
+                }
+            } else {
+                false
+            }
+        };
+        if !fits {
+            kept.push(TweenKey { at: keys[index].at, value: keys[index].value });
+            anchor = index;
+            dead = offsets[index] == u32::MAX;
+            cone.reset(keys[index].at);
+        }
+    }
+    let last = &keys[keys.len() - 1];
+    kept.push(TweenKey { at: last.at, value: last.value });
+    kept
+}
+
+fn has_moving_carrier_cached(inner: &Inner, start: usize, state: &mut [u8]) -> bool {
+    let mut ancestor = inner.records[start].parent;
+    let mut path = [0usize; 32];
+    let mut depth = 0usize;
+    let result = loop {
+        let Some(above) = ancestor else { break false };
+        match state[above] {
+            1 => break false,
+            2 => break true,
+            _ => {}
+        }
+        let carrier = &inner.records[above];
+        if !carrier.motion.is_empty() && carrier.rest.is_some() {
+            state[above] = 2;
+            break true;
+        }
+        if depth < path.len() {
+            path[depth] = above;
+            depth += 1;
+        }
+        ancestor = carrier.parent;
+    };
+    let mark = if result { 2 } else { 1 };
+    for &idx in &path[..depth] {
+        state[idx] = mark;
+    }
+    result
 }
 
 #[cfg(test)]
@@ -5074,31 +5366,26 @@ fn playback(inner: &Inner) -> Playback {
                 _ => {}
             }
             let continuous = !matches!(track, Track::Stepped) && list.windows(2).any(|pair| pair[1].0 == pair[0].0 + 1);
-            let list_nums: Option<Vec<Vec<f64>>> = if continuous {
-                let first = numbers(&list[0].1);
-                if let Some(first_nums) = first {
+            let flat_list: Option<(usize, Vec<f64>)> = if continuous {
+                if let Some(first_nums) = numbers(&list[0].1) {
                     let shape = first_nums.len();
-                    let mut all = Vec::with_capacity(list.len());
-                    all.push(first_nums);
+                    let mut flat = Vec::with_capacity(list.len() * shape);
+                    flat.extend_from_slice(&first_nums);
                     let mut ok = true;
                     for (_, v) in &list[1..] {
-                        match numbers(v) {
-                            Some(n) if n.len() == shape => all.push(n),
-                            _ => {
-                                ok = false;
-                                break;
-                            }
+                        if !push_numbers_exact(v, shape, &mut flat) {
+                            ok = false;
+                            break;
                         }
                     }
-                    ok.then_some(all)
+                    ok.then_some((shape, flat))
                 } else {
                     None
                 }
             } else {
                 None
             };
-            if let Some(list_nums) = list_nums {
-                let shape = list_nums[0].len();
+            if let Some((shape, flat_list)) = flat_list {
                 let (initial, initial_nums): (Option<&Json>, Option<Vec<f64>>) = if staged {
                     (Some(&stage), None)
                 } else {
@@ -5111,11 +5398,19 @@ fn playback(inner: &Inner) -> Playback {
                     }
                 };
                 let mut keys: Vec<TweenKey<'_>> = Vec::with_capacity(list.len() * 2);
-                let mut key_nums: Vec<Option<Vec<f64>>> = Vec::with_capacity(list.len() * 2);
+                // Flat storage for per-key numeric vectors (`u32::MAX` = None, else index into `key_flat` in units of `shape`)
+                let mut key_offsets: Vec<u32> = Vec::with_capacity(list.len() * 2);
+                let mut key_flat: Vec<f64> = Vec::with_capacity((list.len() * 2 + 1) * shape);
                 let mut prev_frame: Option<u32> = None;
                 let mut prev_val: Option<&Json> = initial;
-                let mut prev_nums: Option<Vec<f64>> = initial_nums;
-                for ((frame, value), nums) in list.iter().zip(list_nums.into_iter()) {
+                let mut prev_off: u32 = match &initial_nums {
+                    Some(n) => {
+                        key_flat.extend_from_slice(n);
+                        0
+                    }
+                    None => u32::MAX,
+                };
+                for (i, (frame, value)) in list.iter().enumerate() {
                     let gap = match prev_frame {
                         None => *frame > 0,
                         Some(last) => last + 1 < *frame,
@@ -5123,16 +5418,18 @@ fn playback(inner: &Inner) -> Playback {
                     if gap {
                         if let Some(held) = prev_val {
                             keys.push(TweenKey { at: time_of(inner, frame - 1), value: held });
-                            key_nums.push(prev_nums.clone());
+                            key_offsets.push(prev_off);
                         }
                     }
+                    let off = (key_flat.len() / shape.max(1)) as u32;
+                    key_flat.extend_from_slice(&flat_list[i * shape..(i + 1) * shape]);
                     keys.push(TweenKey { at: time_of(inner, *frame), value });
-                    key_nums.push(Some(nums.clone()));
+                    key_offsets.push(off);
                     prev_frame = Some(*frame);
                     prev_val = Some(value);
-                    prev_nums = Some(nums);
+                    prev_off = off;
                 }
-                let keys = reduce_tween(keys, &key_nums);
+                let keys = reduce_tween_flat(keys, shape, &key_flat, &key_offsets);
                 tweens.push(serialize_element(&TweenTrack { keys: &keys, property, target }));
             } else {
                 for (frame, value) in list {
@@ -5194,7 +5491,7 @@ fn playback(inner: &Inner) -> Playback {
             }
             let keys = reduce_motion(keys);
             let physics_from = record.physics_from.filter(|_| !record.physics_steered).map(|frame| time_of(inner, frame));
-            motion.push(serialize_element(&MotionTrack { keys: &keys, physics_from, target }));
+            motion.push(serialize_motion_bytes(&keys, physics_from, target));
         }
     }
     for (frame, class, shown) in &inner.stage {
@@ -5227,19 +5524,11 @@ fn playback(inner: &Inner) -> Playback {
     }
     // a part that stays put under a part that moves stays put (ror carries what is under a moving part);
     // an attachment or a bone (an Attachment) is never pinned: it goes where its part goes
-    for record in &inner.records {
-        if record.motion.is_empty() && !record.attachment && record.rest.is_some() {
-            let mut ancestor = record.parent;
-            while let Some(index) = ancestor {
-                let above = &inner.records[index];
-                if !above.motion.is_empty() && above.rest.is_some() {
-                    motion.push(serialize_element(&StillMotionTrack {
-                        keys: [StillMotionKey { at: 0, cframe: encode::cframe_numbers(&record.rest.unwrap()) }],
-                        target: &record.path,
-                    }));
-                    break;
-                }
-                ancestor = above.parent;
+    let mut carrier_state = vec![0u8; inner.records.len()];
+    for (index, record) in inner.records.iter().enumerate() {
+        if record.motion.is_empty() && !record.attachment && let Some(rest) = record.rest {
+            if has_moving_carrier_cached(inner, index, &mut carrier_state) {
+                motion.push(serialize_still_motion_bytes(&encode::cframe_numbers(&rest), &record.path));
             }
         }
     }
@@ -5262,14 +5551,14 @@ fn events(engine: &Engine) -> Json {
 /// `((scaled as f64) / 100_000.0).to_bits() == abs.to_bits()`, so `-0.0`, NaN, ±inf, subnormals,
 /// unrounded values, and values outside `[1e-5, 1_000_000.0]` fall back to `CompactFormatter`.
 #[inline]
-fn write_fixed5(buf: &mut Vec<u8>, bits: u64) -> bool {
+fn format_fixed5(bits: u64) -> Option<([u8; 24], usize)> {
     let abs = f64::from_bits(bits & !(1u64 << 63));
     if !(1e-5..=1_000_000.0).contains(&abs) {
-        return false;
+        return None;
     }
     let scaled = (abs * 100_000.0 + 0.5) as u64;
     if ((scaled as f64) / 100_000.0).to_bits() != abs.to_bits() {
-        return false;
+        return None;
     }
     let mut tmp = [0u8; 24];
     let mut pos = 0usize;
@@ -5321,6 +5610,14 @@ fn write_fixed5(buf: &mut Vec<u8>, bits: u64) -> bool {
         tmp[pos..pos + len].copy_from_slice(&d[..len]);
         pos += len;
     }
+    Some((tmp, pos))
+}
+
+#[inline]
+fn write_fixed5(buf: &mut Vec<u8>, bits: u64) -> bool {
+    let Some((tmp, pos)) = format_fixed5(bits) else {
+        return false;
+    };
     buf.extend_from_slice(&tmp[..pos]);
     true
 }

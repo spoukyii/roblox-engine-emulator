@@ -300,8 +300,13 @@ impl Allocations {
     fn resolve_pending(&mut self) {
         let Some(pending) = self.pending.take() else { return };
         let object = unsafe { vm::object(pending.block as *mut c_void) };
-        let name = object_name(&object, self.instance_tag, self.resolver.as_deref());
-        let ty = self.types.id(&name);
+        let (ty, is_unresolved) = if object.tt != vm::T_USERDATA {
+            (self.types.id(type_name(object.tt)), false)
+        } else {
+            let name = object_name(&object, self.instance_tag, self.resolver.as_deref());
+            let unresolved = name == UNRESOLVED_INSTANCE;
+            (self.types.id(&name), unresolved)
+        };
         self.book(pending.phase, ty, pending.size, pending.sampled);
         if let (true, Some((stack, weight))) = (self.track_live, pending.sampled) {
             unsafe { vm::mark(pending.block as *mut c_void) };
@@ -309,7 +314,7 @@ impl Allocations {
         }
         // (the name alone is not enough: any userdata whose metatable's __type is "Instance" gets it too, and only an
         // Instance's own userdata has a slot to read)
-        if name == UNRESOLVED_INSTANCE {
+        if is_unresolved {
             if let Some((index, generation)) = instance_slot(&object, self.instance_tag) {
                 self.deferred.push(Deferred { index, generation, block: pending.block, size: pending.size, phase: pending.phase, sampled: pending.sampled });
             }
@@ -738,9 +743,18 @@ pub unsafe fn snapshot(state: *mut lua_State, label: &str, frame: u64, seconds: 
     let mut index: FxHashMap<usize, u32> = FxHashMap::default();
     let mut edges: Vec<(u32, u32, u32)> = Vec::new();
     let mut edge_names = Types::default();
+    let _empty_edge = edge_names.id("");
+    let edge_array = edge_names.id("array");
+    let edge_hash = edge_names.id("hash");
+    let edge_metatable = edge_names.id("metatable");
+    let edge_upvalue = edge_names.id("upvalue");
+    let edge_env = edge_names.id("env");
+    let edge_proto = edge_names.id("proto");
+    let edge_globals = edge_names.id("globals");
     let mut pending_edges: Vec<(usize, usize, u32)> = Vec::new();
     let mut root_edges: Vec<(usize, u32)> = Vec::new();
-    let mut dead: FxHashMap<u8, (u64, u64)> = FxHashMap::default();
+    let mut dead: [(u64, u64); 16] = [(0, 0); 16];
+    let mut dead_other: FxHashMap<u8, (u64, u64)> = FxHashMap::default();
     // (each table's shape, read while the walk holds it: (node, shape))
     let mut shapes: Vec<(u32, vm::TableShape)> = Vec::new();
     let node = |ptr: usize, tt: u8, size: usize, name: Option<&str>| {
@@ -756,7 +770,17 @@ pub unsafe fn snapshot(state: *mut lua_State, label: &str, frame: u64, seconds: 
         names.push(name.map(|name| name.into()));
     };
     let edge = |from: usize, to: usize, name: Option<&str>| {
-        let name = edge_names.id(name.unwrap_or(""));
+        let name = match name {
+            None | Some("") => 0,
+            Some("array") => edge_array,
+            Some("hash") => edge_hash,
+            Some("metatable") => edge_metatable,
+            Some("upvalue") => edge_upvalue,
+            Some("env") => edge_env,
+            Some("proto") => edge_proto,
+            Some("globals") => edge_globals,
+            Some(other) => edge_names.id(other),
+        };
         if from == 0 {
             root_edges.push((to, name));
         } else {
@@ -764,11 +788,17 @@ pub unsafe fn snapshot(state: *mut lua_State, label: &str, frame: u64, seconds: 
         }
     };
     let dead_object = |tt: u8, size: usize| {
-        let entry = dead.entry(tt).or_default();
-        entry.0 += 1;
-        entry.1 += size as u64;
+        if (tt as usize) < 16 {
+            dead[tt as usize].0 += 1;
+            dead[tt as usize].1 += size as u64;
+        } else {
+            let entry = dead_other.entry(tt).or_default();
+            entry.0 += 1;
+            entry.1 += size as u64;
+        }
     };
     unsafe { vm::enum_heap(state, node, edge, dead_object) };
+    edges.reserve(pending_edges.len());
     for (from, to, name) in pending_edges {
         if let (Some(&from), Some(&to)) = (index.get(&from), index.get(&to)) {
             edges.push((from, to, name));
@@ -813,7 +843,7 @@ pub unsafe fn snapshot(state: *mut lua_State, label: &str, frame: u64, seconds: 
     }
     let successors = |node: u32| -> std::ops::Range<usize> { offsets[node as usize] as usize..offsets[node as usize + 1] as usize };
 
-    // depth-first order from the root (reverse postorder numbers), and a shortest-ish holder (BFS parent) for paths
+    // depth-first order from the root (postorder numbers 0..n_reach, root == n_reach - 1)
     const NONE: u32 = u32::MAX;
     let total = count + 1;
     let mut postorder: Vec<u32> = Vec::with_capacity(total);
@@ -836,75 +866,78 @@ pub unsafe fn snapshot(state: *mut lua_State, label: &str, frame: u64, seconds: 
             stack.pop();
         }
     }
-    // predecessors of the reachable nodes
-    let mut pred_offsets = vec![0u32; total + 1];
-    for node in 0..total as u32 {
-        if !visited[node as usize] {
-            continue;
-        }
+    // predecessors indexed directly by postorder number 0..n_reach
+    let n_reach = postorder.len();
+    let root_po = (n_reach - 1) as u32;
+    let mut pred_offsets = vec![0u32; n_reach + 1];
+    for &node in &postorder {
         for at in successors(node) {
-            pred_offsets[targets[at] as usize + 1] += 1;
+            let to_po = number[targets[at] as usize];
+            if to_po != NONE {
+                pred_offsets[to_po as usize + 1] += 1;
+            }
         }
     }
-    for node in 0..total {
-        pred_offsets[node + 1] += pred_offsets[node];
+    for po in 0..n_reach {
+        pred_offsets[po + 1] += pred_offsets[po];
     }
-    let mut preds = vec![0u32; pred_offsets[total] as usize];
+    let mut preds = vec![0u32; pred_offsets[n_reach] as usize];
     let mut pred_fill = pred_offsets.clone();
-    for node in 0..total as u32 {
-        if !visited[node as usize] {
-            continue;
-        }
+    for (from_po, &node) in postorder.iter().enumerate() {
+        let from_po = from_po as u32;
         for at in successors(node) {
-            let to = targets[at] as usize;
-            preds[pred_fill[to] as usize] = node;
-            pred_fill[to] += 1;
+            let to_po = number[targets[at] as usize];
+            if to_po != NONE {
+                let slot = pred_fill[to_po as usize] as usize;
+                preds[slot] = from_po;
+                pred_fill[to_po as usize] += 1;
+            }
         }
     }
-    // dominators (Cooper, Harvey and Kennedy's iterative algorithm, on postorder numbers)
-    let mut idom = vec![NONE; total];
-    idom[root as usize] = root;
-    let intersect = |idom: &[u32], mut a: u32, mut b: u32| -> u32 {
+    // dominators (Cooper, Harvey and Kennedy's iterative algorithm directly on dense postorder indices)
+    let mut idom_po = vec![NONE; n_reach];
+    idom_po[root_po as usize] = root_po;
+    #[inline(always)]
+    fn intersect_po(idom: &[u32], mut a: u32, mut b: u32) -> u32 {
         while a != b {
-            while number[a as usize] < number[b as usize] {
+            while a < b {
                 a = idom[a as usize];
             }
-            while number[b as usize] < number[a as usize] {
+            while b < a {
                 b = idom[b as usize];
             }
         }
         a
-    };
+    }
     let mut changed = true;
     while changed {
         changed = false;
-        for &node in postorder.iter().rev() {
-            if node == root {
-                continue;
-            }
+        for po in (0..n_reach - 1).rev() {
             let mut new_idom = NONE;
-            for &pred in &preds[pred_offsets[node as usize] as usize..pred_offsets[node as usize + 1] as usize] {
-                if idom[pred as usize] == NONE {
+            let range = pred_offsets[po] as usize..pred_offsets[po + 1] as usize;
+            for &pred in &preds[range] {
+                if idom_po[pred as usize] == NONE {
                     continue;
                 }
-                new_idom = if new_idom == NONE { pred } else { intersect(&idom, pred, new_idom) };
+                new_idom = if new_idom == NONE { pred } else { intersect_po(&idom_po, pred, new_idom) };
             }
-            if new_idom != NONE && idom[node as usize] != new_idom {
-                idom[node as usize] = new_idom;
+            if new_idom != NONE && idom_po[po] != new_idom {
+                idom_po[po] = new_idom;
                 changed = true;
             }
         }
     }
-    // retained sizes: each reachable node's size added up its dominator chain (children come before parents in postorder)
-    let mut retained: Vec<u64> = (0..total).map(|node| if node < count { sizes[node] } else { 0 }).collect();
-    for &node in &postorder {
-        if node == root {
-            continue;
+    // retained sizes in postorder (children come before parents), then mapped back to node indices
+    let mut retained_po: Vec<u64> = postorder.iter().map(|&node| if (node as usize) < count { sizes[node as usize] } else { 0 }).collect();
+    for po in 0..n_reach - 1 {
+        let dom = idom_po[po];
+        if dom != NONE && dom != po as u32 {
+            retained_po[dom as usize] += retained_po[po];
         }
-        let dominator = idom[node as usize];
-        if dominator != NONE && dominator != node {
-            retained[dominator as usize] += retained[node as usize];
-        }
+    }
+    let mut retained = vec![0u64; total];
+    for (po, &node) in postorder.iter().enumerate() {
+        retained[node as usize] = retained_po[po];
     }
 
     // by type (and Instance class): what is reachable, and the garbage not swept yet (what no root reaches, and what a
@@ -921,16 +954,55 @@ pub unsafe fn snapshot(state: *mut lua_State, label: &str, frame: u64, seconds: 
     };
     let mut by_type: FxHashMap<String, (u64, u64)> = FxHashMap::default();
     let mut garbage: FxHashMap<String, (u64, u64)> = FxHashMap::default();
+    let mut reach_tt: [(u64, u64); 16] = [(0, 0); 16];
+    let mut garb_tt: [(u64, u64); 16] = dead;
     let (mut reachable, mut unswept) = ((0u64, 0u64), (0u64, 0u64));
-    for node in 0..count {
-        let (types, total) = if visited[node] { (&mut by_type, &mut reachable) } else { (&mut garbage, &mut unswept) };
-        let entry = types.entry(resolve(node)).or_default();
-        entry.0 += 1;
-        entry.1 += sizes[node];
-        total.0 += 1;
-        total.1 += sizes[node];
+    for &(found, bytes) in &dead {
+        unswept.0 += found;
+        unswept.1 += bytes;
     }
-    for (&tt, &(found, bytes)) in &dead {
+    for node in 0..count {
+        let tt = tts[node];
+        let sz = sizes[node];
+        if visited[node] {
+            reachable.0 += 1;
+            reachable.1 += sz;
+            if tt as i32 != vm::T_USERDATA && (tt as usize) < 16 {
+                reach_tt[tt as usize].0 += 1;
+                reach_tt[tt as usize].1 += sz;
+            } else {
+                let entry = by_type.entry(resolve(node)).or_default();
+                entry.0 += 1;
+                entry.1 += sz;
+            }
+        } else {
+            unswept.0 += 1;
+            unswept.1 += sz;
+            if tt as i32 != vm::T_USERDATA && (tt as usize) < 16 {
+                garb_tt[tt as usize].0 += 1;
+                garb_tt[tt as usize].1 += sz;
+            } else {
+                let entry = garbage.entry(resolve(node)).or_default();
+                entry.0 += 1;
+                entry.1 += sz;
+            }
+        }
+    }
+    for (tt, &(cnt, bytes)) in reach_tt.iter().enumerate() {
+        if cnt > 0 {
+            let entry = by_type.entry(type_name(tt as i32).to_string()).or_default();
+            entry.0 += cnt;
+            entry.1 += bytes;
+        }
+    }
+    for (tt, &(cnt, bytes)) in garb_tt.iter().enumerate() {
+        if cnt > 0 {
+            let entry = garbage.entry(type_name(tt as i32).to_string()).or_default();
+            entry.0 += cnt;
+            entry.1 += bytes;
+        }
+    }
+    for (&tt, &(found, bytes)) in &dead_other {
         let entry = garbage.entry(type_name(tt as i32).to_string()).or_default();
         entry.0 += found;
         entry.1 += bytes;
@@ -947,7 +1019,7 @@ pub unsafe fn snapshot(state: *mut lua_State, label: &str, frame: u64, seconds: 
 
     // holder paths: breadth-first parents from the root
     let mut parent = vec![(NONE, NONE); total];
-    let mut queue = std::collections::VecDeque::new();
+    let mut queue = std::collections::VecDeque::with_capacity(n_reach);
     queue.push_back(root);
     let mut seen = vec![false; total];
     seen[root as usize] = true;
@@ -993,16 +1065,20 @@ pub unsafe fn snapshot(state: *mut lua_State, label: &str, frame: u64, seconds: 
     // the biggest by what they keep alive (the roots, among them the registry and the main thread, and the globals keep
     // nearly everything: left out)
     let main_index = index.get(&main).copied();
-    let mut candidates: Vec<u32> = (0..count as u32).filter(|&node| visited[node as usize] && !is_root[node as usize]).collect();
-    crate::sort::by(&mut candidates, |&a, &b| retained[b as usize].cmp(&retained[a as usize]).then(a.cmp(&b)));
-    // (the main thread's globals table keeps nearly everything too)
-    let globals = main_index.and_then(|main| successors(main).find(|&at| edge_names.names.get(target_names[at] as usize).map(String::as_str) == Some("globals")).map(|at| targets[at]));
-    let keep_out = |node: u32| -> bool { Some(node) == globals };
+    let globals = main_index.and_then(|main| successors(main).find(|&at| target_names[at] == edge_globals).map(|at| targets[at]));
+    let mut candidates: Vec<u32> = (0..count as u32)
+        .filter(|&node| visited[node as usize] && !is_root[node as usize] && Some(node) != globals)
+        .collect();
+    let cmp_cand = |&a: &u32, &b: &u32| retained[b as usize].cmp(&retained[a as usize]).then(a.cmp(&b));
+    let keep = top.min(candidates.len());
+    if keep > 0 && keep < candidates.len() {
+        candidates.select_nth_unstable_by(keep - 1, cmp_cand);
+        candidates.truncate(keep);
+    }
+    crate::sort::by(&mut candidates, cmp_cand);
     let live = with(|allocations| allocations.live.clone()).unwrap_or_default();
     let biggest: Vec<Held> = candidates
         .iter()
-        .filter(|&&node| !keep_out(node))
-        .take(top)
         .map(|&node| Held {
             ty: resolve(node as usize),
             name: names[node as usize].as_deref().unwrap_or("").to_string(),
@@ -1015,82 +1091,104 @@ pub unsafe fn snapshot(state: *mut lua_State, label: &str, frame: u64, seconds: 
 
     // the run's reachable objects by the stack that allocated them, at their size now (its garbage is still followed
     // until the collector frees it)
-    let mut by_stack: FxHashMap<(u32, u32), (f64, f64)> = FxHashMap::default();
     let mut allocated_since = (0.0, 0.0);
-    let mut type_names: Vec<String> = Vec::new();
-    with(|allocations| type_names = allocations.types.names.clone());
-    for node in (0..count).filter(|&node| visited[node]) {
-        if let Some(followed) = live.get(&block_of(node)) {
-            let entry = by_stack.entry((followed.stack, followed.ty)).or_default();
-            entry.0 += followed.weight;
-            entry.1 += followed.weight * sizes[node] as f64;
-            allocated_since.0 += followed.weight;
-            allocated_since.1 += followed.weight * sizes[node] as f64;
+    let by_stack: Vec<(u32, String, f64, f64)> = if live.is_empty() {
+        Vec::new()
+    } else {
+        let mut by_stack_map: FxHashMap<(u32, u32), (f64, f64)> = FxHashMap::default();
+        let mut type_names: Vec<String> = Vec::new();
+        with(|allocations| type_names = allocations.types.names.clone());
+        for node in (0..count).filter(|&node| visited[node]) {
+            if let Some(followed) = live.get(&block_of(node)) {
+                let entry = by_stack_map.entry((followed.stack, followed.ty)).or_default();
+                entry.0 += followed.weight;
+                entry.1 += followed.weight * sizes[node] as f64;
+                allocated_since.0 += followed.weight;
+                allocated_since.1 += followed.weight * sizes[node] as f64;
+            }
         }
-    }
-    let mut by_stack: Vec<(u32, String, f64, f64)> = by_stack.into_iter().map(|((stack, ty), (count, bytes))| (stack, type_names.get(ty as usize).cloned().unwrap_or_default(), count, bytes)).collect();
-    crate::sort::by(&mut by_stack, |a, b| b.3.total_cmp(&a.3).then(a.0.cmp(&b.0)));
+        let mut rows: Vec<(u32, String, f64, f64)> =
+            by_stack_map.into_iter().map(|((stack, ty), (count, bytes))| (stack, type_names.get(ty as usize).cloned().unwrap_or_default(), count, bytes)).collect();
+        crate::sort::by(&mut rows, |a, b| b.3.total_cmp(&a.3).then(a.0.cmp(&b.0)));
+        rows
+    };
 
     // the reachable tables: their shapes, nesting levels (over the references between tables, a metatable's aside) and
     // the sites that allocated them
     let tables = {
-        let metatable = edge_names.id("metatable");
-        let reachable: Vec<(u32, vm::TableShape)> = shapes.into_iter().filter(|&(node, _)| visited[node as usize]).collect();
-        let mut table_of = vec![NONE; count];
-        for (at, &(node, _)) in reachable.iter().enumerate() {
-            table_of[node as usize] = at as u32;
-        }
-        let mut table_offsets = vec![0u32; reachable.len() + 1];
-        let mut table_edges: Vec<(u32, u32)> = edges
-            .iter()
-            .filter(|&&(from, to, name)| name != metatable && table_of[from as usize] != NONE && table_of[to as usize] != NONE)
-            .map(|&(from, to, _)| (table_of[from as usize], table_of[to as usize]))
-            .collect();
-        crate::sort::ord(&mut table_edges);
-        table_edges.dedup();
-        for &(from, _) in &table_edges {
-            table_offsets[from as usize + 1] += 1;
-        }
-        for at in 0..reachable.len() {
-            table_offsets[at + 1] += table_offsets[at];
-        }
-        let table_targets: Vec<u32> = table_edges.iter().map(|&(_, to)| to).collect();
-        let levels = table_levels(reachable.len(), &table_offsets, &table_targets);
         let (header, slot, node_bytes) = vm::table_bytes();
         let mut tables = Tables { sizes: (header, slot, node_bytes), ..Tables::default() };
-        type Shapes = (Vec<(u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32)>);
-        let mut sites: FxHashMap<(u32, u32), (TableSite, Shapes)> = FxHashMap::default();
-        for (at, &(node, shape)) in reachable.iter().enumerate() {
-            let (array, hash) = (shape.array as u64 * slot, shape.nodes as u64 * node_bytes);
-            let size = sizes[node as usize];
-            tables.count += 1;
-            tables.bytes += size;
-            tables.header_bytes += size.saturating_sub(array + hash);
-            tables.array_bytes += array;
-            tables.hash_bytes += hash;
-            let Some(followed) = live.get(&block_of(node as usize)) else { continue };
-            let (site, (arrays, hashes, nests)) = sites.entry((followed.phase, followed.stack)).or_insert_with(|| (TableSite { phase: followed.phase, stack: followed.stack, ..TableSite::default() }, Shapes::default()));
-            let weight = followed.weight;
-            site.count += weight;
-            site.bytes += weight * size as f64;
-            site.header_bytes += weight * size.saturating_sub(array + hash) as f64;
-            site.array_bytes += weight * array as f64;
-            site.hash_bytes += weight * hash as f64;
-            arrays.push((shape.array, shape.array_used));
-            hashes.push((shape.nodes, shape.nodes_used));
-            nests.push((levels[at], 0));
+        if live.is_empty() {
+            for (node, shape) in shapes {
+                if !visited[node as usize] {
+                    continue;
+                }
+                let (array, hash) = (shape.array as u64 * slot, shape.nodes as u64 * node_bytes);
+                let size = sizes[node as usize];
+                tables.count += 1;
+                tables.bytes += size;
+                tables.header_bytes += size.saturating_sub(array + hash);
+                tables.array_bytes += array;
+                tables.hash_bytes += hash;
+            }
+            tables
+        } else {
+            let metatable = edge_metatable;
+            let reachable: Vec<(u32, vm::TableShape)> = shapes.into_iter().filter(|&(node, _)| visited[node as usize]).collect();
+            let mut table_of = vec![NONE; count];
+            for (at, &(node, _)) in reachable.iter().enumerate() {
+                table_of[node as usize] = at as u32;
+            }
+            let mut table_offsets = vec![0u32; reachable.len() + 1];
+            let mut table_edges: Vec<(u32, u32)> = edges
+                .iter()
+                .filter(|&&(from, to, name)| name != metatable && table_of[from as usize] != NONE && table_of[to as usize] != NONE)
+                .map(|&(from, to, _)| (table_of[from as usize], table_of[to as usize]))
+                .collect();
+            crate::sort::ord(&mut table_edges);
+            table_edges.dedup();
+            for &(from, _) in &table_edges {
+                table_offsets[from as usize + 1] += 1;
+            }
+            for at in 0..reachable.len() {
+                table_offsets[at + 1] += table_offsets[at];
+            }
+            let table_targets: Vec<u32> = table_edges.iter().map(|&(_, to)| to).collect();
+            let levels = table_levels(reachable.len(), &table_offsets, &table_targets);
+            type Shapes = (Vec<(u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32)>);
+            let mut sites: FxHashMap<(u32, u32), (TableSite, Shapes)> = FxHashMap::default();
+            for (at, &(node, shape)) in reachable.iter().enumerate() {
+                let (array, hash) = (shape.array as u64 * slot, shape.nodes as u64 * node_bytes);
+                let size = sizes[node as usize];
+                tables.count += 1;
+                tables.bytes += size;
+                tables.header_bytes += size.saturating_sub(array + hash);
+                tables.array_bytes += array;
+                tables.hash_bytes += hash;
+                let Some(followed) = live.get(&block_of(node as usize)) else { continue };
+                let (site, (arrays, hashes, nests)) = sites.entry((followed.phase, followed.stack)).or_insert_with(|| (TableSite { phase: followed.phase, stack: followed.stack, ..TableSite::default() }, Shapes::default()));
+                let weight = followed.weight;
+                site.count += weight;
+                site.bytes += weight * size as f64;
+                site.header_bytes += weight * size.saturating_sub(array + hash) as f64;
+                site.array_bytes += weight * array as f64;
+                site.hash_bytes += weight * hash as f64;
+                arrays.push((shape.array, shape.array_used));
+                hashes.push((shape.nodes, shape.nodes_used));
+                nests.push((levels[at], 0));
+            }
+            tables.sites = sites
+                .into_values()
+                .map(|(mut site, (mut arrays, mut hashes, mut nests))| {
+                    site.array = Distribution::of(&mut arrays, true);
+                    site.hash = Distribution::of(&mut hashes, true);
+                    site.levels = Distribution::of(&mut nests, false);
+                    site
+                })
+                .collect();
+            crate::sort::by(&mut tables.sites, |a, b| b.bytes.total_cmp(&a.bytes).then(a.phase.cmp(&b.phase)).then(a.stack.cmp(&b.stack)));
+            tables
         }
-        tables.sites = sites
-            .into_values()
-            .map(|(mut site, (mut arrays, mut hashes, mut nests))| {
-                site.array = Distribution::of(&mut arrays, true);
-                site.hash = Distribution::of(&mut hashes, true);
-                site.levels = Distribution::of(&mut nests, false);
-                site
-            })
-            .collect();
-        crate::sort::by(&mut tables.sites, |a, b| b.bytes.total_cmp(&a.bytes).then(a.phase.cmp(&b.phase)).then(a.stack.cmp(&b.stack)));
-        tables
     };
 
     Snapshot {

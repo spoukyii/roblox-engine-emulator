@@ -30,8 +30,10 @@
 //! not byte-identical to one without.
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     ffi::{CStr, c_int},
+    fmt::Write as _,
     rc::Rc,
 };
 
@@ -103,7 +105,7 @@ unsafe fn frames(state: *mut ffi::lua_State, depth: usize) -> String {
                 if taken > 0 {
                     out.push_str(" < ");
                 }
-                out.push_str(&format!("{source}:{}", debug.currentline));
+                let _ = write!(out, "{source}:{}", debug.currentline);
                 taken += 1;
             }
         }
@@ -112,7 +114,7 @@ unsafe fn frames(state: *mut ffi::lua_State, depth: usize) -> String {
 }
 
 /// A frame's chunk, unless it is a C function or the engine's own Luau (as trace.rs skips them).
-unsafe fn script_source(debug: &ffi::lua_Debug) -> Option<String> {
+unsafe fn script_source<'a>(debug: &'a ffi::lua_Debug) -> Option<Cow<'a, str>> {
     if debug.short_src.is_null() {
         return None;
     }
@@ -120,7 +122,12 @@ unsafe fn script_source(debug: &ffi::lua_Debug) -> Option<String> {
     if source == "[C]" || source.starts_with("ree.") || source.starts_with("rur.") || source.contains("prelude") {
         return None;
     }
-    Some(source.strip_prefix("[string \"").and_then(|inner| inner.strip_suffix("\"]")).unwrap_or(&source).to_string())
+    match source {
+        Cow::Borrowed(s) => Some(Cow::Borrowed(s.strip_prefix("[string \"").and_then(|inner| inner.strip_suffix("\"]")).unwrap_or(s))),
+        Cow::Owned(s) => Some(Cow::Owned(
+            s.strip_prefix("[string \"").and_then(|inner| inner.strip_suffix("\"]")).map(str::to_owned).unwrap_or(s),
+        )),
+    }
 }
 
 /// Where the function a thread runs is defined: its outermost script frame, else (not started) the function on
@@ -128,21 +135,38 @@ unsafe fn script_source(debug: &ffi::lua_Debug) -> Option<String> {
 unsafe fn thread_function(co: *mut ffi::lua_State) -> String {
     unsafe {
         let mut debug: ffi::lua_Debug = std::mem::zeroed();
-        let mut found = None;
+        let mut found: Option<(String, c_int)> = None;
         let mut level: c_int = 0;
         while level < 200 && ffi::lua_getinfo(co, level, c"s".as_ptr(), &mut debug) != 0 {
             level += 1;
             if let Some(source) = script_source(&debug) {
-                found = Some(format!("{source}:{}", debug.linedefined));
+                let buf = match &mut found {
+                    Some((buf, line)) => {
+                        buf.clear();
+                        *line = debug.linedefined;
+                        buf
+                    }
+                    None => &mut found.insert((String::new(), debug.linedefined)).0,
+                };
+                buf.push_str(&source);
             }
         }
-        if found.is_none() && level == 0 {
+        if let Some((mut src, line)) = found {
+            let _ = write!(src, ":{line}");
+            return src;
+        }
+        if level == 0 {
             let top = ffi::lua_gettop(co);
-            if top > 0 && ffi::lua_getinfo(co, -top, c"s".as_ptr(), &mut debug) != 0 {
-                found = script_source(&debug).map(|source| format!("{source}:{}", debug.linedefined));
+            if top > 0
+                && ffi::lua_getinfo(co, -top, c"s".as_ptr(), &mut debug) != 0
+                && let Some(source) = script_source(&debug)
+            {
+                let mut out = String::with_capacity(source.len() + 8);
+                let _ = write!(out, "{source}:{}", debug.linedefined);
+                return out;
             }
         }
-        found.unwrap_or_default()
+        String::new()
     }
 }
 
@@ -284,6 +308,36 @@ fn bump<K: std::hash::Hash + Eq>(map: &mut FxHashMap<K, u64>, key: K) {
     *map.entry(key).or_default() += 1;
 }
 
+fn sort_census_rows(rows: &mut Vec<Json>) {
+    if rows.len() <= 1 {
+        return;
+    }
+    let count = |row: &Json| row.as_array().and_then(|r| r.last()).and_then(Json::as_f64).unwrap_or(0.0);
+    crate::sort::by(rows, |a, b| count(b).partial_cmp(&count(a)).unwrap_or(std::cmp::Ordering::Equal));
+    let mut start = 0;
+    while start < rows.len() {
+        let c = count(&rows[start]);
+        let mut end = start + 1;
+        while end < rows.len() && count(&rows[end]).partial_cmp(&c) == Some(std::cmp::Ordering::Equal) {
+            end += 1;
+        }
+        if end - start > 1 {
+            let mut keyed: Vec<(String, Json)> = rows[start..end]
+                .iter_mut()
+                .map(|row| {
+                    let text = row.to_string();
+                    (text, std::mem::take(row))
+                })
+                .collect();
+            crate::sort::by(&mut keyed, |a, b| a.0.cmp(&b.0));
+            for (slot, (_, row)) in rows[start..end].iter_mut().zip(keyed) {
+                *slot = row;
+            }
+        }
+        start = end;
+    }
+}
+
 /// One census. Reads the VM only through calls that allocate nothing in it, so no collection can free a
 /// followed thread meanwhile.
 fn take(engine: &Engine, current: *mut ffi::lua_State, heap: usize) -> Json {
@@ -303,40 +357,122 @@ fn take(engine: &Engine, current: *mut ffi::lua_State, heap: usize) -> Json {
         held.insert(thread.state() as usize, "wait");
     });
 
-    // Each live signal's instance class
+    // Each live signal's instance class and live instances by (class, root)
     let world = engine.world();
     let mut owner: FxHashMap<u32, u32> = FxHashMap::default();
-    let mut instances: FxHashMap<(u32, Box<str>), u64> = FxHashMap::default();
+    let mut instances: FxHashMap<(u32, u32), u64> = FxHashMap::default();
     let dom = &state.dom;
-    for index in 0..dom.slot_count() as u32 {
+    let slot_count = dom.slot_count();
+    // Memoized root-key id for DOM slots whose entire subtree shares the same root key (u32::MAX = uncached).
+    let mut slot_root: Vec<u32> = vec![u32::MAX; slot_count];
+    let mut root_names: Vec<String> = vec!["DataModel".to_string()];
+    let mut root_ids: FxHashMap<String, u32> = FxHashMap::default();
+    root_ids.insert("DataModel".to_string(), 0);
+    let mut intern_root = |text: String| -> u32 {
+        if let Some(&id) = root_ids.get(&text) {
+            return id;
+        }
+        let id = root_names.len() as u32;
+        root_names.push(text.clone());
+        root_ids.insert(text, id);
+        id
+    };
+    let mut path: Vec<crate::InstanceId> = Vec::with_capacity(16);
+    for index in 0..slot_count as u32 {
         let Some(id) = dom.id_at_slot(index) else { continue };
         let instance = dom.at(id);
-        if let Some(signals) = &instance.cold().signals {
+        if instance.has_cold()
+            && let Some(signals) = &instance.cold().signals
+        {
             for signal in signals.all() {
                 owner.insert(signal, instance.class);
             }
         }
-        // (the top-level parent's key, cached by the instance just below the top)
-        let mut path = vec![id];
-        let mut at = id;
-        while let Some(parent) = dom.at(at).parent {
-            path.push(parent);
-            at = parent;
-        }
-        let root = if at == world.game {
-            let names: Vec<String> = path.iter().rev().skip(1).take(4).map(|&i| dom.at(i).name.to_str_lossy().into_owned()).collect();
-            match names.first().map(String::as_str) {
-                None => "DataModel".to_string(),
-                Some("Players") if names.len() >= 3 => names[2..].join("/"),
-                Some(_) => names[..names.len().min(2)].join("/"),
-            }
+        let cached = slot_root[index as usize];
+        let root_id = if cached != u32::MAX {
+            cached
         } else {
-            let top = dom.at(at);
-            // (pinned: the engine holds it, a tween's target say, rather than a script)
-            let pinned = if dom.is_pinned(at) { " (pinned)" } else { "" };
-            format!("(nil) {} {}{pinned}", reflection.class(top.class).name, top.name.to_str_lossy())
+            path.clear();
+            let mut at = id;
+            let mut hit = u32::MAX;
+            loop {
+                let s = slot_root[at.index as usize];
+                if s != u32::MAX {
+                    hit = s;
+                    break;
+                }
+                path.push(at);
+                match dom.at(at).parent {
+                    Some(parent) => at = parent,
+                    None => break,
+                }
+            }
+            if hit != u32::MAX {
+                for &node in &path {
+                    slot_root[node.index as usize] = hit;
+                }
+                hit
+            } else {
+                let depth = path.len() - 1;
+                if at == world.game {
+                    if depth == 0 {
+                        0
+                    } else {
+                        let c1 = dom.at(path[depth - 1]);
+                        let is_players = c1.name.as_bytes() == b"Players";
+                        if is_players && depth >= 3 {
+                            let c3 = dom.at(path[depth - 3]).name.to_str_lossy();
+                            let key = if depth >= 4 {
+                                let c4 = dom.at(path[depth - 4]).name.to_str_lossy();
+                                let mut s = String::with_capacity(c3.len() + 1 + c4.len());
+                                s.push_str(&c3);
+                                s.push('/');
+                                s.push_str(&c4);
+                                s
+                            } else {
+                                c3.into_owned()
+                            };
+                            let rid = intern_root(key);
+                            if depth >= 4 {
+                                for &node in &path[..=depth - 4] {
+                                    slot_root[node.index as usize] = rid;
+                                }
+                            }
+                            rid
+                        } else {
+                            let c1_name = c1.name.to_str_lossy();
+                            let key = if depth >= 2 {
+                                let c2 = dom.at(path[depth - 2]).name.to_str_lossy();
+                                let mut s = String::with_capacity(c1_name.len() + 1 + c2.len());
+                                s.push_str(&c1_name);
+                                s.push('/');
+                                s.push_str(&c2);
+                                s
+                            } else {
+                                c1_name.into_owned()
+                            };
+                            let rid = intern_root(key);
+                            if !is_players && depth >= 2 {
+                                for &node in &path[..=depth - 2] {
+                                    slot_root[node.index as usize] = rid;
+                                }
+                            }
+                            rid
+                        }
+                    }
+                } else {
+                    let top = dom.at(at);
+                    let pinned = if dom.is_pinned(at) { " (pinned)" } else { "" };
+                    let key = format!("(nil) {} {}{pinned}", reflection.class(top.class).name, top.name.to_str_lossy());
+                    let rid = intern_root(key);
+                    for &node in &path {
+                        slot_root[node.index as usize] = rid;
+                    }
+                    rid
+                }
+            }
         };
-        *instances.entry((instance.class, root.into_boxed_str())).or_default() += 1;
+        *instances.entry((instance.class, root_id)).or_default() += 1;
     }
 
     let now = state.sched.now;
@@ -347,9 +483,8 @@ fn take(engine: &Engine, current: *mut ffi::lua_State, heap: usize) -> Json {
 
         // Threads
         let mut threads: FxHashMap<(u32, String, String, &'static str, &'static str), u64> = FxHashMap::default();
-        let followed: Vec<(usize, u32)> = log.threads.iter().map(|(&k, &v)| (k, v)).collect();
         let mut fn_of: FxHashMap<usize, String> = FxHashMap::default();
-        for (key, site) in followed {
+        for (&key, &site) in &log.threads {
             let co = key as *mut ffi::lua_State;
             let status = match unsafe { lua_costatus(current, co) } {
                 0 => "running",
@@ -360,7 +495,9 @@ fn take(engine: &Engine, current: *mut ffi::lua_State, heap: usize) -> Json {
             };
             let function = unsafe { thread_function(co) };
             let at = if status == "suspended" { unsafe { frames(co, 1) } } else { String::new() };
-            fn_of.insert(key, if at.is_empty() { function.clone() } else { at.clone() });
+            if !pending.is_empty() {
+                fn_of.insert(key, if at.is_empty() { function.clone() } else { at.clone() });
+            }
             bump(&mut threads, (site, function, at, status, held.get(&key).copied().unwrap_or("")));
         }
         for (kind, key, due) in &pending {
@@ -381,11 +518,11 @@ fn take(engine: &Engine, current: *mut ffi::lua_State, heap: usize) -> Json {
         }
 
         // Connections
-        let mut connections: FxHashMap<(u32, u32, String, String), u64> = FxHashMap::default();
+        let mut connections: FxHashMap<(u32, u32, crate::value::Str, Option<u32>), u64> = FxHashMap::default();
         state.signals.visit_connections(&mut |signal, connection| {
             let (site, function) = log.connections.get(&connection.slot()).copied().unwrap_or((BEFORE, BEFORE));
-            let name = state.signals.get(signal).name.to_str_lossy().into_owned();
-            let class = owner.get(&signal).map(|&class| reflection.class(class).name.to_string()).unwrap_or_default();
+            let name = state.signals.get(signal).name.clone();
+            let class = owner.get(&signal).copied();
             bump(&mut connections, (site, function, name, class));
         });
 
@@ -396,7 +533,10 @@ fn take(engine: &Engine, current: *mut ffi::lua_State, heap: usize) -> Json {
             .collect();
         let mut connection_rows: Vec<Json> = connections
             .into_iter()
-            .map(|((site, function, signal, class), count)| json!([name(site), name(function), signal, class, count]))
+            .map(|((site, function, signal, class), count)| {
+                let class_name = class.map(|c| &*reflection.class(c).name).unwrap_or("");
+                json!([name(site), name(function), signal.to_str_lossy(), class_name, count])
+            })
             .collect();
         let mut run_rows: Vec<Json> =
             log.runs.iter().map(|(&(site, function), &runs)| json!([name(site), name(function), runs])).collect();
@@ -405,14 +545,11 @@ fn take(engine: &Engine, current: *mut ffi::lua_State, heap: usize) -> Json {
             timer_rows.into_iter().map(|((kind, place), (count, ahead))| json!([kind, place, count, ahead])).collect();
         let mut instance_rows: Vec<Json> = instances
             .into_iter()
-            .map(|((class, root), count)| json!([reflection.class(class).name.to_string(), root.to_string(), count]))
+            .map(|((class, root_id), count)| json!([&*reflection.class(class).name, &root_names[root_id as usize], count]))
             .collect();
-        // (stable output: biggest first, then by text)
+        // (stable output: biggest first, then by text — only stringify tied runs)
         for rows in [&mut thread_rows, &mut connection_rows, &mut run_rows, &mut made_rows, &mut timer_rows, &mut instance_rows] {
-            crate::sort::by(rows, |a, b| {
-                let count = |row: &Json| row.as_array().and_then(|r| r.last()).and_then(Json::as_f64).unwrap_or(0.0);
-                count(b).partial_cmp(&count(a)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.to_string().cmp(&b.to_string()))
-            });
+            sort_census_rows(rows);
         }
         let (live_signals, live_connections) = state.signals.counts();
         let census = json!({

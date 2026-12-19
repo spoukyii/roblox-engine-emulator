@@ -22,7 +22,6 @@ use std::rc::Rc;
 use glam::Affine3A;
 use rbx_dom_weak::{InstanceBuilder, WeakDom, types as dom};
 use rustc_hash::FxHashSet;
-use serde::Serialize;
 use serde_json::{Value as Json, json};
 
 use super::{
@@ -95,6 +94,21 @@ pub(super) struct Stream {
     pub(super) first_take: Option<usize>,
     /// The engine clock at frame 0
     pub(super) clock: Option<f64>,
+    /// Record indices whose actions or motion grew since the last take (sorted & deduped on take)
+    dirty_actions: Vec<usize>,
+    dirty_motion: Vec<usize>,
+}
+
+impl Stream {
+    #[inline]
+    pub(super) fn mark_action(&mut self, index: usize) {
+        self.dirty_actions.push(index);
+    }
+
+    #[inline]
+    pub(super) fn mark_motion(&mut self, index: usize) {
+        self.dirty_motion.push(index);
+    }
 }
 
 impl Recorder {
@@ -153,8 +167,16 @@ fn take(inner: &Inner, stream: &mut Stream) -> Streamed {
         _ => true,
     });
     let mut actions: Vec<Box<[u8]>> = Vec::new();
-    for index in 0..to {
-        record_actions(inner, &inner.records[index], &mut stream.cursors[index], &mut actions);
+    stream.dirty_actions.extend(from..to);
+    if !stream.dirty_actions.is_empty() {
+        stream.dirty_actions.sort_unstable();
+        stream.dirty_actions.dedup();
+        for &index in &stream.dirty_actions {
+            if index < to {
+                record_actions(inner, &inner.records[index], &mut stream.cursors[index], &mut actions);
+            }
+        }
+        stream.dirty_actions.clear();
     }
     if let Some(record) = inner.lighting.as_ref() {
         record_actions(inner, record, &mut stream.lighting, &mut actions);
@@ -205,8 +227,13 @@ fn take(inner: &Inner, stream: &mut Stream) -> Streamed {
     }
     stream.core_gui = inner.core_gui.len();
     let motion = motion(inner, stream, from, to);
-    let camera: Vec<Json> = inner.camera[stream.camera..].iter().map(|(frame, cframe, fov)| json!({ "at": time_of(inner, *frame), "cframe": cframe_json(cframe), "fov": round(*fov) })).collect();
-    stream.camera = inner.camera.len();
+    let camera_bytes = if stream.camera >= inner.camera.len() {
+        b"[]".to_vec()
+    } else {
+        let camera: Vec<Json> = inner.camera[stream.camera..].iter().map(|(frame, cframe, fov)| json!({ "at": time_of(inner, *frame), "cframe": cframe_json(cframe), "fov": round(*fov) })).collect();
+        stream.camera = inner.camera.len();
+        serde_json::to_vec(&camera).unwrap_or_default()
+    };
     let frames: Vec<f64> = (stream.frames..=inner.frame).map(|frame| time_of(inner, frame)).collect();
     stream.frames = inner.frame + 1;
     let playback = playback_bytes(&actions, &motion, &frames);
@@ -218,13 +245,13 @@ fn take(inner: &Inner, stream: &mut Stream) -> Streamed {
         parents,
         refs,
         playback,
-        camera: serde_json::to_vec(&camera).unwrap_or_default(),
+        camera: camera_bytes,
     }
 }
 
 /// `{"actions":[...],"motion":[...],"frames":[...]}` of the elements' bytes and the frames' moments.
 fn playback_bytes(actions: &[Box<[u8]>], motion: &[Box<[u8]>], frames: &[f64]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(32 + actions.iter().chain(motion).map(|element| element.len() + 1).sum::<usize>());
+    let mut bytes = Vec::with_capacity(48 + frames.len() * 10 + actions.iter().chain(motion).map(|element| element.len() + 1).sum::<usize>());
     for (key, elements) in [(&b"{\"actions\":["[..], actions), (&b"],\"motion\":["[..], motion)] {
         bytes.extend_from_slice(key);
         for (index, element) in elements.iter().enumerate() {
@@ -234,9 +261,14 @@ fn playback_bytes(actions: &[Box<[u8]>], motion: &[Box<[u8]>], frames: &[f64]) -
             bytes.extend_from_slice(element);
         }
     }
-    bytes.extend_from_slice(b"],\"frames\":");
-    bytes.extend_from_slice(&serde_json::to_vec(frames).unwrap_or_default());
-    bytes.push(b'}');
+    bytes.extend_from_slice(b"],\"frames\":[");
+    for (i, &t) in frames.iter().enumerate() {
+        if i > 0 {
+            bytes.push(b',');
+        }
+        super::write_json_f64(&mut bytes, t);
+    }
+    bytes.extend_from_slice(b"]}");
     bytes
 }
 
@@ -290,14 +322,6 @@ fn record_actions(inner: &Inner, record: &Record, cursor: &mut Cursor, actions: 
     cursor.parents = record.parents.len();
 }
 
-#[derive(Serialize)]
-struct MotionPiece<'a> {
-    keys: &'a [MotionKey],
-    #[serde(rename = "physicsFrom", skip_serializing_if = "Option::is_none")]
-    physics_from: Option<f64>,
-    target: &'a str,
-}
-
 /// The pinning key at 0 of a part that stays put under one that moves (ror carries what is under a moving part).
 fn pin_key(rest: &Affine3A) -> MotionKey {
     MotionKey { at: 0.0, cframe: encode::cframe_numbers(rest) }
@@ -307,42 +331,92 @@ fn pin_key(rest: &Affine3A) -> MotionKey {
 fn motion(inner: &Inner, stream: &mut Stream, from: usize, to: usize) -> Vec<Box<[u8]>> {
     let mut entries: Vec<Box<[u8]>> = Vec::new();
     let mut moved_now = false;
-    for index in 0..to {
-        let record = &inner.records[index];
-        let cursor = &mut stream.cursors[index];
-        if cursor.motion >= record.motion.len() {
-            continue;
+    stream.dirty_motion.extend(from..to);
+    if !stream.dirty_motion.is_empty() {
+        stream.dirty_motion.sort_unstable();
+        stream.dirty_motion.dedup();
+        for &index in &stream.dirty_motion {
+            if index >= to {
+                continue;
+            }
+            let record = &inner.records[index];
+            let cursor = &mut stream.cursors[index];
+            if cursor.motion >= record.motion.len() {
+                continue;
+            }
+            let keys: Vec<MotionKey> = record.motion[cursor.motion..].iter().map(|(frame, cframe)| MotionKey { at: time_of(inner, *frame), cframe: encode::cframe_numbers(cframe) }).collect();
+            cursor.motion = record.motion.len();
+            if stream.in_motion.insert(index) {
+                stream.motion_order.push(index);
+                moved_now = true;
+            }
+            entries.push(super::serialize_motion_bytes(&keys, physics_from(inner, record), &record.path));
         }
-        let keys: Vec<MotionKey> = record.motion[cursor.motion..].iter().map(|(frame, cframe)| MotionKey { at: time_of(inner, *frame), cframe: encode::cframe_numbers(cframe) }).collect();
-        cursor.motion = record.motion.len();
-        if stream.in_motion.insert(index) {
-            stream.motion_order.push(index);
-            moved_now = true;
-        }
-        entries.push(serialize_element(&MotionPiece { keys: &keys, physics_from: physics_from(inner, record), target: &record.path }));
+        stream.dirty_motion.clear();
     }
     // (the records that may be pinned now: new ones, and every one once something new moves)
     let candidates = if moved_now { 0..to } else { from..to };
-    for index in candidates {
-        if stream.in_motion.contains(&index) {
-            continue;
-        }
-        let record = &inner.records[index];
-        let Some(rest) = record.rest.filter(|_| record.motion.is_empty() && !record.attachment) else { continue };
-        let mut ancestor = record.parent;
-        while let Some(above) = ancestor {
-            let carrier = &inner.records[above];
-            if !carrier.motion.is_empty() && carrier.rest.is_some() {
+    if candidates.start < candidates.end {
+        let mut carrier_state = if moved_now { vec![0u8; to] } else { Vec::new() };
+        for index in candidates {
+            if stream.in_motion.contains(&index) {
+                continue;
+            }
+            let record = &inner.records[index];
+            let Some(rest) = record.rest.filter(|_| record.motion.is_empty() && !record.attachment) else { continue };
+            let carried = if moved_now {
+                has_moving_carrier(inner, index, &mut carrier_state)
+            } else {
+                let mut ancestor = record.parent;
+                let mut found = false;
+                while let Some(above) = ancestor {
+                    let carrier = &inner.records[above];
+                    if !carrier.motion.is_empty() && carrier.rest.is_some() {
+                        found = true;
+                        break;
+                    }
+                    ancestor = carrier.parent;
+                }
+                found
+            };
+            if carried {
                 stream.in_motion.insert(index);
                 stream.motion_order.push(index);
                 stream.pinned.insert(index);
-                entries.push(serialize_element(&MotionPiece { keys: &[pin_key(&rest)], physics_from: None, target: &record.path }));
-                break;
+                entries.push(super::serialize_motion_bytes(&[pin_key(&rest)], None, &record.path));
             }
-            ancestor = carrier.parent;
         }
     }
     entries
+}
+
+fn has_moving_carrier(inner: &Inner, start: usize, state: &mut [u8]) -> bool {
+    let mut ancestor = inner.records[start].parent;
+    let mut path = [0usize; 32];
+    let mut depth = 0usize;
+    let result = loop {
+        let Some(above) = ancestor else { break false };
+        match state[above] {
+            1 => break false,
+            2 => break true,
+            _ => {}
+        }
+        let carrier = &inner.records[above];
+        if !carrier.motion.is_empty() && carrier.rest.is_some() {
+            state[above] = 2;
+            break true;
+        }
+        if depth < path.len() {
+            path[depth] = above;
+            depth += 1;
+        }
+        ancestor = carrier.parent;
+    };
+    let mark = if result { 2 } else { 1 };
+    for &idx in &path[..depth] {
+        state[idx] = mark;
+    }
+    result
 }
 
 fn physics_from(inner: &Inner, record: &Record) -> Option<f64> {
@@ -362,7 +436,7 @@ pub(super) fn playback(inner: &Inner, stream: &Stream) -> Playback {
                 keys.push(pin_key(&rest));
             }
             keys.extend(record.motion.iter().map(|(frame, cframe)| MotionKey { at: time_of(inner, *frame), cframe: encode::cframe_numbers(cframe) }));
-            serialize_element(&MotionPiece { keys: &keys, physics_from: physics_from(inner, record), target: &record.path })
+            super::serialize_motion_bytes(&keys, physics_from(inner, record), &record.path)
         })
         .collect();
     let frames = Some(Json::Array((0..=inner.frame).map(|frame| json!(time_of(inner, frame))).collect()));

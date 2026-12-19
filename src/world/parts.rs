@@ -21,7 +21,7 @@
 //!
 //! The work clock charges what a client spends on each call (cost.rs method, CONNECTED_PART, JOINT_LISTED).
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::OnceLock};
 
 use glam::{Affine3A, Vec3};
 use mlua::prelude::*;
@@ -105,26 +105,31 @@ fn connected(state: &mut State, reflection: &Reflection, part: InstanceId, recur
         return found;
     }
     // (the component: each part's list, as a walk from the part reaches them)
-    let mut lists: FxHashMap<InstanceId, Vec<joints::JointEntry>> = FxHashMap::default();
     let mut order = vec![part];
+    let mut place: FxHashMap<InstanceId, usize> = FxHashMap::default();
+    place.insert(part, 0);
+    let mut lists: Vec<Vec<joints::JointEntry>> = Vec::new();
+    let mut has_anchored = false;
     let mut index = 0;
     while index < order.len() {
         let at = order[index];
+        has_anchored |= joints::is_anchored(state, at);
         let entries = linking(state, reflection, at);
         for entry in &entries {
-            if !lists.contains_key(&entry.other) && !order.contains(&entry.other) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = place.entry(entry.other) {
+                slot.insert(order.len());
                 order.push(entry.other);
             }
         }
-        lists.insert(at, entries);
+        lists.push(entries);
         index += 1;
     }
-    if order.iter().any(|&each| joints::is_anchored(state, each)) {
-        return stack_walk(&lists, part);
+    if has_anchored {
+        return stack_walk(&order, &place, &lists);
     }
     let root = joints::root_part(state, reflection, part).unwrap_or(part);
-    let tree = assembly_tree(state, reflection, &lists, root);
-    tree_walk(&tree, root)
+    let root_idx = place.get(&root).copied().unwrap_or(0);
+    assembly_tree_walk(state, reflection, &order, &place, &lists, root_idx)
 }
 
 /// `part`'s joints in its list that link it ([`joints::JointEntry::links`]: an AnimationConstraint that is not kinematic is listed and
@@ -138,108 +143,110 @@ fn linking(state: &mut State, reflection: &Reflection, part: InstanceId) -> Vec<
 /// The order GetConnectedParts(true) lists a component holding an anchored part in (measured on 29 walks over chains, trees, cycles
 /// and bridges between anchored parts, from every part): a stack walk from the part, each part listed when first found, its joints'
 /// parts found in its list's order and the last found looked at first.
-fn stack_walk(lists: &FxHashMap<InstanceId, Vec<joints::JointEntry>>, start: InstanceId) -> Vec<InstanceId> {
-    let mut found = vec![start];
-    let mut seen: FxHashSet<InstanceId> = FxHashSet::default();
-    seen.insert(start);
-    let mut stack = vec![start];
+fn stack_walk(order: &[InstanceId], place: &FxHashMap<InstanceId, usize>, lists: &[Vec<joints::JointEntry>]) -> Vec<InstanceId> {
+    let n = order.len();
+    let mut found = Vec::with_capacity(n);
+    found.push(order[0]);
+    let mut seen = vec![false; n];
+    seen[0] = true;
+    let mut stack = Vec::with_capacity(n);
+    stack.push(0usize);
     while let Some(at) = stack.pop() {
-        for entry in lists.get(&at).map(Vec::as_slice).unwrap_or_default() {
-            if seen.insert(entry.other) {
+        for entry in &lists[at] {
+            if let Some(&other) = place.get(&entry.other)
+                && !seen[other]
+            {
+                seen[other] = true;
                 found.push(entry.other);
-                stack.push(entry.other);
+                stack.push(other);
             }
         }
     }
     found
 }
 
-/// An assembly's tree: each part's children, with the joint and stamp that hold each, and the joints it is made of.
-struct Tree {
-    children: FxHashMap<InstanceId, Vec<(u64, InstanceId)>>,
-    edges: FxHashSet<InstanceId>,
+#[inline]
+fn union_find(parent: &mut [usize], mut at: usize) -> usize {
+    while parent[at] != at {
+        parent[at] = parent[parent[at]];
+        at = parent[at];
+    }
+    at
 }
 
-/// The tree a client keeps for an assembly (`lists`: its parts' joint lists; `root` its root): its joints taken in turn, each joining
-/// its two parts unless they are joined already (a union over the parts), in the order (measured on 50 free assemblies of three to
-/// eight parts, cycles welded in every order, the root picked by size or RootPriority, other parts made bigger, and through
-/// JointInstance.Active): the Weld kinds before RigidConstraint, WeldConstraint, Motor, Motor6D and AnimationConstraint (as several
-/// anchored parts' union takes them: joints.rs claims), then the joints touching the better ranked part first (the root's own ranking, joints.rs part_rank), then the
-/// newer first. Each part then hangs from the part its tree joint holds it to.
-fn assembly_tree(state: &State, reflection: &Reflection, lists: &FxHashMap<InstanceId, Vec<joints::JointEntry>>, root: InstanceId) -> Tree {
-    let parts: Vec<InstanceId> = lists.keys().copied().collect();
-    let place: FxHashMap<InstanceId, usize> = parts.iter().enumerate().map(|(index, &part)| (part, index)).collect();
+#[inline]
+fn better_rank(a: &(bool, bool, i64, f32), b: &(bool, bool, i64, f32)) -> std::cmp::Ordering {
+    (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then(a.3.total_cmp(&b.3))
+}
+
+/// Builds the assembly's spanning tree over dense part indices `0..parts.len()` and returns its preorder walk from `root_idx`
+/// (each part before its children, newest joint's child first).
+fn assembly_tree_walk(
+    state: &State,
+    reflection: &Reflection,
+    parts: &[InstanceId],
+    place: &FxHashMap<InstanceId, usize>,
+    lists: &[Vec<joints::JointEntry>],
+    root_idx: usize,
+) -> Vec<InstanceId> {
+    let n = parts.len();
+    if n <= 1 {
+        return parts.to_vec();
+    }
     let ranks: Vec<(bool, bool, i64, f32)> = parts.iter().map(|&part| joints::part_rank(state, reflection, part)).collect();
-    let better = |a: &(bool, bool, i64, f32), b: &(bool, bool, i64, f32)| {
-        (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then(a.3.total_cmp(&b.3))
-    };
-    // (each joint once: from the part it lists first)
-    let mut edges: Vec<(&joints::JointEntry, usize, usize, usize)> = Vec::new();
-    let mut taken: FxHashSet<InstanceId> = FxHashSet::default();
-    for (&part, entries) in lists {
+    let mut edges: Vec<(&joints::JointEntry, usize, usize, usize)> = Vec::with_capacity(n * 2);
+    let mut taken: FxHashSet<InstanceId> = FxHashSet::with_capacity_and_hasher(n * 2, Default::default());
+    for (here, entries) in lists.iter().enumerate() {
         for entry in entries {
             let Some(&other) = place.get(&entry.other) else { continue };
             if taken.insert(entry.joint) {
-                let here = place[&part];
-                let best = if better(&ranks[here], &ranks[other]).is_ge() { here } else { other };
+                let best = if better_rank(&ranks[here], &ranks[other]).is_ge() { here } else { other };
                 edges.push((entry, here, other, best));
             }
         }
     }
-    edges.sort_by(|a, b| a.0.rank.cmp(&b.0.rank).then_with(|| better(&ranks[b.3], &ranks[a.3])).then(b.0.stamp.cmp(&a.0.stamp)));
-    let mut parent: Vec<usize> = (0..parts.len()).collect();
-    fn find(parent: &mut [usize], mut at: usize) -> usize {
-        while parent[at] != at {
-            parent[at] = parent[parent[at]];
-            at = parent[at];
-        }
-        at
-    }
-    let mut adjacency: FxHashMap<InstanceId, Vec<(u64, InstanceId)>> = FxHashMap::default();
-    let mut tree_edges: FxHashSet<InstanceId> = FxHashSet::default();
+    edges.sort_unstable_by(|a, b| a.0.rank.cmp(&b.0.rank).then_with(|| better_rank(&ranks[b.3], &ranks[a.3])).then(b.0.stamp.cmp(&a.0.stamp)));
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut adjacency: Vec<Vec<(u64, usize)>> = vec![Vec::new(); n];
     for (entry, a, b, _) in edges {
-        let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+        let (ra, rb) = (union_find(&mut parent, a), union_find(&mut parent, b));
         if ra == rb {
             continue;
         }
         parent[ra] = rb;
-        tree_edges.insert(entry.joint);
-        adjacency.entry(parts[a]).or_default().push((entry.stamp, parts[b]));
-        adjacency.entry(parts[b]).or_default().push((entry.stamp, parts[a]));
+        adjacency[a].push((entry.stamp, b));
+        adjacency[b].push((entry.stamp, a));
     }
-    // (rooted: each part's children, the newest joint's first)
-    let mut children: FxHashMap<InstanceId, Vec<(u64, InstanceId)>> = FxHashMap::default();
-    let mut seen: FxHashSet<InstanceId> = FxHashSet::default();
-    seen.insert(root);
-    let mut queue = vec![root];
+    let mut children: Vec<Vec<(u64, usize)>> = vec![Vec::new(); n];
+    let mut seen = vec![false; n];
+    seen[root_idx] = true;
+    let mut queue = Vec::with_capacity(n);
+    queue.push(root_idx);
     while let Some(at) = queue.pop() {
-        for &(stamp, next) in adjacency.get(&at).map(Vec::as_slice).unwrap_or_default() {
-            if seen.insert(next) {
-                children.entry(at).or_default().push((stamp, next));
+        for &(stamp, next) in &adjacency[at] {
+            if !seen[next] {
+                seen[next] = true;
+                children[at].push((stamp, next));
                 queue.push(next);
             }
         }
+        if children[at].len() > 1 {
+            children[at].sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        }
     }
-    for list in children.values_mut() {
-        list.sort_by(|a, b| b.0.cmp(&a.0));
-    }
-    Tree { children, edges: tree_edges }
-}
-
-/// A tree's parts from its root, each before its children (the newest joint's child first).
-fn tree_walk(tree: &Tree, root: InstanceId) -> Vec<InstanceId> {
-    let mut found = Vec::new();
-    let mut stack = vec![root];
+    let mut found = Vec::with_capacity(n);
+    let mut stack = Vec::with_capacity(n);
+    stack.push(root_idx);
     while let Some(at) = stack.pop() {
-        found.push(at);
-        for &(_, child) in tree.children.get(&at).map(Vec::as_slice).unwrap_or_default().iter().rev() {
+        found.push(parts[at]);
+        for &(_, child) in children[at].iter().rev() {
             stack.push(child);
         }
     }
     found
 }
 
-/// JointInstance.Active: the joint is in its parts' lists and an edge of their assembly's tree ([`assembly_tree`]): false for a
+/// JointInstance.Active: the joint is in its parts' lists and an edge of their assembly's tree: false for a
 /// joint between two anchored parts or two assemblies (several anchored parts' union gave its parts to different roots), and for one
 /// the tree leaves out (Studio 0.747: of a ring of welds the oldest not touching the root, of parallel joints all but the one taken).
 fn active(state: &mut State, reflection: &Reflection, joint: InstanceId) -> bool {
@@ -252,13 +259,113 @@ fn active(state: &mut State, reflection: &Reflection, joint: InstanceId) -> bool
         return false;
     }
     let members = joints::assembly_parts(state, reflection, first);
-    let inside: FxHashSet<InstanceId> = members.iter().copied().collect();
-    let mut lists: FxHashMap<InstanceId, Vec<joints::JointEntry>> = FxHashMap::default();
-    for &part in members.iter() {
-        let entries = linking(state, reflection, part).into_iter().filter(|entry| inside.contains(&entry.other)).collect();
-        lists.insert(part, entries);
+    let n = members.len();
+    if n == 2 {
+        let entries = linking(state, reflection, first);
+        if entries.len() == 1 {
+            return entries[0].joint == joint && entries[0].other == second;
+        }
     }
-    assembly_tree(state, reflection, &lists, root).edges.contains(&joint)
+    let mut place: FxHashMap<InstanceId, usize> = FxHashMap::with_capacity_and_hasher(n, Default::default());
+    for (idx, &part) in members.iter().enumerate() {
+        place.insert(part, idx);
+    }
+    let ranks: Vec<(bool, bool, i64, f32)> = members.iter().map(|&part| joints::part_rank(state, reflection, part)).collect();
+    let mut edges: Vec<(joints::JointEntry, usize, usize, usize)> = Vec::with_capacity(n * 2);
+    let mut taken: FxHashSet<InstanceId> = FxHashSet::with_capacity_and_hasher(n * 2, Default::default());
+    for (here, &part) in members.iter().enumerate() {
+        for entry in linking(state, reflection, part) {
+            let Some(&other) = place.get(&entry.other) else { continue };
+            if taken.insert(entry.joint) {
+                let best = if better_rank(&ranks[here], &ranks[other]).is_ge() { here } else { other };
+                edges.push((entry, here, other, best));
+            }
+        }
+    }
+    edges.sort_unstable_by(|a, b| a.0.rank.cmp(&b.0.rank).then_with(|| better_rank(&ranks[b.3], &ranks[a.3])).then(b.0.stamp.cmp(&a.0.stamp)));
+    let mut parent: Vec<usize> = (0..n).collect();
+    for (entry, a, b, _) in edges {
+        let (ra, rb) = (union_find(&mut parent, a), union_find(&mut parent, b));
+        if entry.joint == joint {
+            return ra != rb;
+        }
+        if ra != rb {
+            parent[ra] = rb;
+        }
+    }
+    false
+}
+
+struct LooseMeta {
+    enabled: NameId,
+    attachment0: NameId,
+    attachment1: NameId,
+    part0: NameId,
+    part1: NameId,
+    base_part: crate::ClassId,
+    joints_service: Option<crate::ClassId>,
+    rotate_classes: [Option<crate::ClassId>; 3],
+    /// `(class, is_single_attachment)` for every listed Constraint subclass
+    constraint_classes: Vec<(crate::ClassId, bool)>,
+    all_constraint_classes: Vec<crate::ClassId>,
+    no_collision: Option<crate::ClassId>,
+}
+
+impl LooseMeta {
+    fn build(reflection: &Reflection) -> Option<Self> {
+        let name = |text: &str| reflection.name_id(text);
+        let enabled = name("Enabled")?;
+        let attachment0 = name("Attachment0")?;
+        let attachment1 = name("Attachment1")?;
+        let part0 = name("Part0")?;
+        let part1 = name("Part1")?;
+        let base_part = reflection.class_id("BasePart")?;
+        let joints_service = reflection.class_id("JointsService");
+        let rotate_classes = [reflection.class_id("Rotate"), reflection.class_id("RotateP"), reflection.class_id("RotateV")];
+        let mut constraint_classes = Vec::new();
+        let mut all_constraint_classes = Vec::new();
+        if let Some(constraint) = reflection.class_id("Constraint") {
+            let unlisted: Vec<_> = ["NoCollisionConstraint", "AnimationConstraint", "RigidConstraint"]
+                .iter()
+                .filter_map(|text| reflection.class_id(text))
+                .collect();
+            let one_attachment: Vec<_> = ["VectorForce", "Torque", "LinearVelocity", "AngularVelocity"]
+                .iter()
+                .filter_map(|text| reflection.class_id(text))
+                .collect();
+            for class in 0..reflection.classes.len() as crate::ClassId {
+                if !reflection.class(class).is_a(constraint) {
+                    continue;
+                }
+                all_constraint_classes.push(class);
+                if unlisted.iter().any(|&other| reflection.class(class).is_a(other)) {
+                    continue;
+                }
+                let single_class = one_attachment.iter().any(|&one| reflection.class(class).is_a(one));
+                constraint_classes.push((class, single_class));
+            }
+        }
+        Some(LooseMeta {
+            enabled,
+            attachment0,
+            attachment1,
+            part0,
+            part1,
+            base_part,
+            joints_service,
+            rotate_classes,
+            constraint_classes,
+            all_constraint_classes,
+            no_collision: reflection.class_id("NoCollisionConstraint"),
+        })
+    }
+}
+
+fn loose_meta(reflection: &Reflection) -> Option<&'static LooseMeta> {
+    static CACHE: OnceLock<(usize, Option<LooseMeta>)> = OnceLock::new();
+    let ptr = reflection as *const Reflection as usize;
+    let (cached_ptr, meta) = CACHE.get_or_init(|| (ptr, LooseMeta::build(reflection)));
+    if *cached_ptr == ptr { meta.as_ref() } else { None }
 }
 
 /// The constraints, Rotate, RotateP and RotateV joints active at `part` (GetJoints lists them beside its joints): (one-attachment
@@ -267,16 +374,20 @@ fn active(state: &mut State, reflection: &Reflection, joint: InstanceId) -> bool
 /// take one (VectorForce, Torque, LinearVelocity, AngularVelocity, LineForce's Attachment0 alone counts too? not measured: two).
 fn loose_joints(state: &mut State, reflection: &Reflection, part: InstanceId, world: InstanceId) -> (Vec<InstanceId>, Vec<InstanceId>) {
     let (mut single, mut double) = (Vec::new(), Vec::new());
-    let name = |text: &str| reflection.name_id(text);
-    let (Some(enabled), Some(attachment0), Some(attachment1), Some(part0), Some(part1)) = (name("Enabled"), name("Attachment0"), name("Attachment1"), name("Part0"), name("Part1")) else {
-        return (single, double);
+    let owned_meta;
+    let meta = match loose_meta(reflection) {
+        Some(m) => m,
+        None => {
+            let Some(m) = LooseMeta::build(reflection) else { return (single, double) };
+            owned_meta = m;
+            &owned_meta
+        }
     };
-    let Some(base_part) = reflection.class_id("BasePart") else { return (single, double) };
     let part_above = |state: &State, attachment: InstanceId| {
         let mut at = attachment;
         loop {
             at = state.dom.parent_of(at)?;
-            if reflection.class(state.dom.at(at).class).is_a(base_part) {
+            if reflection.class(state.dom.at(at).class).is_a(meta.base_part) {
                 break Some(at);
             }
         }
@@ -285,39 +396,40 @@ fn loose_joints(state: &mut State, reflection: &Reflection, part: InstanceId, wo
         Some(Value::Instance(target)) if state.dom.get(*target).is_some() => Some(*target),
         _ => None,
     };
-    let on = |state: &State, id: InstanceId| state.dom.boolean(id, enabled) != Some(false);
-    for text in ["Rotate", "RotateP", "RotateV"] {
-        let Some(class) = reflection.class_id(text) else { continue };
+    let on = |state: &State, id: InstanceId| state.dom.boolean(id, meta.enabled) != Some(false);
+    for class in meta.rotate_classes.into_iter().flatten() {
+        if state.dom.count_of_class(class) == 0 {
+            continue;
+        }
         for joint in state.dom.instances_of_class(class) {
             if !on(state, joint) {
                 continue;
             }
-            let ends = [reference(state, joint, part0), reference(state, joint, part1)];
+            let ends = [reference(state, joint, meta.part0), reference(state, joint, meta.part1)];
             let [Some(a), Some(b)] = ends else { continue };
             if a == b || (a != part && b != part) {
                 continue;
             }
             let home = state.dom.home(joint);
-            let homed = home == Some(world) || home.is_some_and(|home| reflection.class(state.dom.at(home).class).name.as_ref() == "JointsService");
+            let homed = home == Some(world)
+                || home.is_some_and(|home| meta.joints_service == Some(state.dom.at(home).class));
             if homed && joints::world_root(state, reflection, a) == Some(world) && joints::world_root(state, reflection, b) == Some(world) {
                 double.push(joint);
             }
         }
     }
-    let Some(constraint) = reflection.class_id("Constraint") else { return (single, double) };
-    // (NoCollisionConstraints are not listed; AnimationConstraints and RigidConstraints are in the joints' list: joints::part_joints)
-    let unlisted: Vec<_> = ["NoCollisionConstraint", "AnimationConstraint", "RigidConstraint"].iter().filter_map(|text| reflection.class_id(text)).collect();
-    let one_attachment: Vec<_> = ["VectorForce", "Torque", "LinearVelocity", "AngularVelocity"].iter().filter_map(|text| reflection.class_id(text)).collect();
-    let classes: Vec<_> = (0..reflection.classes.len() as crate::ClassId)
-        .filter(|&class| reflection.class(class).is_a(constraint) && !unlisted.iter().any(|&other| reflection.class(class).is_a(other)))
-        .collect();
-    for class in classes {
-        let single_class = one_attachment.iter().any(|&one| reflection.class(class).is_a(one));
+    for &(class, single_class) in &meta.constraint_classes {
+        if state.dom.count_of_class(class) == 0 {
+            continue;
+        }
         for held in state.dom.instances_of_class(class) {
             if !on(state, held) || joints::world_root(state, reflection, held) != Some(world) {
                 continue;
             }
-            let ends = [reference(state, held, attachment0).and_then(|a| part_above(state, a)), reference(state, held, attachment1).and_then(|a| part_above(state, a))];
+            let ends = [
+                reference(state, held, meta.attachment0).and_then(|a| part_above(state, a)),
+                reference(state, held, meta.attachment1).and_then(|a| part_above(state, a)),
+            ];
             if single_class {
                 if ends[0] == Some(part) {
                     single.push(held);
@@ -330,9 +442,12 @@ fn loose_joints(state: &mut State, reflection: &Reflection, part: InstanceId, wo
             }
         }
     }
-    let serial = |state: &State, id: InstanceId| state.dom.at(id).serial;
-    single.sort_by_key(|&id| serial(state, id));
-    double.sort_by_key(|&id| serial(state, id));
+    if single.len() > 1 {
+        single.sort_unstable_by_key(|&id| state.dom.at(id).serial);
+    }
+    if double.len() > 1 {
+        double.sort_unstable_by_key(|&id| state.dom.at(id).serial);
+    }
     (single, double)
 }
 
@@ -353,15 +468,20 @@ fn joints_of(state: &mut State, reflection: &Reflection, part: InstanceId) -> Ve
 /// BasePart:GetNoCollisionConstraints: the Enabled NoCollisionConstraints in the part's world that name it, in the order they were
 /// made (none outside every world).
 fn no_collision_constraints(state: &mut State, reflection: &Reflection, part: InstanceId) -> Vec<InstanceId> {
-    let Some(world) = joints::world_root(state, reflection, part) else { return Vec::new() };
     let Some(class) = reflection.class_id("NoCollisionConstraint") else { return Vec::new() };
+    if state.dom.count_of_class(class) == 0 {
+        return Vec::new();
+    }
+    let Some(world) = joints::world_root(state, reflection, part) else { return Vec::new() };
     let mut found: Vec<InstanceId> = state
         .dom
         .instances_of_class(class)
         .into_iter()
         .filter(|&held| no_collision_ends(state, reflection, held).is_some_and(|(home, ends)| home == world && ends.contains(&Some(part))))
         .collect();
-    found.sort_by_key(|&id| state.dom.at(id).serial);
+    if found.len() > 1 {
+        found.sort_unstable_by_key(|&id| state.dom.at(id).serial);
+    }
     found
 }
 
@@ -374,10 +494,24 @@ pub(super) fn no_collision_ends(state: &State, reflection: &Reflection, constrai
 
 /// Whether an active NoCollisionConstraint holds `a` and `b` apart.
 fn held_apart(state: &mut State, reflection: &Reflection, a: InstanceId, b: InstanceId) -> bool {
-    let (Some(part0), Some(part1)) = (reflection.name_id("Part0"), reflection.name_id("Part1")) else { return false };
-    no_collision_constraints(state, reflection, a).into_iter().any(|held| {
-        let names = |name| matches!(state.dom.raw_get(held, name), Some(Value::Instance(target)) if *target == b);
-        names(part0) || names(part1)
+    let class = match loose_meta(reflection) {
+        Some(m) => match m.no_collision {
+            Some(c) => c,
+            None => return false,
+        },
+        None => match reflection.class_id("NoCollisionConstraint") {
+            Some(c) => c,
+            None => return false,
+        },
+    };
+    if state.dom.count_of_class(class) == 0 {
+        return false;
+    }
+    let Some(world) = joints::world_root(state, reflection, a) else { return false };
+    state.dom.instances_of_class(class).into_iter().any(|held| {
+        no_collision_ends(state, reflection, held).is_some_and(|(home, [p0, p1])| {
+            home == world && ((p0 == Some(a) && p1 == Some(b)) || (p0 == Some(b) && p1 == Some(a)))
+        })
     })
 }
 
@@ -457,18 +591,77 @@ fn closest_local(shape: &Shape, half: Vec3, p: Vec3) -> Vec3 {
             let across = if across.length() <= radius { across } else { across.normalize_or_zero() * radius };
             Vec3::new(x, across.x, across.y)
         }
-        Shape::Wedge | Shape::CornerWedge => {
+        Shape::Wedge => {
             let (x, y, z) = (half.x, half.y, half.z);
-            // (a wedge: the box without its top front edge; a corner wedge: its bottom face and the top corner at +X, -Z)
-            let vertices: Vec<Vec3> = match shape {
-                Shape::Wedge => vec![
-                    Vec3::new(-x, -y, -z), Vec3::new(x, -y, -z), Vec3::new(x, -y, z), Vec3::new(-x, -y, z), Vec3::new(-x, y, z), Vec3::new(x, y, z),
-                ],
-                _ => vec![Vec3::new(-x, -y, -z), Vec3::new(x, -y, -z), Vec3::new(x, -y, z), Vec3::new(-x, -y, z), Vec3::new(x, y, -z)],
-            };
+            let vertices = [
+                Vec3::new(-x, -y, -z),
+                Vec3::new(x, -y, -z),
+                Vec3::new(x, -y, z),
+                Vec3::new(-x, -y, z),
+                Vec3::new(-x, y, z),
+                Vec3::new(x, y, z),
+            ];
+            if x > 1e-6 && y > 1e-6 && z > 1e-6 {
+                // Five outward half-spaces: -x, +x, -y, +z, and sloped plane (0, z, -y) through (-x, -y, -z)
+                if p.x >= -x && p.x <= x && p.y >= -y && p.z <= z && z * p.y - y * p.z <= 0.0 {
+                    return p;
+                }
+                const TRIS: [[usize; 3]; 8] = [
+                    [0, 1, 2],
+                    [0, 2, 3],
+                    [2, 3, 4],
+                    [2, 4, 5],
+                    [0, 1, 5],
+                    [0, 5, 4],
+                    [0, 3, 4],
+                    [1, 2, 5],
+                ];
+                return closest_on_triangles(&vertices, &TRIS, p);
+            }
+            closest_on_hull(&vertices, p)
+        }
+        Shape::CornerWedge => {
+            let (x, y, z) = (half.x, half.y, half.z);
+            let vertices = [
+                Vec3::new(-x, -y, -z),
+                Vec3::new(x, -y, -z),
+                Vec3::new(x, -y, z),
+                Vec3::new(-x, -y, z),
+                Vec3::new(x, y, -z),
+            ];
+            if x > 1e-6 && y > 1e-6 && z > 1e-6 {
+                // Five outward half-spaces: -y, +x, -z, left slope (-y, x, 0), back slope (0, z, y)
+                if p.y >= -y && p.x <= x && p.z >= -z && x * p.y - y * p.x <= 0.0 && z * p.y + y * p.z <= 0.0 {
+                    return p;
+                }
+                const TRIS: [[usize; 3]; 6] = [
+                    [0, 1, 2],
+                    [0, 2, 3],
+                    [0, 1, 4],
+                    [1, 2, 4],
+                    [0, 3, 4],
+                    [2, 3, 4],
+                ];
+                return closest_on_triangles(&vertices, &TRIS, p);
+            }
             closest_on_hull(&vertices, p)
         }
     }
+}
+
+#[inline]
+fn closest_on_triangles(vertices: &[Vec3], tris: &[[usize; 3]], p: Vec3) -> Vec3 {
+    let mut best = p;
+    let mut nearest = f32::INFINITY;
+    for &[a, b, c] in tris {
+        let point = closest_on_triangle(p, vertices[a], vertices[b], vertices[c]);
+        let distance = (point - p).length_squared();
+        if distance < nearest {
+            nearest = distance;
+            best = point;
+        }
+    }
+    best
 }
 
 /// The point of the convex hull of `vertices` nearest `p`, or `p` inside it.
@@ -617,9 +810,14 @@ pub fn install(engine: &Rc<Engine>) {
         let Some(other) = object_argument(args, 1)? else { return raise("Argument 1 missing or nil") };
         Ok(values([LuaValue::Boolean(can_collide_with(engine, id, other)?)]))
     }));
-    add(base_part, "GetClosestPointOnSurface", method(|lua, engine, id, args| {
+    let size_name = name("Size");
+    let shape_name = name("Shape");
+    let part_class = class("Part");
+    let wedge_class = class("WedgePart");
+    let corner_wedge_class = class("CornerWedgePart");
+    add(base_part, "GetClosestPointOnSurface", method(move |lua, engine, id, args| {
         let point = vector_argument(engine, args, 1)?;
-        let closest = closest_point(engine, id, point);
+        let closest = closest_point(engine, id, point, cframe, size_name, shape_name, part_class, wedge_class, corner_wedge_class);
         vector_value(lua, engine, closest)
     }));
     let resize = method(|lua, engine, id, args| {
@@ -812,26 +1010,41 @@ fn can_collide_with(engine: &Engine, id: InstanceId, other: InstanceId) -> Resul
 }
 
 /// BasePart:GetClosestPointOnSurface: the point of the part's shape nearest `point`, `point` itself inside it.
-fn closest_point(engine: &Engine, id: InstanceId, point: Vec3) -> Vec3 {
+#[allow(clippy::too_many_arguments)]
+fn closest_point(
+    engine: &Engine,
+    id: InstanceId,
+    point: Vec3,
+    cframe_name: Option<NameId>,
+    size_name: Option<NameId>,
+    shape_name: Option<NameId>,
+    part_class: Option<crate::ClassId>,
+    wedge_class: Option<crate::ClassId>,
+    corner_wedge_class: Option<crate::ClassId>,
+) -> Vec3 {
     let reflection = &engine.reflection;
     let state = engine.state.borrow();
-    let get = |text: &str| reflection.name_id(text).and_then(|name| state.dom.raw_get(id, name));
-    let cframe = frame::affine_of(get("CFrame"));
-    let size = get("Size").and_then(frame::vector_of).unwrap_or(Vec3::ONE);
-    let class = reflection.class(state.dom.at(id).class).name.to_string();
-    let shape = match get("Shape").and_then(Value::as_enum).map(|item| reflection.enum_item_info(item).name.to_string()) {
-        Some(shape) if class == "Part" => match shape.as_str() {
-            "Ball" => Shape::Ball,
-            "Cylinder" => Shape::Cylinder,
-            "Wedge" => Shape::Wedge,
-            "CornerWedge" => Shape::CornerWedge,
+    let cframe = frame::affine_of(cframe_name.and_then(|n| state.dom.raw_get(id, n)));
+    let size = size_name.and_then(|n| state.dom.raw_get(id, n)).and_then(frame::vector_of).unwrap_or(Vec3::ONE);
+    let inst_class = state.dom.at(id).class;
+    let shape = if Some(inst_class) == part_class {
+        match shape_name
+            .and_then(|n| state.dom.raw_get(id, n))
+            .and_then(Value::as_enum)
+            .map(|item| &*reflection.enum_item_info(item).name)
+        {
+            Some("Ball") => Shape::Ball,
+            Some("Cylinder") => Shape::Cylinder,
+            Some("Wedge") => Shape::Wedge,
+            Some("CornerWedge") => Shape::CornerWedge,
             _ => Shape::Block,
-        },
-        _ => match class.as_str() {
-            "WedgePart" => Shape::Wedge,
-            "CornerWedgePart" => Shape::CornerWedge,
-            _ => Shape::Block,
-        },
+        }
+    } else if Some(inst_class) == wedge_class {
+        Shape::Wedge
+    } else if Some(inst_class) == corner_wedge_class {
+        Shape::CornerWedge
+    } else {
+        Shape::Block
     };
     // (into the part's frame by its rotation's transpose and back, each sum in order: a client's answers to the bit)
     let m = cframe.matrix3;
@@ -921,21 +1134,31 @@ fn attachment_constraints(engine: &Engine, id: InstanceId) -> Vec<InstanceId> {
         return joints::naming_attachment(&mut engine.state.borrow_mut(), &engine.reflection, id, engine.world().game);
     }
     let reflection = &engine.reflection;
-    let (Some(constraint), Some(attachment0), Some(attachment1)) = (reflection.class_id("Constraint"), reflection.name_id("Attachment0"), reflection.name_id("Attachment1")) else {
-        return Vec::new();
+    let owned_meta;
+    let meta = match loose_meta(reflection) {
+        Some(m) => m,
+        None => {
+            let Some(m) = LooseMeta::build(reflection) else { return Vec::new() };
+            owned_meta = m;
+            &owned_meta
+        }
     };
     let game = engine.world().game;
     let mut state = engine.state.borrow_mut();
-    let classes: Vec<_> = (0..reflection.classes.len() as crate::ClassId).filter(|&class| reflection.class(class).is_a(constraint)).collect();
     let mut found = Vec::new();
-    for class in classes {
+    for &class in &meta.all_constraint_classes {
+        if state.dom.count_of_class(class) == 0 {
+            continue;
+        }
         for held in state.dom.instances_of_class(class) {
             let names = |name| matches!(state.dom.raw_get(held, name), Some(Value::Instance(target)) if *target == id);
-            if (names(attachment0) || names(attachment1)) && state.dom.is_descendant_of(held, game) {
+            if (names(meta.attachment0) || names(meta.attachment1)) && state.dom.is_descendant_of(held, game) {
                 found.push(held);
             }
         }
     }
-    found.sort_by_key(|&held| state.dom.at(held).serial);
+    if found.len() > 1 {
+        found.sort_unstable_by_key(|&held| state.dom.at(held).serial);
+    }
     found
 }

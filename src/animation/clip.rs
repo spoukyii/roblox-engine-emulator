@@ -12,9 +12,12 @@
 //! The easing (legacy Cubic, Elastic and Bounce run In and Out the other way round from
 //! TweenService's; CubicV2 fixed it for Cubic) is [`ease`], fitted to a 0.747 client's values.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::borrow::Cow;
+use std::rc::Rc;
+use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
 
 use glam::{Affine3A, Quat, Vec3A};
+use rustc_hash::FxHashMap;
 
 static NEXT_CLIP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -169,6 +172,20 @@ pub trait Tree {
     fn bytes(&self, _node: Self::Node, _property: &str) -> Option<Vec<u8>> {
         None
     }
+    /// Borrowed node name when available (avoids per-node `String` allocation)
+    fn name_cow(&self, node: Self::Node) -> Cow<'_, str> {
+        Cow::Owned(self.name(node))
+    }
+    /// Visits children in order without allocating a `Vec`
+    fn with_children(&self, node: Self::Node, f: &mut dyn FnMut(Self::Node)) {
+        for child in self.children(node) {
+            f(child);
+        }
+    }
+    /// Borrows a binary string property's bytes without copying
+    fn with_bytes<R>(&self, node: Self::Node, property: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.bytes(node, property).map(|bytes| f(&bytes))
+    }
 }
 
 /// The first animation clip at or below `root`, a KeyframeSequence or a CurveAnimation (true).
@@ -211,45 +228,61 @@ impl Clip {
             ..Clip::default()
         };
         let mut joints: Vec<JointTrack> = Vec::new();
+        let mut joint_by_name: FxHashMap<String, usize> = FxHashMap::default();
+        let mut face_by_name: FxHashMap<String, usize> = FxHashMap::default();
+        let empty_parent: Rc<str> = Rc::from("");
         // The keyframe (by its place in the sequence) each named keyframe and marker is of: packing moves them with it
         let (mut named_of, mut marker_of) = (Vec::new(), Vec::new());
         // Whether every NumberPose eases Linear, whatever its Weight: one that does not keeps the sequence from being packed
         let mut numbers_linear = true;
-        for keyframe in tree.children(sequence) {
-            if tree.class(keyframe) != "Keyframe" {
-                continue;
+        let mut stack: Vec<(T::Node, Rc<str>)> = Vec::new();
+        let mut face_folders: Vec<T::Node> = Vec::new();
+        let mut keyframes_list: Vec<T::Node> = Vec::new();
+        tree.with_children(sequence, &mut |child| {
+            if tree.class(child) == "Keyframe" {
+                keyframes_list.push(child);
             }
+        });
+        for keyframe in keyframes_list {
             let ordinal = clip.names.len();
             let time = tree.number(keyframe, "Time").unwrap_or(0.0) as f32;
             clip.length = clip.length.max(time);
-            let name = tree.name(keyframe);
-            if name != "Keyframe" {
-                clip.keyframes.push((time, name.clone()));
+            let name_cow = tree.name_cow(keyframe);
+            if name_cow.as_ref() != "Keyframe" {
+                let owned = name_cow.into_owned();
+                clip.keyframes.push((time, owned.clone()));
                 named_of.push(ordinal);
+                clip.names.push((time, owned));
+            } else {
+                clip.names.push((time, name_cow.into_owned()));
             }
-            clip.names.push((time, name));
-            let mut stack: Vec<(T::Node, String)> = Vec::new();
-            for child in tree.children(keyframe) {
-                match tree.class(child) {
-                    "Pose" => stack.push((child, String::new())),
-                    "KeyframeMarker" => {
-                        clip.markers.push(Marker { time, name: tree.name(child), value: tree.text(child, "Value").unwrap_or_default(), curve: 0 });
-                        marker_of.push(ordinal);
-                    }
-                    _ => {}
+            stack.clear();
+            face_folders.clear();
+            tree.with_children(keyframe, &mut |child| match tree.class(child) {
+                "Pose" => stack.push((child, empty_parent.clone())),
+                "KeyframeMarker" => {
+                    clip.markers.push(Marker {
+                        time,
+                        name: tree.name(child),
+                        value: tree.text(child, "Value").unwrap_or_default(),
+                        curve: 0,
+                    });
+                    marker_of.push(ordinal);
                 }
-            }
+                "Folder" if tree.name_cow(child).as_ref() == "FaceControls" => face_folders.push(child),
+                _ => {}
+            });
             // (measured, a 0.747 playing client: a NumberPose of Weight 0 drives nothing, as a Pose of Weight 0 moves nothing;
             // face_linear_weight0 and face_middle_weight0 in tools/parity/probes/animation_clips.luau)
-            let number_poses = |clip: &mut Clip, numbers_linear: &mut bool, folder: T::Node| {
-                for number in tree.children(folder) {
+            let mut number_poses = |clip: &mut Clip, numbers_linear: &mut bool, folder: T::Node| {
+                tree.with_children(folder, &mut |number| {
                     if tree.class(number) != "NumberPose" {
-                        continue;
+                        return;
                     }
                     let style = tree.enumeration(number, "EasingStyle").unwrap_or(LINEAR);
                     *numbers_linear &= style == LINEAR;
                     if tree.number(number, "Weight").unwrap_or(1.0) <= 0.0 {
-                        continue;
+                        return;
                     }
                     let key = ValueKey {
                         time,
@@ -257,26 +290,34 @@ impl Clip {
                         style,
                         direction: tree.enumeration(number, "EasingDirection").unwrap_or(IN),
                     };
-                    let name = tree.name(number);
-                    match clip.face.iter_mut().find(|track| track.name == name) {
-                        Some(track) => track.keys.push(key),
-                        None => clip.face.push(ValueTrack { name, keys: vec![key] }),
+                    let name = tree.name_cow(number);
+                    if let Some(&idx) = face_by_name.get(name.as_ref()) {
+                        clip.face[idx].keys.push(key);
+                    } else {
+                        let owned = name.into_owned();
+                        let idx = clip.face.len();
+                        face_by_name.insert(owned.clone(), idx);
+                        clip.face.push(ValueTrack { name: owned, keys: vec![key] });
                     }
-                }
+                });
             };
-            for child in tree.children(keyframe) {
-                if tree.class(child) == "Folder" && tree.name(child) == "FaceControls" {
-                    number_poses(&mut clip, &mut numbers_linear, child);
-                }
+            for &folder in &face_folders {
+                number_poses(&mut clip, &mut numbers_linear, folder);
             }
             while let Some((pose, parent)) = stack.pop() {
-                let name = tree.name(pose);
-                for child in tree.children(pose) {
-                    match tree.class(child) {
-                        "Pose" => stack.push((child, name.clone())),
-                        "Folder" if tree.name(child) == "FaceControls" => number_poses(&mut clip, &mut numbers_linear, child),
-                        _ => {}
+                let name = tree.name_cow(pose);
+                let mut pose_rc: Option<Rc<str>> = None;
+                let mut child_face: Vec<T::Node> = Vec::new();
+                tree.with_children(pose, &mut |child| match tree.class(child) {
+                    "Pose" => {
+                        let p = pose_rc.get_or_insert_with(|| Rc::from(name.as_ref())).clone();
+                        stack.push((child, p));
                     }
+                    "Folder" if tree.name_cow(child).as_ref() == "FaceControls" => child_face.push(child),
+                    _ => {}
+                });
+                for folder in child_face {
+                    number_poses(&mut clip, &mut numbers_linear, folder);
                 }
                 if tree.number(pose, "Weight").unwrap_or(1.0) <= 0.0 {
                     continue;
@@ -289,9 +330,19 @@ impl Clip {
                     style: tree.enumeration(pose, "EasingStyle").unwrap_or(LINEAR),
                     direction: tree.enumeration(pose, "EasingDirection").unwrap_or(IN),
                 };
-                match joints.iter_mut().find(|joint| joint.name == name && joint.parent == parent) {
-                    Some(joint) => joint.keys.push(key),
-                    None => joints.push(JointTrack { parent, name, keys: vec![key], rotation: true }),
+                if let Some(&idx) = joint_by_name.get(name.as_ref()) {
+                    if joints[idx].parent == &*parent {
+                        joints[idx].keys.push(key);
+                    } else if let Some(joint) = joints.iter_mut().find(|joint| joint.name == name.as_ref() && joint.parent == &*parent) {
+                        joint.keys.push(key);
+                    } else {
+                        joints.push(JointTrack { parent: parent.to_string(), name: name.into_owned(), keys: vec![key], rotation: true });
+                    }
+                } else {
+                    let owned = name.into_owned();
+                    let idx = joints.len();
+                    joint_by_name.insert(owned.clone(), idx);
+                    joints.push(JointTrack { parent: parent.to_string(), name: owned, keys: vec![key], rotation: true });
                 }
             }
         }
@@ -842,6 +893,29 @@ impl Tree for FileTree<'_> {
             _ => None,
         }
     }
+
+    fn name_cow(&self, node: Self::Node) -> Cow<'_, str> {
+        Cow::Borrowed(self.0.get_by_ref(node).map_or("", |instance| instance.name.as_str()))
+    }
+
+    fn with_children(&self, node: Self::Node, f: &mut dyn FnMut(Self::Node)) {
+        if let Some(instance) = self.0.get_by_ref(node) {
+            for &child in instance.children() {
+                f(child);
+            }
+        }
+    }
+
+    fn with_bytes<R>(&self, node: Self::Node, property: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        use rbx_dom_weak::types::Variant;
+        let slice: &[u8] = match self.property(node, property)? {
+            Variant::BinaryString(value) => value.as_ref(),
+            Variant::SharedString(value) => value.data(),
+            Variant::String(value) => value.as_bytes(),
+            _ => return None,
+        };
+        Some(f(slice))
+    }
 }
 
 /// How long a clip is, whether it loops and its priority, without reading its poses.
@@ -854,6 +928,59 @@ pub fn header<T: Tree>(tree: &T, node: T::Node, curve: bool) -> (f32, bool, u32)
     (length, tree.boolean(node, "Loop").unwrap_or(true), tree.enumeration(node, "Priority").unwrap_or(PRIORITY_ACTION))
 }
 
+struct AnimPropIds {
+    time: Option<crate::NameId>,
+    weight: Option<crate::NameId>,
+    cframe: Option<crate::NameId>,
+    easing_style: Option<crate::NameId>,
+    easing_direction: Option<crate::NameId>,
+    value: Option<crate::NameId>,
+    looped: Option<crate::NameId>,
+    priority: Option<crate::NameId>,
+    values_and_times: Option<crate::NameId>,
+    rotation_order: Option<crate::NameId>,
+}
+
+impl AnimPropIds {
+    fn build(reflection: &crate::Reflection) -> Self {
+        Self {
+            time: reflection.name_id("Time"),
+            weight: reflection.name_id("Weight"),
+            cframe: reflection.name_id("CFrame"),
+            easing_style: reflection.name_id("EasingStyle"),
+            easing_direction: reflection.name_id("EasingDirection"),
+            value: reflection.name_id("Value"),
+            looped: reflection.name_id("Loop"),
+            priority: reflection.name_id("Priority"),
+            values_and_times: reflection.name_id("ValuesAndTimes"),
+            rotation_order: reflection.name_id("RotationOrder"),
+        }
+    }
+}
+
+#[inline]
+fn anim_prop_id(reflection: &crate::Reflection, property: &str) -> Option<crate::NameId> {
+    static CACHE: OnceLock<(usize, AnimPropIds)> = OnceLock::new();
+    let ptr = reflection as *const crate::Reflection as usize;
+    let (cached_ptr, ids) = CACHE.get_or_init(|| (ptr, AnimPropIds::build(reflection)));
+    if *cached_ptr == ptr {
+        match property {
+            "Time" => return ids.time,
+            "Weight" => return ids.weight,
+            "CFrame" => return ids.cframe,
+            "EasingStyle" => return ids.easing_style,
+            "EasingDirection" => return ids.easing_direction,
+            "Value" => return ids.value,
+            "Loop" => return ids.looped,
+            "Priority" => return ids.priority,
+            "ValuesAndTimes" => return ids.values_and_times,
+            "RotationOrder" => return ids.rotation_order,
+            _ => {}
+        }
+    }
+    reflection.name_id(property)
+}
+
 // An instance tree kept as data (a clip as it was when registered)
 
 pub struct KeptView<'a> {
@@ -862,8 +989,9 @@ pub struct KeptView<'a> {
 }
 
 impl KeptView<'_> {
+    #[inline]
     fn value(&self, node: u32, property: &str) -> Option<&crate::value::Value> {
-        let name = self.reflection.name_id(property)?;
+        let name = anim_prop_id(self.reflection, property)?;
         self.tree.nodes()[node as usize].props.get(name)
     }
 }
@@ -911,6 +1039,20 @@ impl Tree for KeptView<'_> {
     fn bytes(&self, node: Self::Node, property: &str) -> Option<Vec<u8>> {
         Some(self.value(node, property)?.as_str()?.as_bytes().to_vec())
     }
+
+    fn name_cow(&self, node: Self::Node) -> Cow<'_, str> {
+        self.tree.nodes()[node as usize].name.to_str_lossy()
+    }
+
+    fn with_children(&self, node: Self::Node, f: &mut dyn FnMut(Self::Node)) {
+        for &child in &self.tree.nodes()[node as usize].children {
+            f(child);
+        }
+    }
+
+    fn with_bytes<R>(&self, node: Self::Node, property: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        Some(f(self.value(node, property)?.as_str()?.as_bytes()))
+    }
 }
 
 // The engine's instances
@@ -921,8 +1063,9 @@ pub struct EngineTree<'a> {
 }
 
 impl EngineTree<'_> {
+    #[inline]
     fn value(&self, node: crate::InstanceId, property: &str) -> Option<&crate::value::Value> {
-        let name = self.reflection.name_id(property)?;
+        let name = anim_prop_id(self.reflection, property)?;
         self.state.dom.raw_get(node, name)
     }
 }
@@ -970,5 +1113,19 @@ impl Tree for EngineTree<'_> {
 
     fn bytes(&self, node: Self::Node, property: &str) -> Option<Vec<u8>> {
         Some(self.value(node, property)?.as_str()?.as_bytes().to_vec())
+    }
+
+    fn name_cow(&self, node: Self::Node) -> Cow<'_, str> {
+        self.state.dom.get(node).map_or(Cow::Borrowed(""), |instance| instance.name.to_str_lossy())
+    }
+
+    fn with_children(&self, node: Self::Node, f: &mut dyn FnMut(Self::Node)) {
+        for &child in self.state.dom.children_of(node) {
+            f(child);
+        }
+    }
+
+    fn with_bytes<R>(&self, node: Self::Node, property: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        Some(f(self.value(node, property)?.as_str()?.as_bytes()))
     }
 }

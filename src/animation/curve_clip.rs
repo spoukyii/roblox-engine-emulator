@@ -45,9 +45,10 @@ use rbx_dom_weak::{
     InstanceBuilder, WeakDom,
     types::{Enum, Ref, Variant},
 };
+use rustc_hash::FxHashSet;
 
 use super::clip::{Clip, JointTrack, Key, Marker, PRIORITY_ACTION, SAMPLED, SAMPLED_COARSE, Tree, ValueKey, ValueTrack};
-use super::curve::{self, FloatKey, RotationKey};
+use super::curve::{self, FloatCursor, FloatKey, RotationCursor, RotationKey};
 
 /// The samples a second a track plays a CurveAnimation from.
 pub const SAMPLE_RATE: f32 = 30.0;
@@ -77,6 +78,34 @@ impl Folder {
         self.position.is_some() || self.rotation.is_some()
     }
 
+    fn sample_keys(&self, times: &[f32], style: u32) -> Vec<Key> {
+        let mut pos_cursors = self.position.as_ref().map(|c| [FloatCursor::new(&c[0]), FloatCursor::new(&c[1]), FloatCursor::new(&c[2])]);
+        enum RotCursor<'a> {
+            Euler([FloatCursor<'a>; 3], u32),
+            Quat(RotationCursor<'a>),
+            None,
+        }
+        let mut rot_cursor = match &self.rotation {
+            Some(Rotation::Euler(c, order)) => RotCursor::Euler([FloatCursor::new(&c[0]), FloatCursor::new(&c[1]), FloatCursor::new(&c[2])], *order),
+            Some(Rotation::Quaternion(keys)) => RotCursor::Quat(RotationCursor::new(keys)),
+            None => RotCursor::None,
+        };
+        let mut out = Vec::with_capacity(times.len());
+        for &time in times {
+            let translation = match &mut pos_cursors {
+                Some(c) => Vec3A::new(c[0].sample(time).unwrap_or(0.0), c[1].sample(time).unwrap_or(0.0), c[2].sample(time).unwrap_or(0.0)),
+                None => Vec3A::ZERO,
+            };
+            let rotation = match &mut rot_cursor {
+                RotCursor::Euler(c, order) => curve::euler(c[0].sample(time).unwrap_or(0.0), c[1].sample(time).unwrap_or(0.0), c[2].sample(time).unwrap_or(0.0), *order),
+                RotCursor::Quat(c) => c.sample(time).unwrap_or(Quat::IDENTITY),
+                RotCursor::None => Quat::IDENTITY,
+            };
+            out.push(Key { time, translation, rotation, style, direction: 0 });
+        }
+        out
+    }
+
     fn pose(&self, time: f32) -> (Quat, Vec3A) {
         let translation = self.position.as_ref().map_or(Vec3A::ZERO, |channels| {
             let at = |index: usize| curve::float_at(&channels[index], time).unwrap_or(0.0);
@@ -104,29 +133,29 @@ struct Read {
 }
 
 fn float_keys<T: Tree>(tree: &T, node: T::Node) -> Vec<FloatKey> {
-    tree.bytes(node, "ValuesAndTimes").map_or_else(Vec::new, |bytes| curve::decode_floats(&bytes))
+    tree.with_bytes(node, "ValuesAndTimes", curve::decode_floats).unwrap_or_default()
 }
 
 /// The X, Y and Z channels of a Vector3Curve or EulerRotationCurve (the first FloatCurve of each
 /// name), and the last key's time among all its FloatCurves.
 fn channels<T: Tree>(tree: &T, node: T::Node, length: &mut f32) -> [Vec<FloatKey>; 3] {
     let mut found: [Option<Vec<FloatKey>>; 3] = [None, None, None];
-    for child in tree.children(node) {
+    tree.with_children(node, &mut |child| {
         if tree.class(child) != "FloatCurve" {
-            continue;
+            return;
         }
         let keys = float_keys(tree, child);
         if let Some(last) = keys.last() {
             *length = length.max(curve::time_of(last.tick));
         }
-        let slot = match tree.name(child).as_str() {
+        let slot = match tree.name_cow(child).as_ref() {
             "X" => 0,
             "Y" => 1,
             "Z" => 2,
-            _ => continue,
+            _ => return,
         };
         found[slot].get_or_insert(keys);
-    }
+    });
     found.map(Option::unwrap_or_default)
 }
 
@@ -141,7 +170,7 @@ fn visit<T: Tree>(tree: &T, child: T::Node, folder: Option<usize>, read: &mut Re
         let name = tree.name(child);
         let curve = read.marker_curves;
         read.marker_curves += 1;
-        for marker in tree.bytes(child, "ValuesAndTimes").map_or_else(Vec::new, |bytes| curve::decode_markers(&bytes)) {
+        for marker in tree.with_bytes(child, "ValuesAndTimes", curve::decode_markers).unwrap_or_default() {
             let time = curve::time_of(marker.tick);
             if folder.is_some() {
                 read.length = read.length.max(time);
@@ -152,7 +181,7 @@ fn visit<T: Tree>(tree: &T, child: T::Node, folder: Option<usize>, read: &mut Re
     }
     // (curves straight under the clip are not the clip's)
     let Some(folder) = folder else { return false };
-    let name = tree.name(child);
+    let name = tree.name_cow(child);
     match class {
         "FloatCurve" => {
             let keys = float_keys(tree, child);
@@ -160,28 +189,28 @@ fn visit<T: Tree>(tree: &T, child: T::Node, folder: Option<usize>, read: &mut Re
                 read.length = read.length.max(curve::time_of(last.tick));
             }
             let holder = &mut read.folders[folder];
-            if holder.name == "FaceControls" && !keys.is_empty() && !holder.face.iter().any(|(kept, _)| *kept == name) {
-                holder.face.push((name, keys));
+            if holder.name == "FaceControls" && !keys.is_empty() && !holder.face.iter().any(|(kept, _)| kept == name.as_ref()) {
+                holder.face.push((name.into_owned(), keys));
             }
         }
         "RotationCurve" => {
-            let keys = tree.bytes(child, "ValuesAndTimes").map_or_else(Vec::new, |bytes| curve::decode_rotations(&bytes));
+            let keys = tree.with_bytes(child, "ValuesAndTimes", curve::decode_rotations).unwrap_or_default();
             if let Some(last) = keys.last() {
                 read.length = read.length.max(curve::time_of(last.tick));
             }
-            if name == "Rotation" {
+            if name.as_ref() == "Rotation" {
                 read.folders[folder].rotation = Some(Rotation::Quaternion(keys));
             }
         }
         "Vector3Curve" => {
             let found = channels(tree, child, &mut read.length);
-            if name == "Position" {
+            if name.as_ref() == "Position" {
                 read.folders[folder].position = Some(found);
             }
         }
         "EulerRotationCurve" => {
             let found = channels(tree, child, &mut read.length);
-            if name == "Rotation" {
+            if name.as_ref() == "Rotation" {
                 read.folders[folder].rotation = Some(Rotation::Euler(found, tree.enumeration(child, "RotationOrder").unwrap_or(0)));
             }
         }
@@ -255,33 +284,28 @@ pub fn clip<T: Tree>(tree: &T, node: T::Node) -> Clip {
     };
     let parent_name = |folder: &Folder| folder.parent.map_or_else(String::new, |parent| read.folders[parent].name.clone());
     // (measured: of two Folders of one name the first poses the joint, the other nothing)
-    let first = |index: usize| !read.folders[..index].iter().any(|earlier| earlier.posed() && earlier.name == read.folders[index].name);
-    let joints = read
-        .folders
-        .iter()
-        .enumerate()
-        .filter(|(index, folder)| folder.posed() && first(*index))
-        .map(|(_, folder)| folder)
-        .map(|folder| JointTrack {
-            parent: parent_name(folder),
-            name: folder.name.clone(),
-            keys: times
-                .iter()
-                .map(|&time| {
-                    let (rotation, translation) = folder.pose(time);
-                    Key { time, translation, rotation, style, direction: 0 }
-                })
-                .collect(),
-            rotation: folder.rotation.is_some(),
-        })
-        .collect();
-    // (of two FaceControls Folders with a curve of one name the first counts)
-    let mut face: Vec<ValueTrack> = Vec::new();
-    for (name, keys) in read.folders.iter().flat_map(|folder| &folder.face) {
-        if face.iter().any(|track| track.name == *name) {
+    let mut seen_joints: FxHashSet<&str> = FxHashSet::default();
+    let mut joints: Vec<JointTrack> = Vec::with_capacity(read.folders.len());
+    for folder in &read.folders {
+        if !folder.posed() || !seen_joints.insert(folder.name.as_str()) {
             continue;
         }
-        let keys = times.iter().map(|&time| ValueKey { time, value: curve::float_at(keys, time).unwrap_or(0.0) as f64, style, direction: 0 }).collect();
+        joints.push(JointTrack {
+            parent: parent_name(folder),
+            name: folder.name.clone(),
+            keys: folder.sample_keys(&times, style),
+            rotation: folder.rotation.is_some(),
+        });
+    }
+    // (of two FaceControls Folders with a curve of one name the first counts)
+    let mut seen_face: FxHashSet<&str> = FxHashSet::default();
+    let mut face: Vec<ValueTrack> = Vec::new();
+    for (name, keys) in read.folders.iter().flat_map(|folder| &folder.face) {
+        if !seen_face.insert(name.as_str()) {
+            continue;
+        }
+        let mut cursor = FloatCursor::new(keys);
+        let keys = times.iter().map(|&time| ValueKey { time, value: cursor.sample(time).unwrap_or(0.0) as f64, style, direction: 0 }).collect();
         face.push(ValueTrack { name: name.clone(), keys });
     }
     Clip {
