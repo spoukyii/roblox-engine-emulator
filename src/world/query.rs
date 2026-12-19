@@ -837,13 +837,17 @@ fn within<T: PartialOrd + From<u8>>(t: T) -> bool {
 /// the edge to its centre, its Position the edge's point). The first contact's fraction and normal; none when the sphere starts
 /// touching or overlapping the box.
 pub fn sweep_sphere_box(o: Vec3, d: Vec3, half: Vec3, radius: f32) -> Option<(f32, Vec3)> {
-    // Fast f32 slab reject against the outer expanded box (the rounded box is a strict subset of half + radius).
-    let ext = half + Vec3::splat(radius + 1e-4);
+    // (in doubles: a contact found by a quadratic loses digits in floats that a client's does not)
+    let (o, d, half, radius) = (o.as_dvec3(), d.as_dvec3(), half.as_dvec3(), f64::from(radius));
+    // Fast f64 slab reject against the outer expanded box (the rounded box is a strict subset of half + radius; computed in f64
+    // with relative slack so large boxes never suffer f32 ULP rounding false-negative misses).
+    let r = radius.abs();
+    let ext = half + glam::DVec3::splat(r) + (half.abs() + glam::DVec3::splat(r)) * 1e-9 + glam::DVec3::splat(1e-6);
     if ext.is_finite() {
-        let (mut enter, mut exit) = (0.0f32, 1.0f32);
+        let (mut enter, mut exit) = (0.0f64, 1.0f64);
         for axis in 0..3 {
             let (origin, dir, e) = (o[axis], d[axis], ext[axis]);
-            if dir.abs() < 1e-12 {
+            if dir == 0.0 {
                 if origin.abs() > e {
                     return None;
                 }
@@ -853,13 +857,11 @@ pub fn sweep_sphere_box(o: Vec3, d: Vec3, half: Vec3, radius: f32) -> Option<(f3
             let (near, far) = if t0 < t1 { (t0, t1) } else { (t1, t0) };
             enter = enter.max(near);
             exit = exit.min(far);
-            if enter > exit {
+            if enter > exit + 1e-12 {
                 return None;
             }
         }
     }
-    // (in doubles: a contact found by a quadratic loses digits in floats that a client's does not)
-    let (o, d, half, radius) = (o.as_dvec3(), d.as_dvec3(), half.as_dvec3(), f64::from(radius));
     if (o - o.clamp(-half, half)).length_squared() <= radius * radius {
         return None;
     }

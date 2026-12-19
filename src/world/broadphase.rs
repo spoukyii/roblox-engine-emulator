@@ -2341,16 +2341,23 @@ pub(crate) fn walk_ray(state: &mut State, world: u32, origin: Vec3, direction: V
     taken(out.len() - before);
 }
 
-/// The indexed [`Entry`] of `part` in `world`, if indexed (O(1) slot lookup, avoiding redundant DOM/CFrame reads).
+/// The indexed [`Entry`] of `part` in `world`, if indexed and filed/loose (O(1) slot lookup, avoiding redundant DOM/CFrame reads).
 #[inline]
 pub(crate) fn indexed_entry(state: &State, world: u32, part: InstanceId) -> Option<&Entry> {
     let (w, slot) = state.spatial.slots.get(part.index as usize).copied()?;
-    if slot == 0 || w != world {
+    if slot == 0 || w != world.checked_add(1)? {
         return None;
     }
-    let index = state.spatial.index(w);
+    let index = state.spatial.worlds.get(world as usize)?.as_deref()?;
     let i = slot as usize - 1;
-    (index.parts.get(i) == Some(&part)).then(|| &index.entries[i])
+    if index.parts.get(i) != Some(&part) {
+        return None;
+    }
+    let unit = *index.unit_of.get(i)?;
+    if unit == NONE || matches!(index.units[unit as usize].place, Place::Waits) {
+        return None;
+    }
+    Some(&index.entries[i])
 }
 
 /// Every part of the world's index that is filed or loose (a waiting part is not), into `out`, in no particular order

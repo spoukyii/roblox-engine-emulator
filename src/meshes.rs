@@ -279,6 +279,7 @@ struct BvhNode {
 #[derive(Clone, Copy, Debug)]
 struct FaceTri {
     face: u32,
+    order: u32,
     ids: [u32; 3],
     a: Vec3,
     b: Vec3,
@@ -378,6 +379,7 @@ impl FaceBvh {
     fn build(mesh: &Mesh) -> Self {
         let mut tris = Vec::with_capacity(mesh.faces.count());
         let mut all_finite = true;
+        let mut order = 0u32;
         for (f, face) in mesh.faces.live() {
             let (first, second) = mesh.query_triangles(face);
             for corners in std::iter::once(first).chain(second) {
@@ -386,7 +388,8 @@ impl FaceBvh {
                 if !(a.is_finite() && b.is_finite() && c.is_finite()) {
                     all_finite = false;
                 }
-                tris.push(FaceTri { face: f, ids, a, b, c });
+                tris.push(FaceTri { face: f, order, ids, a, b, c });
+                order += 1;
             }
         }
         if !all_finite || tris.is_empty() {
@@ -442,6 +445,7 @@ impl FaceBvh {
         let Some(root_t) = slab.enter(root.lo, root.hi, 1.0) else { return None };
         let mut best: Option<(f32, u32, [u32; 3])> = None;
         let mut best_t = 1.0_f64;
+        let mut best_order = u32::MAX;
         let mut stack = [(0u32, 0.0_f64); 64];
         let mut sp = 1usize;
         stack[0] = (0, root_t);
@@ -457,9 +461,10 @@ impl FaceBvh {
                 let end = start + node.count as usize;
                 for tri in &self.tris[start..end] {
                     if let Some(t) = ray_triangle(origin, direction, tri.a, tri.b, tri.c) {
-                        if best.is_none_or(|(nearest, ..)| t < nearest) {
+                        if best.is_none_or(|(nearest, ..)| t < nearest || (t == nearest && tri.order < best_order)) {
                             best = Some((t, tri.face, tri.ids));
                             best_t = f64::from(t);
+                            best_order = tri.order;
                         }
                     }
                 }
@@ -502,6 +507,7 @@ impl FaceBvh {
         }
         let mut best: Option<(f32, u32, [u32; 3], Vec3)> = None;
         let mut best_sq = f32::INFINITY;
+        let mut best_order = u32::MAX;
         let mut stack = [(0u32, 0.0_f32); 64];
         let mut sp = 1usize;
         stack[0] = (0, aabb_dist_sq(p, self.nodes[0].lo, self.nodes[0].hi));
@@ -518,9 +524,10 @@ impl FaceBvh {
                 for tri in &self.tris[start..end] {
                     let q = closest_on_triangle(p, tri.a, tri.b, tri.c);
                     let distance = (p - q).length_squared();
-                    if best.is_none_or(|(nearest, ..)| distance < nearest) {
+                    if best.is_none_or(|(nearest, ..)| distance < nearest || (distance == nearest && tri.order < best_order)) {
                         best = Some((distance, tri.face, tri.ids, q));
                         best_sq = distance;
+                        best_order = tri.order;
                     }
                 }
             } else {
@@ -3973,23 +3980,23 @@ mod tests {
                 }
             }
             let bvh_ray = face_bvh.raycast(origin, dir);
-            assert_eq!(bvh_ray.map(|r| r.0), lin_ray.map(|r| r.0), "raycast mismatch at {i}");
+            assert_eq!(bvh_ray, lin_ray, "raycast mismatch at {i}");
 
-            let mut lin_surf: Option<(f32, Vec3)> = None;
-            for (_, face) in mesh.faces.live() {
+            let mut lin_surf: Option<(f32, u32, [u32; 3], Vec3)> = None;
+            for (f, face) in mesh.faces.live() {
                 let (first, second) = mesh.query_triangles(face);
                 for corners in std::iter::once(first).chain(second) {
                     let ids = corners.map(|corner| face.vertices[corner]);
                     let [a, b, c] = ids.map(|v| mesh.positions.get(v).copied().unwrap_or(Vec3::ZERO));
                     let q = closest_on_triangle(origin, a, b, c);
                     let d = (origin - q).length_squared();
-                    if lin_surf.is_none_or(|(nearest, _)| d < nearest) {
-                        lin_surf = Some((d, q));
+                    if lin_surf.is_none_or(|(nearest, ..)| d < nearest) {
+                        lin_surf = Some((d, f, ids, q));
                     }
                 }
             }
             let bvh_surf = face_bvh.closest_point(origin);
-            assert_eq!(bvh_surf.map(|s| s.0), lin_surf.map(|s| s.0), "closest_point mismatch at {i}");
+            assert_eq!(bvh_surf, lin_surf, "closest_point mismatch at {i}");
 
             let mut lin_v: Option<(f32, u32)> = None;
             for (slot, q) in mesh.positions.by_slot() {
@@ -4009,5 +4016,209 @@ mod tests {
             let bvh_sphere: Vec<u32> = bvh_sphere.into_iter().map(|(_, s)| s).collect();
             assert_eq!(bvh_sphere, lin_sphere, "within_sphere mismatch at {i}");
         }
+    }
+
+    #[test]
+    fn face_bvh_closest_point_tie_breaks_by_live_order() {
+        // Symmetric equidistant TOP (y = +1) and BOT (y = -1) triangles with 16+ total faces so FaceBvh is active
+        // and splits TOP / BOT across separate leaves; both insertion orders must match linear mesh.faces.live() order.
+        for top_first in [true, false] {
+            let mut mesh = Mesh::default();
+            let add_tri = |m: &mut Mesh, a: Vec3, b: Vec3, c: Vec3| -> u32 {
+                let va = m.positions.add(a);
+                let vb = m.positions.add(b);
+                let vc = m.positions.add(c);
+                let f = m.new_face(&[va, vb, vc]);
+                m.faces.add(f)
+            };
+            let top_pts = (Vec3::new(-1.0, 1.0, -1.0), Vec3::new(1.0, 1.0, -1.0), Vec3::new(0.0, 1.0, 1.0));
+            let bot_pts = (Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, -1.0, -1.0), Vec3::new(0.0, -1.0, 1.0));
+            let (first_face, second_face) = if top_first {
+                let top = add_tri(&mut mesh, top_pts.0, top_pts.1, top_pts.2);
+                let bot = add_tri(&mut mesh, bot_pts.0, bot_pts.1, bot_pts.2);
+                (top, bot)
+            } else {
+                let bot = add_tri(&mut mesh, bot_pts.0, bot_pts.1, bot_pts.2);
+                let top = add_tri(&mut mesh, top_pts.0, top_pts.1, top_pts.2);
+                (bot, top)
+            };
+            // Add 16 filler faces separated along +Y and -Y so total faces >= FACE_BVH_MIN_FACES and TOP/BOT split cleanly.
+            for k in 0..8 {
+                let y_hi = 10.0 + k as f32 * 2.0;
+                add_tri(&mut mesh, Vec3::new(-1.0, y_hi, -1.0), Vec3::new(1.0, y_hi, -1.0), Vec3::new(0.0, y_hi, 1.0));
+                let y_lo = -10.0 - k as f32 * 2.0;
+                add_tri(&mut mesh, Vec3::new(-1.0, y_lo, -1.0), Vec3::new(1.0, y_lo, -1.0), Vec3::new(0.0, y_lo, 1.0));
+            }
+            assert!(mesh.faces.count() >= FACE_BVH_MIN_FACES);
+            let bvh = FaceBvh::build(&mesh);
+            let p = Vec3::ZERO;
+            let bvh_hit = bvh.closest_point(p).expect("bvh closest_point hit");
+            assert_eq!(bvh_hit.1, first_face, "expected earlier live face (top_first={top_first}), got second={second_face}");
+
+            let mut lin: Option<(f32, u32, [u32; 3], Vec3)> = None;
+            for (f, face) in mesh.faces.live() {
+                let (first, second) = mesh.query_triangles(face);
+                for corners in std::iter::once(first).chain(second) {
+                    let ids = corners.map(|corner| face.vertices[corner]);
+                    let [a, b, c] = ids.map(|v| mesh.positions.get(v).copied().unwrap_or(Vec3::ZERO));
+                    let q = closest_on_triangle(p, a, b, c);
+                    let d = (p - q).length_squared();
+                    if lin.is_none_or(|(nearest, ..)| d < nearest) {
+                        lin = Some((d, f, ids, q));
+                    }
+                }
+            }
+            assert_eq!(Some(bvh_hit), lin, "FaceBvh::closest_point must match linear live() order (top_first={top_first})");
+        }
+
+        // Also exercise EditableMesh:FindClosestPointOnSurface end-to-end through Luau (16+ faces -> FaceBvh path).
+        let lua = Lua::new();
+        let engine = Engine::new(crate::Options::default()).expect("engine");
+        crate::lua::start(&lua, &engine).expect("start");
+        let script = {
+            let mut state = engine.state.borrow_mut();
+            let class = engine.reflection.class_id("ModuleScript").unwrap();
+            crate::instance::create_named(&mut state, &engine.reflection, class, "Test")
+        };
+        let env = crate::lua::modules::environment(&lua, &engine, script).expect("environment");
+        let chunk = lua
+            .load(
+                r#"
+                local AssetService = game:GetService("AssetService")
+                for _, topFirst in { true, false } do
+                    local m = AssetService:CreateEditableMesh()
+                    local function addTri(a, b, c)
+                        return m:AddTriangle(m:AddVertex(a), m:AddVertex(b), m:AddVertex(c))
+                    end
+                    local expected
+                    if topFirst then
+                        expected = addTri(Vector3.new(-1, 1, -1), Vector3.new(1, 1, -1), Vector3.new(0, 1, 1))
+                        addTri(Vector3.new(-1, -1, -1), Vector3.new(1, -1, -1), Vector3.new(0, -1, 1))
+                    else
+                        expected = addTri(Vector3.new(-1, -1, -1), Vector3.new(1, -1, -1), Vector3.new(0, -1, 1))
+                        addTri(Vector3.new(-1, 1, -1), Vector3.new(1, 1, -1), Vector3.new(0, 1, 1))
+                    end
+                    for k = 0, 7 do
+                        local y = 10 + k * 2
+                        addTri(Vector3.new(-1, y, -1), Vector3.new(1, y, -1), Vector3.new(0, y, 1))
+                        addTri(Vector3.new(-1, -y, -1), Vector3.new(1, -y, -1), Vector3.new(0, -y, 1))
+                    end
+                    local face, pt = m:FindClosestPointOnSurface(Vector3.zero)
+                    assert(face == expected, "FindClosestPointOnSurface tie mismatch topFirst=" .. tostring(topFirst))
+                    local expectedY = if topFirst then 1 else -1
+                    assert(pt == Vector3.new(0, expectedY, 0), "unexpected closest point: " .. tostring(pt))
+                end
+                "#,
+            )
+            .set_environment(env)
+            .into_function()
+            .expect("compile");
+        chunk.call::<()>(()).expect("FindClosestPointOnSurface Luau test");
+    }
+
+    #[test]
+    fn face_bvh_raycast_shared_edge_tie_breaks_by_live_order() {
+        // Two triangles EdgeA and EdgeB sharing the edge (0, 0, -1)..(0, 0, 1) with 16+ total faces so FaceBvh is active
+        // and places EdgeA / EdgeB in separate leaves; a ray hitting the shared edge must tie-break by live() order.
+        for edge_a_first in [true, false] {
+            let mut mesh = Mesh::default();
+            let v_s0 = mesh.positions.add(Vec3::new(0.0, 0.0, -1.0));
+            let v_s1 = mesh.positions.add(Vec3::new(0.0, 0.0, 1.0));
+            let v_left = mesh.positions.add(Vec3::new(-2.0, 0.0, 0.0));
+            let v_right = mesh.positions.add(Vec3::new(2.0, 0.0, 0.0));
+            let (first_face, second_face) = if edge_a_first {
+                let fa = mesh.new_face(&[v_s0, v_s1, v_left]);
+                let a = mesh.faces.add(fa);
+                let fb = mesh.new_face(&[v_s0, v_right, v_s1]);
+                let b = mesh.faces.add(fb);
+                (a, b)
+            } else {
+                let fb = mesh.new_face(&[v_s0, v_right, v_s1]);
+                let b = mesh.faces.add(fb);
+                let fa = mesh.new_face(&[v_s0, v_s1, v_left]);
+                let a = mesh.faces.add(fa);
+                (b, a)
+            };
+            // Add 16 filler faces spread along -X and +X so EdgeA and EdgeB split across leaves.
+            for k in 0..8 {
+                let x_lo = -10.0 - k as f32 * 2.0;
+                let a0 = mesh.positions.add(Vec3::new(x_lo, 0.0, -1.0));
+                let a1 = mesh.positions.add(Vec3::new(x_lo - 1.0, 0.0, 0.0));
+                let a2 = mesh.positions.add(Vec3::new(x_lo, 0.0, 1.0));
+                let fl = mesh.new_face(&[a0, a1, a2]);
+                mesh.faces.add(fl);
+                let x_hi = 10.0 + k as f32 * 2.0;
+                let b0 = mesh.positions.add(Vec3::new(x_hi, 0.0, -1.0));
+                let b1 = mesh.positions.add(Vec3::new(x_hi + 1.0, 0.0, 0.0));
+                let b2 = mesh.positions.add(Vec3::new(x_hi, 0.0, 1.0));
+                let fr = mesh.new_face(&[b0, b1, b2]);
+                mesh.faces.add(fr);
+            }
+            assert!(mesh.faces.count() >= FACE_BVH_MIN_FACES);
+            let bvh = FaceBvh::build(&mesh);
+            let origin = Vec3::new(0.0, 2.0, 0.0);
+            let dir = Vec3::new(0.0, -4.0, 0.0);
+            let bvh_hit = bvh.raycast(origin, dir).expect("bvh raycast hit on shared edge");
+            assert_eq!(bvh_hit.1, first_face, "expected earlier live face (edge_a_first={edge_a_first}), got second={second_face}");
+
+            let mut lin: Option<(f32, u32, [u32; 3])> = None;
+            for (f, face) in mesh.faces.live() {
+                let (first, second) = mesh.query_triangles(face);
+                for corners in std::iter::once(first).chain(second) {
+                    let ids = corners.map(|corner| face.vertices[corner]);
+                    let [a, b, c] = ids.map(|v| mesh.positions.get(v).copied().unwrap_or(Vec3::ZERO));
+                    if let Some(t) = ray_triangle(origin, dir, a, b, c) {
+                        if lin.is_none_or(|(nearest, ..)| t < nearest) {
+                            lin = Some((t, f, ids));
+                        }
+                    }
+                }
+            }
+            assert_eq!(Some(bvh_hit), lin, "FaceBvh::raycast must match linear live() order (edge_a_first={edge_a_first})");
+        }
+
+        // Also exercise EditableMesh:RaycastLocal end-to-end through Luau (16+ faces -> FaceBvh path).
+        let lua = Lua::new();
+        let engine = Engine::new(crate::Options::default()).expect("engine");
+        crate::lua::start(&lua, &engine).expect("start");
+        let script = {
+            let mut state = engine.state.borrow_mut();
+            let class = engine.reflection.class_id("ModuleScript").unwrap();
+            crate::instance::create_named(&mut state, &engine.reflection, class, "Test")
+        };
+        let env = crate::lua::modules::environment(&lua, &engine, script).expect("environment");
+        let chunk = lua
+            .load(
+                r#"
+                local AssetService = game:GetService("AssetService")
+                for _, edgeAFirst in { true, false } do
+                    local m = AssetService:CreateEditableMesh()
+                    local s0 = m:AddVertex(Vector3.new(0, 0, -1))
+                    local s1 = m:AddVertex(Vector3.new(0, 0, 1))
+                    local vl = m:AddVertex(Vector3.new(-2, 0, 0))
+                    local vr = m:AddVertex(Vector3.new(2, 0, 0))
+                    local expected
+                    if edgeAFirst then
+                        expected = m:AddTriangle(s0, s1, vl)
+                        m:AddTriangle(s0, vr, s1)
+                    else
+                        expected = m:AddTriangle(s0, vr, s1)
+                        m:AddTriangle(s0, s1, vl)
+                    end
+                    for k = 0, 7 do
+                        local x = 10 + k * 2
+                        m:AddTriangle(m:AddVertex(Vector3.new(-x, 0, -1)), m:AddVertex(Vector3.new(-x - 1, 0, 0)), m:AddVertex(Vector3.new(-x, 0, 1)))
+                        m:AddTriangle(m:AddVertex(Vector3.new(x, 0, -1)), m:AddVertex(Vector3.new(x + 1, 0, 0)), m:AddVertex(Vector3.new(x, 0, 1)))
+                    end
+                    local face, pt = m:RaycastLocal(Vector3.new(0, 2, 0), Vector3.new(0, -4, 0))
+                    assert(face == expected, "RaycastLocal shared-edge tie mismatch edgeAFirst=" .. tostring(edgeAFirst))
+                    assert(pt == Vector3.zero, "unexpected raycast point: " .. tostring(pt))
+                end
+                "#,
+            )
+            .set_environment(env)
+            .into_function()
+            .expect("compile");
+        chunk.call::<()>(()).expect("RaycastLocal Luau test");
     }
 }
