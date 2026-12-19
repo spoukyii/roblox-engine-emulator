@@ -10,9 +10,12 @@ use std::cell::RefCell;
 
 use super::{Behaviors, method, values};
 use crate::{
-    Engine, InstanceId,
-    lua::{Flow, instance::get, instance_value, raise_plain, typeof_value},
+    ClassId, Engine, InstanceId, K, NameId, State,
+    dom::flags,
+    instance::Member,
+    lua::{Flow, instance::get, raise_plain, raw, typeof_value},
     project,
+    value::Value,
 };
 
 #[derive(Debug, Default)]
@@ -228,6 +231,92 @@ fn parse_list(text: &[u8]) -> Result<Vec<Selector>, String> {
     }
 }
 
+struct CompiledProp {
+    name: String,
+    name_id: Option<NameId>,
+    upper_first_id: Option<NameId>,
+    attribute: bool,
+    expected: Option<String>,
+    expected_num: Option<f64>,
+    expected_bool: Option<bool>,
+}
+
+struct CompiledCompound {
+    impossible: bool,
+    classes: Vec<ClassId>,
+    names: Vec<Box<[u8]>>,
+    tags: Vec<Box<[u8]>>,
+    properties: Vec<CompiledProp>,
+    not: Vec<Vec<CompiledSelector>>,
+    has: Vec<Vec<CompiledSelector>>,
+}
+
+struct CompiledStep {
+    child_only: bool,
+    compound: CompiledCompound,
+}
+
+struct CompiledSelector {
+    steps: Vec<CompiledStep>,
+}
+
+fn compile_list(lua: &Lua, engine: &Engine, list: &[Selector]) -> LuaResult<Vec<CompiledSelector>> {
+    list.iter().map(|s| compile_selector(lua, engine, s)).collect()
+}
+
+fn compile_selector(lua: &Lua, engine: &Engine, selector: &Selector) -> LuaResult<CompiledSelector> {
+    let steps = selector
+        .steps
+        .iter()
+        .map(|step| -> LuaResult<CompiledStep> {
+            Ok(CompiledStep {
+                child_only: step.child_only,
+                compound: compile_compound(lua, engine, &step.compound)?,
+            })
+        })
+        .collect::<LuaResult<Vec<_>>>()?;
+    Ok(CompiledSelector { steps })
+}
+
+fn compile_compound(lua: &Lua, engine: &Engine, compound: &Compound) -> LuaResult<CompiledCompound> {
+    let mut impossible = false;
+    let mut classes = Vec::with_capacity(compound.classes.len());
+    for c in &compound.classes {
+        match engine.reflection.class_id(c) {
+            Some(cid) => classes.push(cid),
+            None => impossible = true,
+        }
+    }
+    let names = compound.names.iter().map(|n| n.as_bytes().into()).collect();
+    let tags = compound.tags.iter().map(|t| t.as_bytes().into()).collect();
+    let mut properties = Vec::with_capacity(compound.properties.len());
+    for (name, attribute, value) in &compound.properties {
+        let name_id = if *attribute { None } else { engine.reflection.name_id(name) };
+        let upper_first_id = if *attribute { None } else { engine.reflection.upper_first_id(name.as_bytes()) };
+        let expected_num = match value {
+            Some(v) => lua.coerce_number(LuaValue::String(lua.create_string(v)?))?,
+            None => None,
+        };
+        let expected_bool = match value.as_deref() {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        };
+        properties.push(CompiledProp {
+            name: name.clone(),
+            name_id,
+            upper_first_id,
+            attribute: *attribute,
+            expected: value.clone(),
+            expected_num,
+            expected_bool,
+        });
+    }
+    let not = compound.not.iter().map(|l| compile_list(lua, engine, l)).collect::<LuaResult<Vec<_>>>()?;
+    let has = compound.has.iter().map(|l| compile_list(lua, engine, l)).collect::<LuaResult<Vec<_>>>()?;
+    Ok(CompiledCompound { impossible, classes, names, tags, properties, not, has })
+}
+
 struct Matcher<'a> {
     lua: &'a Lua,
     engine: &'a Rc<Engine>,
@@ -236,14 +325,26 @@ struct Matcher<'a> {
 impl Matcher<'_> {
     /// `property` names the property being compared (an attribute has none): Studio compares strings,
     /// numbers, booleans (by their lower-case names) and enums, and raises for any other type.
-    fn value_matches(&self, actual: &LuaValue, expected: Option<&str>, property: Option<&str>) -> LuaResult<bool> {
+    fn value_matches(&self, actual: &LuaValue, expected: Option<&str>, property: Option<&str>, expected_num: Option<f64>) -> LuaResult<bool> {
         let Some(expected) = expected else {
             return Ok(!matches!(actual, LuaValue::Nil | LuaValue::Boolean(false)));
         };
         Ok(match actual {
-            LuaValue::Number(n) => self.lua.coerce_number(LuaValue::String(self.lua.create_string(expected)?))? == Some(*n),
-            LuaValue::Integer(n) => self.lua.coerce_number(LuaValue::String(self.lua.create_string(expected)?))? == Some(*n as f64),
-            LuaValue::Boolean(b) => b.to_string() == expected,
+            LuaValue::Number(n) => {
+                let target = match expected_num {
+                    Some(v) => Some(v),
+                    None => self.lua.coerce_number(LuaValue::String(self.lua.create_string(expected)?))?,
+                };
+                target == Some(*n)
+            }
+            LuaValue::Integer(n) => {
+                let target = match expected_num {
+                    Some(v) => Some(v),
+                    None => self.lua.coerce_number(LuaValue::String(self.lua.create_string(expected)?))?,
+                };
+                target == Some(*n as f64)
+            }
+            LuaValue::Boolean(b) => (if *b { "true" } else { "false" }) == expected,
             LuaValue::String(s) => s.as_bytes() == expected.as_bytes(),
             other => {
                 if typeof_value(self.engine, other) == "EnumItem" {
@@ -264,13 +365,370 @@ impl Matcher<'_> {
         })
     }
 
+    /// Pure-Rust evaluation of a compiled property/attribute filter while `&State` is already borrowed.
+    /// Returns `None` if Lua fallback is required (custom getters, exotic datatypes, error paths).
+    #[inline]
+    fn prop_matches_pure(&self, state: &State, id: InstanceId, inst_class: ClassId, prop: &CompiledProp) -> Option<bool> {
+        let reflection = &self.engine.reflection;
+        let expected = prop.expected.as_deref();
+        if prop.attribute {
+            let inst = state.dom.at(id);
+            let stored = if inst.has_cold() { inst.attribute(prop.name.as_bytes()) } else { None };
+            return match (stored, expected) {
+                (None | Some(Value::Nil), None) => Some(false),
+                (Some(Value::Bool(b)), None) => Some(*b),
+                (Some(_), None) => Some(true),
+                // (tostring(nil) == "nil" for attributes!)
+                (None | Some(Value::Nil), Some(exp)) => Some(exp == "nil"),
+                (Some(Value::Bool(b)), Some(_)) => Some(prop.expected_bool == Some(*b)),
+                (Some(Value::Number(n)), Some(_)) => Some(prop.expected_num == Some(*n)),
+                (Some(Value::String(s)), Some(exp)) => Some(s.as_bytes() == exp.as_bytes()),
+                (Some(Value::EnumItem(item)), Some(exp)) => {
+                    let info = reflection.enum_item_info(*item);
+                    Some(&*info.name == exp || reflection.enum_item_path(*item) == exp)
+                }
+                (Some(_), Some(_)) => None,
+            };
+        }
+        let member = prop.name_id.map_or(Member::None, |name_id| self.engine.resolve_member(inst_class, name_id));
+        match member {
+            Member::Property { getter: false, .. } => {
+                let name_id = prop.name_id.expect("property name id");
+                let resolved = self.engine.member_name(inst_class, name_id);
+                let val = state.dom.raw_get(id, resolved);
+                match (val, expected) {
+                    (None | Some(Value::Nil), _) => Some(false),
+                    (Some(Value::Bool(b)), None) => Some(*b),
+                    (Some(Value::Bool(b)), Some(_)) => Some(prop.expected_bool == Some(*b)),
+                    (Some(Value::Number(_)), None) => Some(true),
+                    (Some(Value::Number(n)), Some(_)) => Some(prop.expected_num == Some(*n)),
+                    (Some(Value::String(_)), None) => Some(true),
+                    (Some(Value::String(s)), Some(exp)) => Some(s.as_bytes() == exp.as_bytes()),
+                    (Some(Value::EnumItem(_)), None) => Some(true),
+                    (Some(Value::EnumItem(item)), Some(exp)) => {
+                        let info = reflection.enum_item_info(*item);
+                        Some(&*info.name == exp || reflection.enum_item_path(*item) == exp)
+                    }
+                    // Exotic datatype or Instance property: let Lua path raise exact error
+                    (Some(_), _) => None,
+                }
+            }
+            Member::Property { getter: true, .. } if prop.name_id == Some(K::Name as NameId) => {
+                let inst = state.dom.at(id);
+                match expected {
+                    None => Some(true),
+                    Some(exp) => match inst.stored(K::Name as NameId) {
+                        Some(Value::String(s)) => Some(s.as_bytes() == exp.as_bytes()),
+                        Some(_) => Some(exp.is_empty()),
+                        None => Some(inst.name.as_bytes() == exp.as_bytes()),
+                    },
+                }
+            }
+            Member::Property { getter: true, .. } if prop.name_id == Some(K::ClassName as NameId) => match expected {
+                None => Some(true),
+                Some(exp) => Some(&*reflection.class(inst_class).name == exp),
+            },
+            Member::None => {
+                // If not a member, not a lowercase alias, not DataModel, and no child has this name,
+                // `get()` is guaranteed to fail with not-a-member, which QueryDescendants treats as non-match.
+                #[cfg(feature = "bundles")]
+                let has_aliases = state.project.model_assets.has_aliases();
+                #[cfg(not(feature = "bundles"))]
+                let has_aliases = false;
+                if prop.upper_first_id.is_none()
+                    && !has_aliases
+                    && !state.project.client_mount_pending
+                    && Some(inst_class) != reflection.k(crate::reflection::KClass::DataModel)
+                    && !crate::lua::instance::needs_materialize(state, id)
+                    && state.dom.find_child(id, prop.name.as_bytes()).is_none()
+                {
+                    return Some(false);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn compound_matches_pure(&self, state: &State, id: InstanceId, compound: &CompiledCompound) -> Option<bool> {
+        if compound.impossible {
+            return Some(false);
+        }
+        let instance = state.dom.at(id);
+        if instance.has(flags::BUNDLE_ROOT) {
+            return None;
+        }
+        let class = instance.class;
+        if !compound.classes.is_empty() {
+            let class_info = self.engine.reflection.class(class);
+            for &cid in &compound.classes {
+                if !class_info.is_a(cid) {
+                    return Some(false);
+                }
+            }
+        }
+        for name in &compound.names {
+            if instance.name.as_bytes() != &**name {
+                return Some(false);
+            }
+        }
+        if !compound.tags.is_empty() {
+            if !instance.has_cold() {
+                return Some(false);
+            }
+            let held = &instance.cold().tags;
+            for tag in &compound.tags {
+                if !held.iter().any(|x| x.as_bytes() == &**tag) {
+                    return Some(false);
+                }
+            }
+        }
+        for prop in &compound.properties {
+            if !self.prop_matches_pure(state, id, class, prop)? {
+                return Some(false);
+            }
+        }
+        for list in &compound.not {
+            if self.matches_list_pure(state, id, list, None)? {
+                return Some(false);
+            }
+        }
+        for list in &compound.has {
+            if !self.has_match_pure(state, id, list)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    fn match_from_pure(&self, state: &State, node: InstanceId, steps: &[CompiledStep], index: usize, scope: Option<InstanceId>) -> Option<bool> {
+        let step = &steps[index];
+        if !self.compound_matches_pure(state, node, &step.compound)? {
+            return Some(false);
+        }
+        let parent = state.dom.at(node).parent;
+        if index == 0 {
+            let Some(scope) = scope else { return Some(true) };
+            if step.child_only {
+                return Some(parent == Some(scope));
+            }
+            let mut current = parent;
+            while let Some(c) = current {
+                if c == scope {
+                    return Some(true);
+                }
+                current = state.dom.at(c).parent;
+            }
+            return Some(false);
+        }
+        if step.child_only {
+            return match parent {
+                Some(p) if Some(p) != scope => self.match_from_pure(state, p, steps, index - 1, scope),
+                _ => Some(false),
+            };
+        }
+        let mut current = parent;
+        while let Some(c) = current {
+            if Some(c) == scope {
+                break;
+            }
+            if self.match_from_pure(state, c, steps, index - 1, scope)? {
+                return Some(true);
+            }
+            current = state.dom.at(c).parent;
+        }
+        Some(false)
+    }
+
+    fn matches_list_pure(&self, state: &State, id: InstanceId, list: &[CompiledSelector], scope: Option<InstanceId>) -> Option<bool> {
+        for selector in list {
+            if !selector.steps.is_empty() && self.match_from_pure(state, id, &selector.steps, selector.steps.len() - 1, scope)? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    fn has_match_pure(&self, state: &State, id: InstanceId, list: &[CompiledSelector]) -> Option<bool> {
+        let mut stack: Vec<InstanceId> = state.dom.at(id).children.iter().rev().copied().collect();
+        while let Some(child) = stack.pop() {
+            if self.matches_list_pure(state, child, list, Some(id))? {
+                return Some(true);
+            }
+            let children = &state.dom.at(child).children;
+            if !children.is_empty() {
+                stack.extend(children.iter().rev().copied());
+            }
+        }
+        Some(false)
+    }
+
+    fn compound_matches_compiled(&self, id: InstanceId, compound: &CompiledCompound) -> LuaResult<bool> {
+        if let Some(matched) = self.compound_matches_pure(&self.engine.state.borrow(), id, compound) {
+            return Ok(matched);
+        }
+        if compound.impossible {
+            return Ok(false);
+        }
+        let (class_ok, name_ok, tags_ok) = {
+            let state = self.engine.state.borrow();
+            let instance = state.dom.at(id);
+            let class_info = self.engine.reflection.class(instance.class);
+            let class_ok = compound.classes.iter().all(|&cid| class_info.is_a(cid));
+            let name_ok = compound.names.iter().all(|n| instance.name.as_bytes() == &**n);
+            let tags_ok = compound.tags.is_empty()
+                || (instance.has_cold() && compound.tags.iter().all(|t| instance.cold().tags.iter().any(|x| x.as_bytes() == &**t)));
+            (class_ok, name_ok, tags_ok)
+        };
+        if !class_ok || !name_ok || !tags_ok {
+            return Ok(false);
+        }
+        for prop in &compound.properties {
+            let pure = {
+                let state = self.engine.state.borrow();
+                let inst = state.dom.at(id);
+                if !inst.has(flags::BUNDLE_ROOT) { self.prop_matches_pure(&state, id, inst.class, prop) } else { None }
+            };
+            if let Some(matched) = pure {
+                if !matched {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let actual = if prop.attribute {
+                let stored = self.engine.state.borrow().dom.at(id).attribute(prop.name.as_bytes()).cloned();
+                match stored {
+                    Some(value) => crate::lua::convert::to_lua(self.lua, self.engine, &value)?,
+                    None => LuaValue::Nil,
+                }
+            } else {
+                match get(self.lua, self.engine, id, &LuaValue::String(self.lua.create_string(&prop.name)?)) {
+                    Ok(value) => value,
+                    Err(_) => return Ok(false),
+                }
+            };
+            if !self.value_matches(&actual, prop.expected.as_deref(), (!prop.attribute).then_some(prop.name.as_str()), prop.expected_num)? {
+                return Ok(false);
+            }
+        }
+        for list in &compound.not {
+            if self.matches_list_compiled(id, list, None)? {
+                return Ok(false);
+            }
+        }
+        for list in &compound.has {
+            if !self.has_match_compiled(id, list)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn match_from_compiled(&self, node: InstanceId, steps: &[CompiledStep], index: usize, scope: Option<InstanceId>) -> LuaResult<bool> {
+        let step = &steps[index];
+        if !self.compound_matches_compiled(node, &step.compound)? {
+            return Ok(false);
+        }
+        let parent = self.parent(node);
+        if index == 0 {
+            let Some(scope) = scope else { return Ok(true) };
+            if step.child_only {
+                return Ok(parent == Some(scope));
+            }
+            let mut current = parent;
+            while let Some(c) = current {
+                if c == scope {
+                    return Ok(true);
+                }
+                current = self.parent(c);
+            }
+            return Ok(false);
+        }
+        if step.child_only {
+            return match parent {
+                Some(p) if Some(p) != scope => self.match_from_compiled(p, steps, index - 1, scope),
+                _ => Ok(false),
+            };
+        }
+        let mut current = parent;
+        while let Some(c) = current {
+            if Some(c) == scope {
+                break;
+            }
+            if self.match_from_compiled(c, steps, index - 1, scope)? {
+                return Ok(true);
+            }
+            current = self.parent(c);
+        }
+        Ok(false)
+    }
+
+    fn matches_list_compiled(&self, id: InstanceId, list: &[CompiledSelector], scope: Option<InstanceId>) -> LuaResult<bool> {
+        for selector in list {
+            if !selector.steps.is_empty() && self.match_from_compiled(id, &selector.steps, selector.steps.len() - 1, scope)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn has_match_compiled(&self, id: InstanceId, list: &[CompiledSelector]) -> LuaResult<bool> {
+        let mut found = false;
+        self.walk(id, |child| {
+            found = self.matches_list_compiled(child, list, Some(id))?;
+            Ok(!found)
+        })?;
+        Ok(found)
+    }
+
+    /// Walks `node`'s descendants for `selector` while holding ONE `engine.state.borrow()` on the
+    /// pure-Rust fast path (dropping and re-borrowing only on nodes that require Lua evaluation).
+    /// Returns how many descendants were visited.
+    fn collect_compiled(&self, node: InstanceId, selector: &CompiledSelector, scope: InstanceId, result: &mut Vec<InstanceId>) -> LuaResult<usize> {
+        if selector.steps.is_empty() {
+            return Ok(self.engine.state.borrow().dom.descendant_count(node));
+        }
+        let last = selector.steps.len() - 1;
+        let mut stack: Vec<InstanceId>;
+        let mut state_guard = self.engine.state.borrow();
+        let direct = &state_guard.dom.at(node).children;
+        if direct.is_empty() {
+            return Ok(0);
+        }
+        stack = Vec::with_capacity(direct.len().max(16));
+        stack.extend(direct.iter().rev().copied());
+        let mut visited = 0usize;
+        while let Some(child) = stack.pop() {
+            visited += 1;
+            let matched = match self.match_from_pure(&state_guard, child, &selector.steps, last, Some(scope)) {
+                Some(m) => m,
+                None => {
+                    drop(state_guard);
+                    let m = self.match_from_compiled(child, &selector.steps, last, Some(scope))?;
+                    state_guard = self.engine.state.borrow();
+                    m
+                }
+            };
+            if matched {
+                result.push(child);
+            }
+            let children = &state_guard.dom.at(child).children;
+            if !children.is_empty() {
+                stack.extend(children.iter().rev().copied());
+            }
+        }
+        Ok(visited)
+    }
+
     fn compound_matches(&self, id: InstanceId, compound: &Compound) -> LuaResult<bool> {
         let (class, name_ok, tags_ok) = {
             let state = self.engine.state.borrow();
             let instance = state.dom.at(id);
             let class_ok = compound.classes.iter().all(|c| self.engine.reflection.is_a(instance.class, c));
             let name_ok = compound.names.iter().all(|n| instance.name.as_bytes() == n.as_bytes());
-            let tags_ok = compound.tags.iter().all(|t| instance.cold().tags.iter().any(|x| x.as_bytes() == t.as_bytes()));
+            let tags_ok = compound.tags.is_empty()
+                || (instance.has_cold() && compound.tags.iter().all(|t| instance.cold().tags.iter().any(|x| x.as_bytes() == t.as_bytes())));
             (class_ok, name_ok, tags_ok)
         };
         if !class || !name_ok || !tags_ok {
@@ -289,7 +747,7 @@ impl Matcher<'_> {
                     Err(_) => return Ok(false),
                 }
             };
-            if !self.value_matches(&actual, value.as_deref(), (!*attribute).then_some(name.as_str()))? {
+            if !self.value_matches(&actual, value.as_deref(), (!*attribute).then_some(name.as_str()), None)? {
                 return Ok(false);
             }
         }
@@ -368,16 +826,6 @@ impl Matcher<'_> {
         Ok(found)
     }
 
-    /// The descendants of `node` that match `list` within `scope`, in tree order, added to `result`
-    fn collect(&self, node: InstanceId, list: &[Selector], scope: InstanceId, result: &mut Vec<InstanceId>) -> LuaResult<()> {
-        self.walk(node, |child| {
-            if self.matches_list(child, list, Some(scope))? {
-                result.push(child);
-            }
-            Ok(true)
-        })
-    }
-
     /// Calls `visit` on each descendant of `node` in tree order (GetDescendants'), until it returns false or fails. A stack in
     /// place of recursion: a script can build a chain deeper than any thread's stack holds frames for.
     fn walk(&self, node: InstanceId, mut visit: impl FnMut(InstanceId) -> LuaResult<bool>) -> LuaResult<()> {
@@ -425,18 +873,23 @@ pub(super) fn matches(lua: &Lua, engine: &Rc<Engine>, id: InstanceId, list: &[Se
 
 /// What `scope:QueryDescendants` of `list` answers, each instance once (in the order it first comes), raising as it raises.
 pub(super) fn collect_once(lua: &Lua, engine: &Rc<Engine>, scope: InstanceId, list: &[Selector]) -> Result<Vec<InstanceId>, Flow> {
-    project::materialize_deep(engine, scope);
+    if crate::lua::instance::needs_materialize_deep(&engine.state.borrow(), scope) {
+        project::materialize_deep(engine, scope);
+    }
+    let compiled = compile_list(lua, engine, list)?;
     let matcher = Matcher { lua, engine };
     let mut result = Vec::new();
-    for selector in list {
-        match matcher.collect(scope, std::slice::from_ref(selector), scope, &mut result) {
-            Ok(()) => {}
+    for selector in &compiled {
+        match matcher.collect_compiled(scope, selector, scope, &mut result) {
+            Ok(_) => {}
             Err(LuaError::RuntimeError(message)) if message.starts_with("Property ") => return raise_plain(message),
             Err(error) => return Err(error.into()),
         }
     }
-    let mut seen = rustc_hash::FxHashSet::default();
-    result.retain(|id| seen.insert(*id));
+    if list.len() > 1 {
+        let mut seen = rustc_hash::FxHashSet::default();
+        result.retain(|id| seen.insert(*id));
+    }
     Ok(result)
 }
 
@@ -468,35 +921,47 @@ pub(super) fn compared(list: &[Selector]) -> (bool, Vec<String>, Vec<String>) {
 pub fn install(engine: &Rc<Engine>, behaviors: &mut Behaviors) {
     let reflection = engine.reflection.clone();
     let Some(base) = reflection.class_id("Instance") else { return };
-    let cache: Rc<RefCell<FxHashMap<Vec<u8>, Rc<Vec<Selector>>>>> = Rc::default();
+    let cache: Rc<RefCell<FxHashMap<Vec<u8>, Rc<Vec<CompiledSelector>>>>> = Rc::default();
     let query = {
         let cache = cache.clone();
-        move |lua: &Lua, engine: &Rc<Engine>, id: InstanceId, text: &[u8]| -> Result<Vec<InstanceId>, Flow> {
-            project::materialize_deep(engine, id);
+        move |lua: &Lua, engine: &Rc<Engine>, id: InstanceId, text: &[u8]| -> Result<(Vec<InstanceId>, usize), Flow> {
+            if crate::lua::instance::needs_materialize_deep(&engine.state.borrow(), id) {
+                project::materialize_deep(engine, id);
+            }
             let cached = cache.borrow().get(text).cloned();
             let list = match cached {
                 Some(list) => list,
                 None => {
-                    let list = match parse_list(text) {
-                        Ok(list) => Rc::new(list),
+                    let parsed = match parse_list(text) {
+                        Ok(list) => list,
                         Err(message) => return raise_plain(message),
                     };
-                    cache.borrow_mut().insert(text.to_vec(), list.clone());
-                    list
+                    let compiled = Rc::new(compile_list(lua, engine, &parsed)?);
+                    cache.borrow_mut().insert(text.to_vec(), compiled.clone());
+                    compiled
                 }
             };
             let matcher = Matcher { lua, engine };
             // (each selector of a list answers in turn, in tree order, and an instance two of them match is listed twice)
             let mut result = Vec::new();
+            let mut descendants = None;
             for selector in list.iter() {
-                match matcher.collect(id, std::slice::from_ref(selector), id, &mut result) {
-                    Ok(()) => {}
+                match matcher.collect_compiled(id, selector, id, &mut result) {
+                    Ok(visited) => {
+                        if descendants.is_none() {
+                            descendants = Some(visited);
+                        }
+                    }
                     // (a comparison Studio does not support raises its own text, with no position)
                     Err(LuaError::RuntimeError(message)) if message.starts_with("Property ") => return raise_plain(message),
                     Err(error) => return Err(error.into()),
                 }
             }
-            Ok(result)
+            let count = match descendants {
+                Some(n) => n,
+                None => engine.state.borrow().dom.descendant_count(id),
+            };
+            Ok((result, count))
         }
     };
     let query = Rc::new(query);
@@ -506,12 +971,12 @@ pub fn install(engine: &Rc<Engine>, behaviors: &mut Behaviors) {
             let text = selector(lua, engine, args)?;
             // (the call's own touch of the root says whether it was cold)
             let cold = engine.state.borrow().sched.touched.borrow_mut().take_last_cold();
-            let found = query(lua, engine, id, &text)?;
+            let (found, descendant_count) = query(lua, engine, id, &text)?;
             // (Studio: about 10 ns a descendant looked at and 15 a match, cost.rs; the frame's first query runs its code cold, and a
             // node the frame had not touched is read cold: Path::Query, QUERY_COLD_NODE)
-            {
+            let table = {
                 let state = engine.state.borrow();
-                let mut seconds = state.dom.descendants(id).len() as f64 * crate::cost::QUERIED + found.len() as f64 * crate::cost::QUERY_FOUND;
+                let mut seconds = descendant_count as f64 * crate::cost::QUERIED + found.len() as f64 * crate::cost::QUERY_FOUND;
                 let mut touched = state.sched.touched.borrow_mut();
                 touched.count(|ops| ops.queries += 1);
                 seconds += touched.first_path(crate::cost::Path::Query)
@@ -519,11 +984,8 @@ pub fn install(engine: &Rc<Engine>, behaviors: &mut Behaviors) {
                 drop(touched);
                 state.sched.charge(seconds);
                 crate::boundary::add_cost(seconds);
-            }
-            let table = lua.create_table_with_capacity(found.len(), 0)?;
-            for id in found {
-                table.raw_push(instance_value(lua, engine, id)?)?;
-            }
+                raw::create_instance_table_with_state(lua, engine, &state, &found)?
+            };
             Ok(values([LuaValue::Table(table)]))
         }));
     }

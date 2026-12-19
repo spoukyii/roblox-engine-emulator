@@ -231,13 +231,17 @@ pub enum To {
 /// Which properties replicate ([`NOT_REPLICATED`])
 #[derive(Default)]
 pub struct Filter {
-    names: Vec<NameId>,
-    pairs: Vec<(ClassId, NameId)>,
+    names: [NameId; 2],
+    names_len: u8,
+    pairs: [(ClassId, NameId); 2],
+    pairs_len: u8,
     /// Animator, whose copy arriving brings its playing tracks ([`enter_new`])
     animator: Option<ClassId>,
     /// Player and PlayerGui, cached once for [`Views`] and [`flush_log`]
     player: Option<ClassId>,
     gui: Option<ClassId>,
+    /// Sound, cached once so [`node_of`] skips [`crate::world::sound::put_read`] on non-Sound nodes
+    sound: Option<ClassId>,
     /// The server's Players, set at the join: a lone client's frame is routed by view while it holds another player ([`flush`])
     players: Option<InstanceId>,
 }
@@ -248,15 +252,28 @@ impl Filter {
             animator: reflection.class_id("Animator"),
             player: reflection.class_id("Player"),
             gui: reflection.class_id("PlayerGui"),
+            sound: reflection.class_id("Sound"),
             ..Filter::default()
         };
         for (class, name) in NOT_REPLICATED {
             let Some(name) = reflection.name_id(name) else { continue };
             match class {
-                None => filter.names.push(name),
+                None => {
+                    let at = filter.names_len as usize;
+                    debug_assert!(at < filter.names.len());
+                    if at < filter.names.len() {
+                        filter.names[at] = name;
+                        filter.names_len += 1;
+                    }
+                }
                 Some(class) => {
                     if let Some(class) = reflection.class_id(class) {
-                        filter.pairs.push((class, name));
+                        let at = filter.pairs_len as usize;
+                        debug_assert!(at < filter.pairs.len());
+                        if at < filter.pairs.len() {
+                            filter.pairs[at] = (class, name);
+                            filter.pairs_len += 1;
+                        }
                     }
                 }
             }
@@ -267,10 +284,11 @@ impl Filter {
     /// Whether property `name` of an instance of `class` replicates
     #[inline]
     pub fn replicates(&self, reflection: &Reflection, class: ClassId, name: NameId) -> bool {
-        if name == K::Parent as NameId || self.names.contains(&name) {
+        if name == K::Parent as NameId || self.names[..self.names_len as usize].contains(&name) {
             return false;
         }
-        !self.pairs.iter().any(|&(owner, denied)| denied == name && reflection.class(class).is_a(owner))
+        let pairs = &self.pairs[..self.pairs_len as usize];
+        !pairs.iter().any(|&(owner, denied)| denied == name && reflection.class(class).is_a(owner))
     }
 }
 
@@ -793,9 +811,13 @@ fn copy_into(server: &Engine, server_end: Option<&Endpoint>, joiner: &Joining, p
     let (client, bridge, server_player, client_player) = (joiner.client, joiner.bridge, joiner.server_player, joiner.client_player);
     let mut server_state = server.state.borrow_mut();
     let mut client_state = client.state.borrow_mut();
+    let server_slots = server_state.dom.slot_count();
+    client_state.dom.reserve(server_slots);
     crate::project::share_studio(&server_state, &mut client_state, client.world().game);
     let reflection = &client.reflection;
     let mut ids = bridge.ids.borrow_mut();
+    ids.to_client.reserve(server_slots);
+    ids.to_server.reserve(server_slots);
     let mut refs: Vec<(InstanceId, NameId, InstanceId)> = Vec::new();
     let mut attribute_refs: Vec<(InstanceId, Str, InstanceId)> = Vec::new();
     let mut created = 0u64;
@@ -1015,9 +1037,13 @@ fn copy_values(
     let class = source.class;
     let script = script_source(reflection, source);
     let mut props: Vec<(NameId, Value)> = Vec::with_capacity(source.props.len());
+    let mut has_name = false;
     for (name, value) in source.props.iter() {
         if !filter.replicates(reflection, class, name) {
             continue;
+        }
+        if name == K::Name as NameId {
+            has_name = true;
         }
         if let Some(target) = value.as_instance() {
             refs.push((to, name, target));
@@ -1027,7 +1053,9 @@ fn copy_values(
             props.push((name, value));
         }
     }
-    crate::world::sound::put_read(server, class, from, &mut props);
+    if class == server.sounds.sound_class() {
+        crate::world::sound::put_read(server, class, from, &mut props);
+    }
     let (attributes, tags) = if source.has_cold() {
         let cold = source.cold();
         let attributes: crate::dom::Attributes = if cold.attributes.is_empty() {
@@ -1071,8 +1099,10 @@ fn copy_values(
     // (a paired copy's values changed in place: the spatial queries' broadphase reads it again, world/broadphase.rs)
     if !fresh {
         client.dom.note_written(to);
+        client.dom.refresh_name(reflection, to);
+    } else if has_name {
+        client.dom.refresh_name(reflection, to);
     }
-    client.dom.refresh_name(reflection, to);
     if let Some(mesh) = crate::meshes_collision::binding(server, from) {
         crate::meshes_collision::receive(client, to, mesh);
     }
@@ -1084,6 +1114,9 @@ fn copy_values(
 /// What source a client copy of a script gets: a LocalScript's, a ModuleScript's and a Client-context Script's, not a server
 /// Script's
 fn script_source(reflection: &Reflection, instance: &crate::dom::Instance) -> Option<crate::dom::ScriptSource> {
+    if !instance.has_cold() {
+        return None;
+    }
     let script = instance.cold().script.as_deref()?;
     let class = &*reflection.class(instance.class).name;
     let runs_on_client = match class {
@@ -1124,7 +1157,8 @@ fn install(server: &Rc<Engine>, bridges: &[Rc<Bridge>], filter: Rc<Filter>, excl
         *bridge.filter.borrow_mut() = Some(filter.clone());
     }
     // (what no class sends is not logged: an Animator's Transform writes, every joint of a rig a frame)
-    let unsent = filter.names.clone();
+    let unsent = filter.names;
+    let unsent_len = filter.names_len as usize;
     let mut hooks = server.hooks.borrow_mut();
     hooks.hierarchy_changed.push(Box::new(move |state, id, _old, new| {
         let was = state.dom.at(id).flags & flags::REPLICATED != 0;
@@ -1147,9 +1181,13 @@ fn install(server: &Rc<Engine>, bridges: &[Rc<Bridge>], filter: Rc<Filter>, excl
         }
     }));
     hooks.property_changed.push(Box::new(move |state, id, name| {
-        // (a styled value the style pass changed is no write: each side resolves its own, styles/resolve.rs; nor is a part placed
-        // where its joints put it: each side places its assemblies from what replicates of them, world/joints.rs settle)
-        if state.joints.placing() || state.styled_write || name == K::Parent as NameId || unsent.contains(&name) || state.dom.at(id).flags & flags::REPLICATED == 0 {
+        // Test the per-instance REPLICATED bit FIRST so non-replicated writes return in one check.
+        if state.dom.at(id).flags & flags::REPLICATED == 0
+            || state.joints.placing()
+            || state.styled_write
+            || name == K::Parent as NameId
+            || unsent[..unsent_len].contains(&name)
+        {
             return;
         }
         let quiet = state.quiet_write;
@@ -1243,13 +1281,8 @@ pub(super) fn flush_and_seal(server: &Engine, bridge: &Bridge) -> bool {
     }
     let Some(out) = sealed else { return false };
     drop(state);
-    let mut outgoing = bridge.outgoing(Side::Server).borrow_mut();
-    if outgoing.open.is_empty() {
-        outgoing.open = out;
-    } else {
-        outgoing.open.extend(out);
-    }
-    false
+    bridge.seal_with(Side::Server, out);
+    true
 }
 
 /// [`flush_and_seal`]'s work on the frame's `log` (drained): whether a session's messages were routed, else the messages for a lone
@@ -2053,8 +2086,11 @@ fn node_of(state: &State, reflection: &Reflection, filter: &Filter, id: Instance
             props.push((name, value));
         }
     }
-    crate::world::sound::put_read(state, class, id, &mut props);
-    let (attributes, tags) = if instance.has_cold() {
+    if filter.sound == Some(class) {
+        crate::world::sound::put_read(state, class, id, &mut props);
+    }
+    let has_cold = instance.has_cold();
+    let (attributes, tags) = if has_cold {
         let cold = instance.cold();
         let attributes = if cold.attributes.is_empty() {
             Vec::new()
@@ -2074,7 +2110,7 @@ fn node_of(state: &State, reflection: &Reflection, filter: &Filter, id: Instance
         props,
         attributes,
         tags,
-        source: script_source(reflection, instance),
+        source: if has_cold { script_source(reflection, instance) } else { None },
         mesh: crate::meshes_collision::binding(state, id),
         json: instance.flags & flags::JSON_MODULE != 0,
         studio,
@@ -2086,7 +2122,12 @@ fn node_of(state: &State, reflection: &Reflection, filter: &Filter, id: Instance
 /// The keys of the bundles that wait at the server's `id` (none without bundles)
 fn waiting_keys(state: &State, id: InstanceId) -> Vec<String> {
     #[cfg(feature = "bundles")]
-    return state.project.model_assets.waiting_keys(id).cloned().unwrap_or_default();
+    {
+        if state.project.model_assets.idle() {
+            return Vec::new();
+        }
+        return state.project.model_assets.waiting_keys(id).cloned().unwrap_or_default();
+    }
     #[cfg(not(feature = "bundles"))]
     {
         let _ = (state, id);
@@ -2224,16 +2265,22 @@ fn fill_copy_ref(state: &mut State, copy: InstanceId, node: &Node, (refs, attrib
 }
 
 /// A client copy takes a node's values (instance values noted in `refs`, set once every copy is made): its properties as one
-/// vector in the server's name order, its attributes, tags, source and flags
-fn fill_copy(state: &mut State, copy: InstanceId, node: &mut Node, (refs, attribute_refs): (&mut Vec<(InstanceId, NameId, InstanceId)>, &mut Vec<(InstanceId, Str, InstanceId)>)) {
+/// vector in the server's name order, its attributes, tags, source and flags. Returns whether `K::Name` was stored.
+fn fill_copy(state: &mut State, copy: InstanceId, node: &mut Node, (refs, attribute_refs): (&mut Vec<(InstanceId, NameId, InstanceId)>, &mut Vec<(InstanceId, Str, InstanceId)>)) -> bool {
     if let Some(mesh) = node.mesh.take() { crate::meshes_collision::receive(state, copy, mesh); }
     let mut props = std::mem::take(&mut node.props);
-    props.retain(|(name, value)| match value.as_instance() {
-        Some(instance) => {
-            refs.push((copy, *name, instance));
-            false
+    let mut has_name = false;
+    props.retain(|(name, value)| {
+        if *name == K::Name as NameId {
+            has_name = true;
         }
-        None => true,
+        match value.as_instance() {
+            Some(instance) => {
+                refs.push((copy, *name, instance));
+                false
+            }
+            None => true,
+        }
     });
     for (name, value) in node.attributes.iter() {
         if let Value::Instance(instance) = value {
@@ -2256,6 +2303,7 @@ fn fill_copy(state: &mut State, copy: InstanceId, node: &mut Node, (refs, attrib
     }
     target.set_studio_node(node.studio);
     target.flags |= node.studio_flags;
+    has_name
 }
 
 /// `root` and its replicated descendants as the client makes them (marked sent), in GetDescendants' order, as an instance
@@ -2433,27 +2481,38 @@ pub fn apply(lua: &Lua, client: &Rc<Engine>, endpoint: &Rc<Endpoint>, message: M
             let mut attribute_refs: Vec<(InstanceId, Str, InstanceId)> = Vec::new();
             {
                 let mut state = client.state.borrow_mut();
+                if nodes.len() > 4 {
+                    state.dom.reserve(nodes.len());
+                }
                 let mut ids = bridge.ids.borrow_mut();
+                let mut any_tags_or_waits = false;
                 for node in nodes.iter_mut() {
                     let copy = core::create(&mut state, reflection, node.class);
                     // (the server's values in name order, as Clone gives a copy its vector; instance values once every copy is
                     // made)
-                    fill_copy(&mut state, copy, node, (&mut refs, &mut attribute_refs));
-                    state.dom.refresh_name(reflection, copy);
+                    let has_name = fill_copy(&mut state, copy, node, (&mut refs, &mut attribute_refs));
+                    if has_name {
+                        state.dom.refresh_name(reflection, copy);
+                    }
                     if let Some(index) = node.parent {
                         state.dom.attach(copy, made[index as usize]);
                     }
                     ids.pair(node.id, copy);
+                    if !node.tags.is_empty() || !node.waits.is_empty() {
+                        any_tags_or_waits = true;
+                    }
                     made.push(copy);
                 }
-                for (node, &copy) in nodes.iter().zip(&made) {
-                    for tag in &node.tags {
-                        crate::services::tag_added(&mut state, copy, tag);
-                    }
-                    // (a copy of an instance where bundles wait: the client's look has the server import them)
-                    #[cfg(feature = "bundles")]
-                    if !node.waits.is_empty() {
-                        state.project.model_assets.set_remote(copy, Some(node.waits.clone()));
+                if any_tags_or_waits {
+                    for (node, &copy) in nodes.iter().zip(&made) {
+                        for tag in &node.tags {
+                            crate::services::tag_added(&mut state, copy, tag);
+                        }
+                        // (a copy of an instance where bundles wait: the client's look has the server import them)
+                        #[cfg(feature = "bundles")]
+                        if !node.waits.is_empty() {
+                            state.project.model_assets.set_remote(copy, Some(node.waits.clone()));
+                        }
                     }
                 }
             }
@@ -2615,6 +2674,99 @@ fn write_prop(state: &mut State, reflection: &Reflection, hooks: &crate::Hooks, 
     } else {
         core::raw_set(state, reflection, hooks, copy, name, value);
     }
+}
+
+/// Applies a contiguous run of simple single-node owned `Msg::Tree` messages while holding
+/// `bridge.ids`, `client.hooks` and `client.state` once, with zero intermediate `Vec` allocations.
+/// Breaks to the general `apply` path on any multi-node tree, reference property/attribute,
+/// collision-group snapshot, deferred bundle import, Tool, WorldModel-nested BasePart, or lazy parent.
+pub(super) fn apply_trees_owned_slice(client: &Rc<Engine>, endpoint: &Rc<Endpoint>, messages: &mut [Msg], mut i: usize) -> usize {
+    let bridge = &endpoint.bridge;
+    if !bridge.deferred.borrow().is_empty() {
+        return i;
+    }
+    let reflection = &client.reflection;
+    let workspace = client.world().workspace;
+    let mut ids = bridge.ids.borrow_mut();
+    let hooks = client.hooks.borrow();
+    let mut state = client.state.borrow_mut();
+    #[cfg(feature = "bundles")]
+    if !state.project.model_assets.idle() {
+        return i;
+    }
+    let tool_class = state.collection.tools.class;
+    // Count contiguous single-node trees to reserve DOM slots once.
+    let run = messages[i..]
+        .iter()
+        .take_while(|m| matches!(m, Msg::Tree { nodes, groups, .. } if nodes.len() == 1 && groups.is_empty()))
+        .count();
+    if run > 4 {
+        state.dom.reserve(run);
+    }
+    while i < messages.len() {
+        let Msg::Tree { parent, nodes, groups } = &mut messages[i] else { break };
+        if nodes.len() != 1 || !groups.is_empty() {
+            break;
+        }
+        let parent_id = *parent;
+        let Some(parent_copy) = ids.to_client.get(parent_id) else { break };
+        if state.dom.get(parent_copy).is_none_or(|inst| inst.flags & flags::DESTROYED != 0) {
+            nodes.clear();
+            i += 1;
+            continue;
+        }
+        let n = &nodes[0];
+        if n.parent.is_some()
+            || !n.waits.is_empty()
+            || Some(n.class) == tool_class
+            || n.props.iter().any(|(_, v)| v.as_instance().is_some())
+            || n.attributes.iter().any(|(_, v)| matches!(v, Value::Instance(_)))
+        {
+            break;
+        }
+        let is_part = reflection.class(n.class).flags & crate::reflection::class_flags::BASE_PART != 0;
+        if is_part
+            && ((state.dom.is_home(parent_copy) && parent_copy != workspace)
+                || state.dom.home(parent_copy).is_some_and(|home| home != workspace))
+        {
+            // WorldModel-nested parts need `changed_levels` cost charging in lua::instance::set_parent.
+            break;
+        }
+        let mut node = nodes.swap_remove(0);
+        let copy = core::create(&mut state, reflection, node.class);
+        if let Some(mesh) = node.mesh.take() {
+            crate::meshes_collision::receive(&mut state, copy, mesh);
+        }
+        let has_name = node.props.iter().any(|(name, _)| *name == K::Name as NameId);
+        {
+            let target = state.dom.at_mut(copy);
+            target.props = crate::dom::Props::from(std::mem::take(&mut node.props));
+            if !node.attributes.is_empty() {
+                target.set_attributes(std::mem::take(&mut node.attributes).into());
+            }
+            if !node.tags.is_empty() {
+                target.set_tags(node.tags.clone().into());
+            }
+            if node.json {
+                target.flags |= flags::JSON_MODULE;
+            }
+            if let Some(source) = node.source.take() {
+                target.cold_mut().script = Some(Box::new(source));
+            }
+            target.set_studio_node(node.studio);
+            target.flags |= node.studio_flags;
+        }
+        if has_name {
+            state.dom.refresh_name(reflection, copy);
+        }
+        ids.pair(node.id, copy);
+        for tag in &node.tags {
+            crate::services::tag_added(&mut state, copy, tag);
+        }
+        let _ = core::set_parent(&mut state, reflection, &hooks, copy, Some(parent_copy));
+        i += 1;
+    }
+    i
 }
 
 /// Applies a contiguous run of owned `Msg::Prop` messages from a slice while holding `bridge.ids`, `client.hooks` and `client.state` once
@@ -2946,4 +3098,104 @@ pub(super) fn apply_ref(lua: &Lua, client: &Rc<Engine>, endpoint: &Rc<Endpoint>,
         Msg::Event { .. } | Msg::Invoke { .. } | Msg::Return { .. } | Msg::Track(_) | Msg::Tool { .. } => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Options, RunContext, loopback, mount::ProjectSpec};
+
+    /// Replicating BaseParts directly under a WorldModel in ReplicatedStorage (or Workspace) must
+    /// bail out of `apply_trees_owned_slice` to `lua::instance::set_parent` so `changed_levels`
+    /// cost is charged on the client.
+    #[test]
+    fn basepart_replicated_directly_into_worldmodel_bails_to_set_parent() {
+        let options = Options { mode: "play".into(), run_context: RunContext::Loopback, local_player: true, ..Options::default() };
+        let client = loopback::start(&Engine::new, &options, &ProjectSpec::default(), loopback::Spec::default(), &|_, _| {}).unwrap();
+        loopback::join(&client.lua, &client.engine).unwrap();
+        let (server_lua, server_engine) = client.engine.peer_server().unwrap();
+        let _ = &server_lua;
+
+        let rs_server = crate::services::get_service(&server_engine, server_engine.world().game, "ReplicatedStorage").unwrap();
+        let ws_server = server_engine.world().workspace;
+        let world_model_class = server_engine.reflection.class_id("WorldModel").unwrap();
+        let folder_class = server_engine.reflection.class_id("Folder").unwrap();
+        let part_class = server_engine.reflection.class_id("Part").unwrap();
+
+        let (wm_rs, wm_ws, folder_rs) = {
+            let mut state = server_engine.state.borrow_mut();
+            let wm_rs = core::create_named(&mut state, &server_engine.reflection, world_model_class, "RepWorld");
+            let wm_ws = core::create_named(&mut state, &server_engine.reflection, world_model_class, "WsWorld");
+            let folder_rs = core::create_named(&mut state, &server_engine.reflection, folder_class, "RepFolder");
+            (wm_rs, wm_ws, folder_rs)
+        };
+        crate::lua::instance::set_parent(&server_engine, wm_rs, Some(rs_server)).unwrap();
+        crate::lua::instance::set_parent(&server_engine, wm_ws, Some(ws_server)).unwrap();
+        crate::lua::instance::set_parent(&server_engine, folder_rs, Some(rs_server)).unwrap();
+
+        // Step until containers replicate to client.
+        for _ in 0..4 {
+            client.step(1.0 / 60.0).unwrap();
+        }
+        let endpoint = client.engine.loopback().unwrap();
+        assert!(endpoint.bridge.ids.borrow().to_client.get(wm_rs).is_some(), "WorldModel under ReplicatedStorage replicated");
+        assert!(endpoint.bridge.ids.borrow().to_client.get(wm_ws).is_some(), "WorldModel under Workspace replicated");
+        assert!(endpoint.bridge.ids.borrow().to_client.get(folder_rs).is_some(), "Folder under ReplicatedStorage replicated");
+
+        let make_part_tree = |parent: InstanceId, id: InstanceId| Msg::Tree {
+            parent,
+            nodes: vec![Node {
+                id,
+                class: part_class,
+                parent: None,
+                props: Vec::new(),
+                attributes: Vec::new(),
+                tags: Vec::new(),
+                json: false,
+                source: None,
+                mesh: None,
+                studio: crate::dom::StudioNode::None,
+                studio_flags: 0,
+                waits: Vec::new(),
+            }],
+            groups: Box::default(),
+        };
+
+        // Direct unit check on `apply_trees_owned_slice`: must bail (return 0) for parts directly under WorldModel.
+        let mut msg_rs = [make_part_tree(wm_rs, InstanceId { index: 999_001, generation: 1 })];
+        assert_eq!(apply_trees_owned_slice(&client.engine, &endpoint, &mut msg_rs, 0), 0, "Part directly under ReplicatedStorage.WorldModel must bail");
+        let mut msg_ws = [make_part_tree(wm_ws, InstanceId { index: 999_002, generation: 1 })];
+        assert_eq!(apply_trees_owned_slice(&client.engine, &endpoint, &mut msg_ws, 0), 0, "Part directly under Workspace.WorldModel must bail");
+
+        // End-to-end loopback check: replicating parts directly into ReplicatedStorage.WorldModel charges changed_levels on client.
+        let work_before_folder = client.engine.state.borrow().sched.work_total();
+        for idx in 0..10 {
+            let part = {
+                let mut state = server_engine.state.borrow_mut();
+                core::create_named(&mut state, &server_engine.reflection, part_class, &format!("FolderPart{idx}"))
+            };
+            crate::lua::instance::set_parent(&server_engine, part, Some(folder_rs)).unwrap();
+        }
+        for _ in 0..3 {
+            client.step(1.0 / 60.0).unwrap();
+        }
+        let folder_work = client.engine.state.borrow().sched.work_total() - work_before_folder;
+
+        let work_before_wm = client.engine.state.borrow().sched.work_total();
+        for idx in 0..10 {
+            let part = {
+                let mut state = server_engine.state.borrow_mut();
+                core::create_named(&mut state, &server_engine.reflection, part_class, &format!("WmPart{idx}"))
+            };
+            crate::lua::instance::set_parent(&server_engine, part, Some(wm_rs)).unwrap();
+        }
+        for _ in 0..3 {
+            client.step(1.0 / 60.0).unwrap();
+        }
+        let wm_work = client.engine.state.borrow().sched.work_total() - work_before_wm;
+
+        let wm_rs_client = endpoint.bridge.ids.borrow().to_client.get(wm_rs).unwrap();
+        assert_eq!(client.engine.state.borrow().dom.children_of(wm_rs_client).len(), 10, "all 10 parts replicated into WorldModel");
+        assert!(wm_work > folder_work, "WorldModel-parented parts must charge changed_levels cost (wm={wm_work}, folder={folder_work})");
+    }
 }

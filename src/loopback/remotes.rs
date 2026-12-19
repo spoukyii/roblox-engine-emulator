@@ -228,7 +228,11 @@ fn is_loopback_player(engine: &Engine, player: InstanceId) -> bool {
 
 /// A call's arguments past the first `skip` (`self`, the player) as the network takes them (wire.rs), its tables' copy starting
 /// above the call's frame (`self`, the player, the arguments); what cannot be sent raises
+#[inline]
 fn captured(lua: &Lua, engine: &Engine, args: &Args, skip: usize) -> Result<Box<[Wire]>, Flow> {
+    if args.0.len() <= skip {
+        return Ok(Box::default());
+    }
     wire::capture_iter(lua, engine, args.0.iter().skip(skip), args.0.len()).or_else(bindable::Refused::raise)
 }
 
@@ -285,20 +289,22 @@ fn send_event(engine: &Rc<Engine>, remote: InstanceId, args: Box<[Wire]>, unreli
         endpoint.bridge.send_unreliable(endpoint.side, message);
         return Ok(none());
     }
-    let side = {
-        let ep = engine.loopback.borrow();
-        let Some(ep) = ep.as_ref() else { return Ok(none()) };
-        ep.side
-    };
-    match side {
+    let ep_ref = engine.loopback.borrow();
+    let Some(ep) = ep_ref.as_ref() else { return Ok(none()) };
+    match ep.side {
         Side::Server => {
+            drop(ep_ref);
             if let Some(log) = engine.state.borrow_mut().loopback_log.as_mut() {
                 log.push(super::replicate::Change::Message(Msg::Event { remote, args }, to));
             }
         }
         Side::Client => {
-            if let Some(endpoint) = engine.loopback() {
-                let message = Msg::Event { remote, args };
+            let message = Msg::Event { remote, args };
+            if !ep.has_lazy.get() {
+                ep.bridge.send(Side::Client, message);
+            } else {
+                let endpoint = ep.clone();
+                drop(ep_ref);
                 super::lazy::pair_sent(engine, &endpoint, &message);
                 endpoint.bridge.send(Side::Client, message);
             }
@@ -343,8 +349,12 @@ fn invoke(lua: &Lua, engine: &Rc<Engine>, side: Side, args: Args) -> Ret {
     let client_call = matches!(args.get(1), LuaValue::Boolean(true));
     // (the call's frame as Roblox's: `self` and the arguments, the player among them for InvokeClient; wire.rs)
     let skip = 3;
-    let height = args.0.len().saturating_sub(skip) + if client_call { 1 } else { 2 };
-    let captured = wire::capture_iter(lua, engine, args.0.iter().skip(skip), height).or_else(bindable::Refused::raise)?;
+    let captured = if args.0.len() <= skip {
+        Box::default()
+    } else {
+        let height = args.0.len().saturating_sub(skip) + if client_call { 1 } else { 2 };
+        wire::capture_iter(lua, engine, args.0.iter().skip(skip), height).or_else(bindable::Refused::raise)?
+    };
     let player = if client_call { None } else { is_player(engine, args.get(2)) };
     if !client_call && player.is_none() {
         return raise(if args.get(2).is_nil() { "Argument 1 missing or nil" } else { "Argument 1 is invalid: expected 'Player' instance type" });
@@ -498,8 +508,14 @@ pub fn setting_callback(engine: &Engine, name: NameId) -> Result<(), Flow> {
 pub fn callback_set(lua: &Lua, engine: &Rc<Engine>, remote: InstanceId) -> LuaResult<()> {
     let Some(endpoint) = engine.loopback() else { return Ok(()) };
     let waiting = endpoint.remotes.waiting.borrow_mut().remove(&remote);
-    for (call, args, bridge) in waiting.unwrap_or_default() {
-        run_callback(lua, engine, &endpoint, &bridge, remote, call, &args)?;
+    let Some(waiting) = waiting else { return Ok(()) };
+    for (call, args, bridge) in waiting {
+        let Some(name) = cached_callback(engine, &endpoint) else { break };
+        let callback = match engine.state.borrow().dom.get(remote).and_then(|inst| inst.callback(name)).cloned() {
+            Some(LuaValue::Function(cb)) => cb,
+            _ => break,
+        };
+        run_callback(lua, engine, &endpoint, &bridge, remote, name, callback, call, &args)?;
     }
     Ok(())
 }
@@ -507,29 +523,39 @@ pub fn callback_set(lua: &Lua, engine: &Rc<Engine>, remote: InstanceId) -> LuaRe
 /// An invoke at the receive point, come on `bridge`: its callback runs now on a thread of its own, or once it is set
 pub fn deliver_invoke(lua: &Lua, engine: &Rc<Engine>, endpoint: &Rc<Endpoint>, bridge: &Rc<Bridge>, remote: InstanceId, call: u32, args: Box<[Wire]>) -> LuaResult<()> {
     let Some(remote) = mapper(engine, endpoint, bridge)(remote) else { return Ok(()) };
-    if engine.state.borrow().dom.get(remote).is_none() {
-        return Ok(());
-    }
-    let has_callback = cached_callback(engine, endpoint).is_some_and(|name| matches!(engine.state.borrow().dom.at(remote).callback(name), Some(LuaValue::Function(_))));
-    if !has_callback {
+    let Some(name) = cached_callback(engine, endpoint) else { return Ok(()) };
+    let callback = {
+        let state = engine.state.borrow();
+        let Some(inst) = state.dom.get(remote) else { return Ok(()) };
+        match inst.callback(name) {
+            Some(LuaValue::Function(cb)) => Some(cb.clone()),
+            _ => None,
+        }
+    };
+    let Some(callback) = callback else {
         endpoint.remotes.waiting.borrow_mut().entry(remote).or_default().push((call, args, bridge.clone()));
         return Ok(());
-    }
-    run_callback(lua, engine, endpoint, bridge, remote, call, &args)
+    };
+    run_callback(lua, engine, endpoint, bridge, remote, name, callback, call, &args)
 }
 
 /// [`deliver_invoke`] from a shared `&[Wire]` (clones only if queued awaiting a callback)
 pub(super) fn deliver_invoke_ref(lua: &Lua, engine: &Rc<Engine>, endpoint: &Rc<Endpoint>, bridge: &Rc<Bridge>, remote: InstanceId, call: u32, args: &[Wire]) -> LuaResult<()> {
     let Some(remote) = mapper(engine, endpoint, bridge)(remote) else { return Ok(()) };
-    if engine.state.borrow().dom.get(remote).is_none() {
-        return Ok(());
-    }
-    let has_callback = cached_callback(engine, endpoint).is_some_and(|name| matches!(engine.state.borrow().dom.at(remote).callback(name), Some(LuaValue::Function(_))));
-    if !has_callback {
+    let Some(name) = cached_callback(engine, endpoint) else { return Ok(()) };
+    let callback = {
+        let state = engine.state.borrow();
+        let Some(inst) = state.dom.get(remote) else { return Ok(()) };
+        match inst.callback(name) {
+            Some(LuaValue::Function(cb)) => Some(cb.clone()),
+            _ => None,
+        }
+    };
+    let Some(callback) = callback else {
         endpoint.remotes.waiting.borrow_mut().entry(remote).or_default().push((call, args.to_vec().into_boxed_slice(), bridge.clone()));
         return Ok(());
-    }
-    run_callback(lua, engine, endpoint, bridge, remote, call, args)
+    };
+    run_callback(lua, engine, endpoint, bridge, remote, name, callback, call, args)
 }
 
 fn callback_name(side: Side) -> &'static str {
@@ -539,19 +565,17 @@ fn callback_name(side: Side) -> &'static str {
     }
 }
 
-/// The callback of an invoke that arrived, as a client runs it (lua/bindable.rs run_own, as a resumption of its own: the receive
+/// The callback of an invoke that arrived, as a client runs it (lua/bindable.rs run_own_remote, as a resumption of its own: the receive
 /// point is no script's); its outcome goes back to the caller ([`answered`]) when it ends
-fn run_callback(lua: &Lua, engine: &Rc<Engine>, endpoint: &Rc<Endpoint>, bridge: &Rc<Bridge>, remote: InstanceId, call: u32, args: &[Wire]) -> LuaResult<()> {
-    let Some(name) = cached_callback(engine, endpoint) else { return Ok(()) };
-    let Some(LuaValue::Function(callback)) = engine.state.borrow().dom.at(remote).callback(name).cloned() else { return Ok(()) };
+#[allow(clippy::too_many_arguments)]
+fn run_callback(lua: &Lua, engine: &Rc<Engine>, endpoint: &Rc<Endpoint>, bridge: &Rc<Bridge>, remote: InstanceId, name: NameId, callback: LuaFunction, call: u32, args: &[Wire]) -> LuaResult<()> {
     let map = mapper(engine, endpoint, bridge);
     // (a server's answer goes back to the client that called)
     let caller = bridge.player.get().map(|(server, _)| server);
     let to = if endpoint.side == Side::Server { caller.map_or(To::All, To::Player) } else { To::All };
-    let mut arguments = LuaMultiValue::with_capacity(args.len() + 1);
+    let mut arguments = LuaMultiValue::with_capacity(args.len() + usize::from(endpoint.side == Side::Server));
     if endpoint.side == Side::Server {
-        let player = caller;
-        arguments.push_back(match player {
+        arguments.push_back(match caller {
             Some(player) => instance_value(lua, engine, player)?,
             None => LuaValue::Nil,
         });
@@ -559,15 +583,6 @@ fn run_callback(lua: &Lua, engine: &Rc<Engine>, endpoint: &Rc<Endpoint>, bridge:
     for arg in args {
         arguments.push_back(wire::rebuilt(lua, engine, arg, &map)?);
     }
-    let finished = {
-        let engine = engine.clone();
-        lua.create_function(move |lua, outcome: LuaTable| {
-            let ok: bool = outcome.raw_get(1)?;
-            let count: usize = outcome.raw_get::<Option<usize>>("n")?.unwrap_or(1);
-            let results: LuaMultiValue = (2..=count).map(|index| outcome.raw_get::<LuaValue>(index)).collect::<LuaResult<_>>()?;
-            answered(lua, &engine, call, ok, results, to)
-        })?
-    };
     // (a run that returns after the remote's callback was written over keeps no thread for that function: measured, the callback
     // set back after another one, set from inside its own run, ran on a new thread)
     let current = {
@@ -575,7 +590,19 @@ fn run_callback(lua: &Lua, engine: &Rc<Engine>, endpoint: &Rc<Endpoint>, bridge:
         let callback = callback.clone();
         move || engine.state.borrow().dom.get(remote).and_then(|instance| instance.callback(name)).is_some_and(|value| matches!(value, LuaValue::Function(held) if *held == callback))
     };
-    bindable::run_own(lua, engine, instance_value(lua, engine, remote)?, callback, finished, arguments, false, &current)
+    let outcome = bindable::run_own_remote(lua, engine, instance_value(lua, engine, remote)?, callback, arguments, &current, |lua| {
+        let engine = engine.clone();
+        lua.create_function(move |lua, outcome: LuaTable| {
+            let ok: bool = outcome.raw_get(1)?;
+            let count: usize = outcome.raw_get::<Option<usize>>("n")?.unwrap_or(1);
+            let results: LuaMultiValue = (2..=count).map(|index| outcome.raw_get::<LuaValue>(index)).collect::<LuaResult<_>>()?;
+            answered(lua, &engine, call, ok, results, to)
+        })
+    })?;
+    if let Some((ok, results)) = outcome {
+        answered(lua, engine, call, ok, results, to)?;
+    }
+    Ok(())
 }
 
 /// A callback's outcome goes back to its caller (results as arguments go, an error as its text; a server's to the client `to`)

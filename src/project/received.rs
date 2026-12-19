@@ -34,7 +34,7 @@ use rustc_hash::FxHashMap;
 type Rot = [[f32; 3]; 3];
 
 /// What a property of an instance is, for its load
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Part,
     Joint,
@@ -45,33 +45,109 @@ enum Kind {
 
 /// Every rotation of `dom` that a client would receive, as it receives it ([`received`] for each)
 pub fn as_received(dom: &mut WeakDom) {
-    let database = rbx_reflection_database::get().ok();
+    use rbx_dom_weak::ustr;
+    let mut database: Option<Option<&rbx_reflection::ReflectionDatabase<'_>>> = None;
     // (each class looked up once, by its interned name)
     let mut by_class: FxHashMap<Ustr, Kind> = FxHashMap::default();
     let mut kinds: Vec<(dom::Ref, Kind)> = Vec::new();
     for instance in dom.descendants() {
-        let kind = *by_class.entry(instance.class).or_insert_with(|| kind_of(database, instance.class.as_str()));
+        let kind = *by_class.entry(instance.class).or_insert_with(|| {
+            if let Some(fast) = fast_kind(instance.class.as_str()) {
+                return fast;
+            }
+            let db = *database.get_or_insert_with(|| rbx_reflection_database::get().ok());
+            kind_of(db, instance.class.as_str())
+        });
         if kind != Kind::Other {
             kinds.push((instance.referent(), kind));
         }
     }
-    for (referent, kind) in kinds {
-        let Some(instance) = dom.get_by_ref_mut(referent) else { continue };
-        for (name, value) in instance.properties.iter_mut() {
-            let property = name.as_str();
-            let load = match (kind, property) {
-                (Kind::Part, "CFrame") => Load::Part,
-                (Kind::Part, "PivotOffset") | (Kind::Model, "WorldPivotData") => Load::Kept,
-                (Kind::Joint, "C0" | "C1") | (Kind::Attachment, "CFrame") => Load::Orthonormalized,
-                _ => continue,
-            };
+    if kinds.is_empty() {
+        return;
+    }
+    let key_cframe = ustr("CFrame");
+    let key_pivot_offset = ustr("PivotOffset");
+    let key_world_pivot = ustr("WorldPivotData");
+    let key_c0 = ustr("C0");
+    let key_c1 = ustr("C1");
+    let apply_prop = |instance: &mut rbx_dom_weak::Instance, key: Ustr, load: Load| {
+        if let Some(value) = instance.properties.get_mut(&key) {
             match value {
                 Variant::CFrame(cframe) => *cframe = received_cframe(cframe, load),
                 Variant::OptionalCFrame(Some(cframe)) => *cframe = received_cframe(cframe, load),
                 _ => {}
             }
         }
+    };
+    for (referent, kind) in kinds {
+        let Some(instance) = dom.get_by_ref_mut(referent) else { continue };
+        match kind {
+            Kind::Part => {
+                apply_prop(instance, key_cframe, Load::Part);
+                apply_prop(instance, key_pivot_offset, Load::Kept);
+            }
+            Kind::Model => {
+                apply_prop(instance, key_world_pivot, Load::Kept);
+            }
+            Kind::Joint => {
+                apply_prop(instance, key_c0, Load::Orthonormalized);
+                apply_prop(instance, key_c1, Load::Orthonormalized);
+            }
+            Kind::Attachment => {
+                apply_prop(instance, key_cframe, Load::Orthonormalized);
+            }
+            Kind::Other => {}
+        }
     }
+}
+
+/// Fast-path class classification for common Roblox classes (exact match to [`kind_of`]).
+#[inline]
+fn fast_kind(class: &str) -> Option<Kind> {
+    Some(match class {
+        "Part" | "MeshPart" | "WedgePart" | "CornerWedgePart" | "TrussPart" | "UnionOperation"
+        | "NegateOperation" | "IntersectOperation" | "SpawnLocation" | "Seat" | "VehicleSeat"
+        | "SkateboardPlatform" | "FlagStand" | "Terrain" | "BasePart" => Kind::Part,
+        "Model" | "WorldModel" | "Actor" | "Status" | "Workspace" | "Tool" => Kind::Model,
+        "Attachment" | "Bone" => Kind::Attachment,
+        "Weld" | "Motor6D" | "Motor" | "Snap" | "Glue" | "ManualWeld" | "ManualGlue" | "Rotate"
+        | "RotateP" | "RotateV" | "VelocityMotor" | "JointInstance" => Kind::Joint,
+        "Folder" | "Script" | "LocalScript" | "ModuleScript" | "RemoteEvent" | "RemoteFunction"
+        | "UnreliableRemoteEvent" | "BindableEvent" | "BindableFunction" | "Configuration"
+        | "IntValue" | "NumberValue" | "StringValue" | "BoolValue" | "ObjectValue"
+        | "CFrameValue" | "Vector3Value" | "Color3Value" | "Sound" | "PointLight" | "SpotLight"
+        | "SurfaceLight" | "Decal" | "Texture" | "SpecialMesh" | "BlockMesh" | "CylinderMesh"
+        | "SurfaceGui" | "BillboardGui" | "ScreenGui" | "Frame" | "ScrollingFrame"
+        | "TextLabel" | "TextButton" | "TextBox" | "ImageLabel" | "ImageButton"
+        | "ViewportFrame" | "CanvasGroup" | "UIListLayout" | "UIGridLayout" | "UIPageLayout"
+        | "UICorner" | "UIStroke" | "UIPadding" | "UIScale" | "UIGradient" | "UIAspectRatioConstraint"
+        | "UISizeConstraint" | "WeldConstraint" | "RigidConstraint" | "AlignPosition"
+        | "AlignOrientation" | "LinearVelocity" | "AngularVelocity" | "VectorForce"
+        | "ParticleEmitter" | "Beam" | "Trail" | "Highlight" | "Humanoid" | "Animator"
+        | "Animation" | "AnimationController" | "ProximityPrompt" | "ClickDetector"
+        | "Accessory" | "Shirt" | "Pants" | "BodyColors" | "CharacterMesh"
+        | "Sky" | "Atmosphere" | "BloomEffect" | "ColorCorrectionEffect" | "SunRaysEffect"
+        | "Camera" | "Lighting" | "ReplicatedStorage" | "ServerScriptService"
+        | "ServerStorage" | "StarterGui" | "StarterPack" | "StarterPlayer"
+        | "StarterPlayerScripts" | "StarterCharacterScripts" | "SoundService"
+        | "MaterialService" | "TextChatService" => Kind::Other,
+        _ => return None,
+    })
+}
+
+/// Bit-exact identity orientation check (exact `+1.0` on diagonal and `+0.0` off-diagonal).
+#[inline]
+fn is_identity_bits(o: &dom::Matrix3) -> bool {
+    const ONE: u32 = 1.0f32.to_bits();
+    o.x.x.to_bits() == ONE
+        && o.x.y.to_bits() == 0
+        && o.x.z.to_bits() == 0
+        && o.y.x.to_bits() == 0
+        && o.y.y.to_bits() == ONE
+        && o.y.z.to_bits() == 0
+        && o.z.x.to_bits() == 0
+        && o.z.y.to_bits() == 0
+        && o.z.z.to_bits() == ONE
 }
 
 /// How the server's load stores a rotation
@@ -87,6 +163,9 @@ pub enum Load {
 
 fn received_cframe(cframe: &dom::CFrame, load: Load) -> dom::CFrame {
     let o = &cframe.orientation;
+    if is_identity_bits(o) {
+        return *cframe;
+    }
     // (rbx-dom's Matrix3 holds rows)
     let rows = [[o.x.x, o.x.y, o.x.z], [o.y.x, o.y.y, o.y.z], [o.z.x, o.z.y, o.z.z]];
     let out = received(rows, load);
@@ -204,6 +283,9 @@ pub fn attribute_replicated(rows: Rot) -> Rot {
 /// [`attribute_replicated`])
 pub fn replicated_cframe(cframe: &dom::CFrame, attribute: bool) -> dom::CFrame {
     let o = &cframe.orientation;
+    if is_identity_bits(o) {
+        return *cframe;
+    }
     let rows = [[o.x.x, o.x.y, o.x.z], [o.y.x, o.y.y, o.y.z], [o.z.x, o.z.y, o.z.z]];
     let out = if attribute { attribute_replicated(rows) } else { replicated(rows) };
     let row = |r: [f32; 3]| dom::Vector3::new(r[0], r[1], r[2]);
@@ -400,5 +482,67 @@ mod tests {
         assert_ne!(rows(read(part, "CFrame")), stored, "orthonormalized and sent");
         assert_eq!(read(motor, "C1"), aligned);
         assert_eq!(read(camera, "CFrame"), skewed, "not a received rotation");
+    }
+
+    #[test]
+    fn fast_kind_matches_reflection_database() {
+        let db = rbx_reflection_database::get().expect("reflection database");
+        // Every class in fast_kind must agree with reflection-database `kind_of`.
+        const FAST_CLASSES: &[&str] = &[
+            "Part", "MeshPart", "WedgePart", "CornerWedgePart", "TrussPart", "UnionOperation",
+            "NegateOperation", "IntersectOperation", "SpawnLocation", "Seat", "VehicleSeat",
+            "SkateboardPlatform", "FlagStand", "Terrain", "BasePart",
+            "Model", "WorldModel", "Actor", "Status", "Workspace", "Tool",
+            "Attachment", "Bone",
+            "Weld", "Motor6D", "Motor", "Snap", "Glue", "ManualWeld", "ManualGlue", "Rotate",
+            "RotateP", "RotateV", "VelocityMotor", "JointInstance",
+            "Folder", "Script", "LocalScript", "ModuleScript", "RemoteEvent", "RemoteFunction",
+            "UnreliableRemoteEvent", "BindableEvent", "BindableFunction", "Configuration",
+            "IntValue", "NumberValue", "StringValue", "BoolValue", "ObjectValue",
+            "CFrameValue", "Vector3Value", "Color3Value", "Sound", "PointLight", "SpotLight",
+            "SurfaceLight", "Decal", "Texture", "SpecialMesh", "BlockMesh", "CylinderMesh",
+            "SurfaceGui", "BillboardGui", "ScreenGui", "Frame", "ScrollingFrame",
+            "TextLabel", "TextButton", "TextBox", "ImageLabel", "ImageButton",
+            "ViewportFrame", "CanvasGroup", "UIListLayout", "UIGridLayout", "UIPageLayout",
+            "UICorner", "UIStroke", "UIPadding", "UIScale", "UIGradient", "UIAspectRatioConstraint",
+            "UISizeConstraint", "WeldConstraint", "RigidConstraint", "AlignPosition",
+            "AlignOrientation", "LinearVelocity", "AngularVelocity", "VectorForce",
+            "ParticleEmitter", "Beam", "Trail", "Highlight", "Humanoid", "Animator",
+            "Animation", "AnimationController", "ProximityPrompt", "ClickDetector",
+            "Accessory", "Shirt", "Pants", "BodyColors", "CharacterMesh",
+            "Sky", "Atmosphere", "BloomEffect", "ColorCorrectionEffect", "SunRaysEffect",
+            "Camera", "Lighting", "ReplicatedStorage", "ServerScriptService",
+            "ServerStorage", "StarterGui", "StarterPack", "StarterPlayer",
+            "StarterPlayerScripts", "StarterCharacterScripts", "SoundService",
+            "MaterialService", "TextChatService",
+        ];
+        for &class in FAST_CLASSES {
+            let fast = fast_kind(class).unwrap_or_else(|| panic!("{class} missing from fast_kind"));
+            assert_eq!(fast, kind_of(Some(db), class), "fast_kind mismatch for {class}");
+        }
+        // Also check every class in the reflection database that fast_kind matches.
+        for class in db.classes.keys() {
+            if let Some(fast) = fast_kind(class.as_ref()) {
+                assert_eq!(fast, kind_of(Some(db), class.as_ref()), "fast_kind mismatch for db class {class}");
+            }
+        }
+        assert_eq!(fast_kind("Tool"), Some(Kind::Model));
+
+        // Tool.WorldPivotData must receive replication quantization like Model.WorldPivotData.
+        let stored = rot(&[0.98480225, 0.17364502, 0.0, -0.17364502, 0.98480225, 0.0, 0.0, 0.0, 1.0]);
+        let row = |r: [f32; 3]| dom::Vector3::new(r[0], r[1], r[2]);
+        let skewed = dom::CFrame::new(dom::Vector3::new(1.0, 2.0, 3.0), dom::Matrix3::new(row(stored[0]), row(stored[1]), row(stored[2])));
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let tool = dom.insert(root, InstanceBuilder::new("Tool").with_property("WorldPivotData", Variant::OptionalCFrame(Some(skewed))));
+        as_received(&mut dom);
+        let got = match dom.get_by_ref(tool).unwrap().properties.get(&ustr("WorldPivotData")) {
+            Some(Variant::OptionalCFrame(Some(cf))) => *cf,
+            other => panic!("Tool.WorldPivotData: {other:?}"),
+        };
+        let o = got.orientation;
+        let rows = [[o.x.x, o.x.y, o.x.z], [o.y.x, o.y.y, o.y.z], [o.z.x, o.z.y, o.z.z]];
+        assert_eq!(rows, received(stored, Load::Kept));
+        assert_ne!(rows, stored);
     }
 }

@@ -223,6 +223,10 @@ pub struct CollectionState {
     /// Every instance ever given each tag ([`note_tag`]; freed and untagged ones are skipped when
     /// read): GetTagged looks at these instead of the whole DataModel
     holders: FxHashMap<Str, Vec<InstanceId>>,
+    /// Bumped on every tag addition or removal (invalidates `tagged_cache`)
+    tag_version: u64,
+    /// Cached sorted `GetTagged` results per `(root, tag)`, valid while `(dom.structure_version, tag_version)` match
+    tagged_cache: FxHashMap<(InstanceId, Str), (u64, u64, Vec<InstanceId>)>,
     /// Players leaving: what the leave reads, and the departed characters and Players waiting to be destroyed (players.rs)
     pub(crate) departures: players::Departures,
     /// Tools equipped and their grips (tools.rs)
@@ -253,6 +257,7 @@ impl CollectionState {
 /// Records that `id` was given `tag` (whatever gave it: AddTag, Clone, a model import).
 pub fn note_tag(state: &mut State, id: InstanceId, tag: &Str) {
     state.collection.tagged = true;
+    state.collection.tag_version = state.collection.tag_version.wrapping_add(1);
     match state.collection.holders.get_mut(tag) {
         Some(holders) => holders.push(id),
         None => {
@@ -261,31 +266,98 @@ pub fn note_tag(state: &mut State, id: InstanceId, tag: &Str) {
     }
 }
 
+/// Inline-backed tree-order path for sorting tagged instances without per-instance heap allocations.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum TreePath {
+    Inline { buf: [u32; 8], len: u8 },
+    Heap(Vec<u32>),
+}
+
+impl TreePath {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            TreePath::Inline { buf, len } => &buf[..*len as usize],
+            TreePath::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+/// Computes and caches the sorted descendants of `root` carrying `tag` in `GetDescendants` order.
+fn tagged_below_slice<'a>(state: &'a mut State, root: InstanceId, tag: &Str) -> &'a [InstanceId] {
+    let struct_ver = state.dom.structure_version;
+    let tag_ver = state.collection.tag_version;
+    let key = (root, tag.clone());
+    if let Some((sv, tv, _)) = state.collection.tagged_cache.get(&key)
+        && *sv == struct_ver
+        && *tv == tag_ver
+    {
+        return &state.collection.tagged_cache[&key].2;
+    }
+    let result = compute_tagged_below(state, root, tag);
+    let entry = state.collection.tagged_cache.entry(key).or_insert_with(|| (struct_ver, tag_ver, Vec::new()));
+    entry.0 = struct_ver;
+    entry.1 = tag_ver;
+    entry.2 = result;
+    &entry.2
+}
+
+fn compute_tagged_below(state: &mut State, root: InstanceId, tag: &Str) -> Vec<InstanceId> {
+    let Some(holders) = state.collection.holders.get_mut(tag) else { return Vec::new() };
+    let dom = &state.dom;
+    holders.retain(|&id| dom.get(id).is_some_and(|instance| instance.has_cold() && instance.cold().tags.contains(tag)));
+    if holders.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = FxHashSet::with_capacity_and_hasher(holders.len(), Default::default());
+    let mut found: Vec<(TreePath, InstanceId)> = Vec::with_capacity(holders.len());
+    for &id in holders.iter() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let mut buf = [0u32; 8];
+        let mut len = 0usize;
+        let mut heap: Option<Vec<u32>> = None;
+        let mut node = id;
+        let mut reached_root = true;
+        while node != root {
+            let Some(parent) = dom.at(node).parent else {
+                reached_root = false;
+                break;
+            };
+            let place = dom.sibling_place(node);
+            if let Some(vec) = &mut heap {
+                vec.push(place);
+            } else if len < buf.len() {
+                buf[len] = place;
+                len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(16);
+                vec.extend_from_slice(&buf);
+                vec.push(place);
+                heap = Some(vec);
+            }
+            node = parent;
+        }
+        if !reached_root {
+            continue;
+        }
+        if let Some(mut vec) = heap {
+            vec.reverse();
+            found.push((TreePath::Heap(vec), id));
+        } else if len > 0 {
+            buf[..len].reverse();
+            found.push((TreePath::Inline { buf, len: len as u8 }, id));
+        }
+    }
+    found.sort_unstable_by(|a, b| a.0.as_slice().cmp(b.0.as_slice()).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, id)| id).collect()
+}
+
 /// The descendants of `root` with `tag`, in GetDescendants' order: those of the tag's holders
 /// that are still alive, tagged and below `root`, ordered by their place in the tree.
 pub fn tagged_below(state: &mut State, root: InstanceId, tag: &Str) -> Vec<InstanceId> {
-    let Some(holders) = state.collection.holders.get_mut(tag) else { return Vec::new() };
-    let dom = &state.dom;
-    holders.retain(|&id| dom.get(id).is_some_and(|instance| instance.cold().tags.contains(tag)));
-    let mut seen = rustc_hash::FxHashSet::default();
-    let mut found: Vec<(Vec<u32>, InstanceId)> = holders
-        .iter()
-        .filter(|&&id| seen.insert(id))
-        .filter_map(|&id| {
-            // (the child's place at each level from `root` down, which grows along its parent's children: preorder is their order)
-            let mut path = Vec::new();
-            let mut node = id;
-            while node != root {
-                let parent = dom.at(node).parent?;
-                path.push(dom.sibling_place(node));
-                node = parent;
-            }
-            path.reverse();
-            (!path.is_empty()).then_some((path, id))
-        })
-        .collect();
-    crate::sort::ord(&mut found);
-    found.into_iter().map(|(_, id)| id).collect()
+    tagged_below_slice(state, root, tag).to_vec()
 }
 
 /// The tags whose CollectionService signal for instances entering the DataModel (`entering`: GetInstanceAddedSignal) or leaving
@@ -397,6 +469,7 @@ pub fn tag_added(state: &mut State, id: InstanceId, tag: &Str) {
 
 /// Hooks.TagRemoved: GetInstanceRemovedSignal fires for instances in the DataModel (then TagRemoved, [`tag_event`]).
 pub fn tag_removed(state: &mut State, id: InstanceId, tag: &Str) {
+    state.collection.tag_version = state.collection.tag_version.wrapping_add(1);
     if !in_data_model(state, id) {
         return;
     }
@@ -1792,17 +1865,27 @@ fn install_collection_service(behaviors: &mut Behaviors, reflection: &Reflection
                 let tag = args.string(1).map(|s| Str::new(&s.as_bytes())).unwrap_or_default();
                 // (the waiting bundles that hold the tag import first: the list is the game's, every bundle in place)
                 #[cfg(feature = "bundles")]
-                crate::project::model_assets::import_tagged(engine, Some(&*String::from_utf8_lossy(tag.as_bytes())));
+                if !engine.state.borrow().project.model_assets.idle() {
+                    crate::project::model_assets::import_tagged(engine, Some(&*String::from_utf8_lossy(tag.as_bytes())));
+                }
                 let game = engine.world().game;
-                let tagged = tagged_below(&mut engine.state.borrow_mut(), game, &tag);
+                // Populate the cache if cold or stale, then build the table from the cached slice without cloning.
+                let hit = {
+                    let state = engine.state.borrow();
+                    state.collection.tagged_cache.get(&(game, tag.clone())).is_some_and(|(sv, tv, _)| {
+                        *sv == state.dom.structure_version && *tv == state.collection.tag_version
+                    })
+                };
+                if !hit {
+                    tagged_below_slice(&mut engine.state.borrow_mut(), game, &tag);
+                }
+                let state = engine.state.borrow();
+                let tagged = state.collection.tagged_cache.get(&(game, tag)).map(|(_, _, v)| v.as_slice()).unwrap_or(&[]);
                 // (an instance it lists: cost.rs TAGGED_LISTED)
                 let listed = tagged.len() as f64 * crate::cost::TAGGED_LISTED;
-                engine.state.borrow().sched.charge(listed);
+                state.sched.charge(listed);
                 crate::boundary::add_cost(listed);
-                let table = lua.create_table()?;
-                for id in tagged {
-                    table.raw_push(instance_value(lua, engine, id)?)?;
-                }
+                let table = crate::lua::raw::create_instance_table_with_state(lua, engine, &state, tagged)?;
                 Ok(values([LuaValue::Table(table)]))
             })));
         }

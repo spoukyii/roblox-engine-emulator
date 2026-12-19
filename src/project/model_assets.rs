@@ -329,8 +329,14 @@ impl ModelAssets {
 
     /// No bundle waits here, nor on a loopback client's server for a copy it holds
     #[inline]
-    fn idle(&self) -> bool {
+    pub(crate) fn idle(&self) -> bool {
         self.pending.is_empty() && self.remote.is_empty()
+    }
+
+    /// Whether any manifest aliases are waiting to be created on request
+    #[inline]
+    pub(crate) fn has_aliases(&self) -> bool {
+        !self.aliases.is_empty()
     }
 
     /// Notes which bundles wait (`keys`; none: no more) on a loopback client's server at the instance the client's `id` is a copy of

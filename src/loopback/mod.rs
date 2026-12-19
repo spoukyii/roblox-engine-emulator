@@ -26,7 +26,7 @@ pub mod remotes;
 pub mod replicate;
 pub mod wire;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::{Cell, RefCell}, rc::Rc};
 
 use mlua::prelude::*;
 
@@ -73,6 +73,10 @@ pub struct Endpoint {
     pub lazy: std::cell::RefCell<lazy::Lazy>,
     /// Its connections: a server's, one a client, in roster order (the first is `bridge`); a client's, its own
     pub links: RefCell<Vec<Rc<Bridge>>>,
+    /// True once a second client has been linked to this server (avoids borrowing `links` on lone-client idle frames)
+    pub(crate) several: Cell<bool>,
+    /// True once `lazy.origin` has any entry (avoids borrowing `lazy` on every client FireServer/InvokeServer)
+    pub(crate) has_lazy: Cell<bool>,
     /// A server of several clients: per-instance visibility masks across all clients (replicate.rs [`HiddenTable`])
     hidden: RefCell<replicate::HiddenTable>,
     /// Persistent parent-to-mask view cache across server frames (replicate.rs [`Views`]), allocated on first routed flush
@@ -87,6 +91,8 @@ impl Endpoint {
             remotes: Default::default(),
             lazy: Default::default(),
             links: RefCell::new(vec![bridge.clone()]),
+            several: Cell::new(false),
+            has_lazy: Cell::new(false),
             hidden: Default::default(),
             views: RefCell::new(None),
         }
@@ -299,6 +305,7 @@ pub fn link_other(first: &Rc<Engine>, other: Emulator, latency: u32) -> Result<(
     }
     bridge.bit.set(1u64 << place);
     server_end.links.borrow_mut().push(bridge.clone());
+    server_end.several.set(true);
     let profile = other.engine.options.profile.clone();
     connect(&server_lua, &server, &other.lua, &other.engine, &bridge, &profile)?;
     crate::lua::stubs::add_joined_profile(&server_lua, &server, Rc::new(profile)).map_err(|error| error.to_string())?;
@@ -702,18 +709,30 @@ pub fn step_pair(lua: &Lua, client: &Rc<Engine>, duration: Option<f64>) -> LuaRe
     if link.others.is_empty() {
         bridge.seal(Side::Client);
         // (a frame of the pair lasts as long as the longer side's work)
-        if stepping(bridge) {
+        let active = stepping(bridge);
+        if active {
             crate::scheduler::share_frame(&link.server.engine, client, duration);
         }
         crate::scheduler::step_one(&link.server.lua, &link.server.engine, duration)?;
-        if !replicate::flush_and_seal(&link.server.engine, bridge) {
+        // Idle-frame fast path: check log empty + player_gone in ONE shared borrow of server.state!
+        let (has_log, gone) = {
+            let server_state = link.server.engine.state.borrow();
+            let has_log = server_state.loopback_log.as_ref().is_some_and(|log| !log.is_empty());
+            let gone = active && !bridge.cut.get() && player_gone_in(&server_state, bridge);
+            (has_log, gone)
+        };
+        if has_log {
+            if !replicate::flush_and_seal(&link.server.engine, bridge) {
+                bridge.seal(Side::Server);
+            }
+        } else {
             bridge.seal(Side::Server);
         }
         // (the server took the player out in this frame: the client gets the frame, its own leave in it, then nothing more)
-        if stepping(bridge) && !bridge.cut.get() && player_gone(&link.server.engine, bridge) {
+        if gone {
             cut(&link.server.lua, &link.server.engine, bridge)?;
         }
-        if stepping(bridge) {
+        if active {
             crate::scheduler::step_one(lua, client, duration)?;
             bridge.seal(Side::Client);
         }
@@ -783,10 +802,6 @@ pub fn step_pair(lua: &Lua, client: &Rc<Engine>, duration: Option<f64>) -> LuaRe
 }
 
 /// Whether the server's player of the pair has left Players (one parent compare a frame)
-fn player_gone(server: &Engine, bridge: &Bridge) -> bool {
-    player_gone_in(&server.state.borrow(), bridge)
-}
-
 #[inline]
 fn player_gone_in(state: &crate::State, bridge: &Bridge) -> bool {
     let Some((player, _)) = bridge.player.get() else { return false };
@@ -833,12 +848,13 @@ pub(crate) fn receive(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
             return Ok(());
         }
         let due = endpoint.bridge.take_due(endpoint.side);
-        let links_ref = endpoint.links.borrow();
-        let count = links_ref.len();
         if let Some(due) = due {
+            let count = if endpoint.several.get() { endpoint.links.borrow().len() } else { 1 };
             Some((0, endpoint.clone(), endpoint.bridge.clone(), due, count))
-        } else if count > 1 {
+        } else if endpoint.several.get() {
             // (idle server frame across several clients: scan links[1..] in one borrow, zero Rc clones unless a link has work)
+            let links_ref = endpoint.links.borrow();
+            let count = links_ref.len();
             let mut hit = None;
             for place in 1..count {
                 if let Some(other_due) = links_ref[place].take_due(Side::Server) {
@@ -902,9 +918,21 @@ fn apply_owned_slice(lua: &Lua, engine: &Rc<Engine>, endpoint: &Rc<Endpoint>, br
     let client = endpoint.side == Side::Client;
     let mut i = 0;
     while i < messages.len() {
-        if client && matches!(messages[i], Msg::Prop { .. }) {
-            i = replicate::apply_props_owned_slice(engine, endpoint, messages, i);
-            continue;
+        if client {
+            match &messages[i] {
+                Msg::Prop { .. } => {
+                    i = replicate::apply_props_owned_slice(engine, endpoint, messages, i);
+                    continue;
+                }
+                Msg::Tree { .. } => {
+                    let next = replicate::apply_trees_owned_slice(engine, endpoint, messages, i);
+                    if next > i {
+                        i = next;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
         }
         let message = std::mem::replace(&mut messages[i], EMPTY_MSG);
         i += 1;

@@ -1936,6 +1936,46 @@ pub fn set_attribute(state: &mut State, reflection: &Reflection, id: InstanceId,
     crate::styles::attribute_changed(state, id);
 }
 
+/// [`set_attribute`] taking borrowed name bytes: avoids allocating a `Str` when updating or
+/// removing an existing attribute (or when the write is a no-op). Returns `true` if the attribute
+/// changed.
+pub fn set_attribute_bytes(state: &mut State, reflection: &Reflection, id: InstanceId, name: &[u8], value: Value) -> bool {
+    let instance = state.dom.at_mut(id);
+    if value.references_instance() {
+        instance.flags |= flags::HOLDS_REFS;
+    }
+    let index = if instance.has_cold() {
+        instance.cold().attributes.iter().position(|(n, _)| n.as_bytes() == name)
+    } else {
+        None
+    };
+    let mut stored_name: Option<Str> = None;
+    match (index, value.is_nil()) {
+        (Some(index), _) if instance.cold().attributes.as_slice()[index].1.same(&value) => return false,
+        (None, true) => return false,
+        (Some(index), true) => {
+            instance.cold_mut().attributes.own_mut().remove(index);
+        }
+        (Some(index), false) => instance.cold_mut().attributes.own_mut()[index].1 = value,
+        (None, false) => {
+            let owned = Str::new(name);
+            stored_name = Some(owned.clone());
+            instance.cold_mut().attributes.own_mut().push((owned, value));
+        }
+    }
+    instance.version = instance.version.wrapping_add(1);
+    let _ = reflection;
+    if let Some(signal) = existing_event(state, id, K::AttributeChanged as NameId) {
+        let arg = stored_name.unwrap_or_else(|| Str::new(name));
+        fire_measured(state, signal, vec![Value::String(arg)], SignalKind::Attribute);
+    }
+    if let Some(signal) = state.dom.at(id).cold().signals.as_ref().and_then(|s| s.attribute(name)) {
+        fire_measured(state, signal, Vec::new(), SignalKind::Attribute);
+    }
+    crate::styles::attribute_changed(state, id);
+    true
+}
+
 pub fn add_tag(state: &mut State, id: InstanceId, tag: Str) {
     if state.dom.at(id).cold().tags.contains(&tag) {
         return;
