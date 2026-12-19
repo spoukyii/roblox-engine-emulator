@@ -145,8 +145,9 @@ fn ignore_argument(args: &Args, at: usize) -> Result<Option<InstanceId>, Flow> {
 /// no Instance raises "Unable to cast value to Object" for LIST_CAST_FAILED each entry before it (0.26 us measured here).
 fn touching_entries(engine: &Engine, args: &Args, at: usize) -> Result<Vec<Option<InstanceId>>, Flow> {
     let table = super::objects_arg(args, at)?;
-    let (mut entries, mut listed, mut holes) = (Vec::new(), 0usize, 0usize);
-    for index in 1..=table.raw_len() {
+    let len = table.raw_len();
+    let (mut entries, mut listed, mut holes) = (Vec::with_capacity(len), 0usize, 0usize);
+    for index in 1..=len {
         match table.raw_get::<LuaValue>(index)? {
             LuaValue::Nil => {
                 if holes == 0 {
@@ -425,21 +426,20 @@ fn find_parts_listed(lua: &Lua, engine: &Rc<Engine>, root: InstanceId, args: &Ar
     query::parts_table(lua, engine, found.parts)
 }
 
-/// A listed part's collision test against another (`ball` a sphere, a wedge and a corner wedge their own shapes, anything else
-/// its box): how far they overlap, negative when apart (measured: a block above a wedge's slope, inside its box, does not touch
-/// it; tools/parity/probes/query_wedges.luau).
-fn depth(a: &Solid, b: &Solid) -> f32 {
+/// Whether a listed part overlaps another by strictly more than `overlap` (`ball` a sphere, a wedge and a corner wedge their own
+/// shapes, anything else its box): early-exits on the first separating axis with depth `<= overlap`.
+fn touches(a: &Solid, a_oriented: &query::Oriented, b: &Solid, overlap: f32) -> bool {
     match (a.shape, b.shape) {
-        (Shape::Ball(ra), Shape::Ball(rb)) => ra + rb - frame::translation(&a.frame).distance(frame::translation(&b.frame)),
-        (Shape::Ball(radius), _) if b.hull().is_some() => ball_hull(frame::translation(&a.frame), radius, b),
-        (_, Shape::Ball(radius)) if a.hull().is_some() => ball_hull(frame::translation(&b.frame), radius, a),
-        (Shape::Ball(radius), _) => ball_box(frame::translation(&a.frame), radius, b),
-        (_, Shape::Ball(radius)) => ball_box(frame::translation(&b.frame), radius, a),
-        _ if a.hull().is_some() || b.hull().is_some() => super::convex::depth(&a.polytope(), &b.polytope()),
+        (Shape::Ball(ra), Shape::Ball(rb)) => ra + rb - frame::translation(&a.frame).distance(frame::translation(&b.frame)) > overlap,
+        (Shape::Ball(radius), _) if b.hull().is_some() => ball_hull(frame::translation(&a.frame), radius, b) > overlap,
+        (_, Shape::Ball(radius)) if a.hull().is_some() => ball_hull(frame::translation(&b.frame), radius, a) > overlap,
+        (Shape::Ball(radius), _) => ball_box(frame::translation(&a.frame), radius, b) > overlap,
+        (_, Shape::Ball(radius)) => ball_box(frame::translation(&b.frame), radius, a) > overlap,
+        _ if a.hull().is_some() || b.hull().is_some() => super::convex::depth(&a.polytope(), &b.polytope()) > overlap,
         _ => {
-            let (a, b) = (query::Oriented::of(&a.frame, a.half_extents()), query::Oriented::of(&b.frame, b.half_extents()));
-            let offset = b.center - a.center;
-            query::sat_axes(&a, &b).into_iter().map(|axis| a.radius(axis) + b.radius(axis) - offset.dot(axis).abs()).fold(f32::INFINITY, f32::min)
+            let b = query::Oriented::of(&b.frame, b.half_extents());
+            let offset = b.center - a_oriented.center;
+            query::boxes_overlap_by(a_oriented, &b, offset, overlap)
         }
     }
 }
@@ -506,21 +506,35 @@ fn touching_in(engine: &Rc<Engine>, names: Names, root: InstanceId, world: &mut 
     // 120 and 1,233 us, in a WorldModel 12.2, 110 and 1,080). A WorldModel's index takes the dom's changes in its world when a
     // listed part is first walked (none for an empty list, or one of Terrain and parts with CanCollide off).
     query::take_in_of(engine, root);
-    let listed: FxHashSet<InstanceId> = entries.iter().flatten().copied().collect();
+    let mut listed: FxHashSet<InstanceId> = FxHashSet::with_capacity_and_hasher(entries.len(), Default::default());
+    let mut has_dups = false;
+    for &part in entries.iter().flatten() {
+        if !listed.insert(part) {
+            has_dups = true;
+        }
+    }
     // Each listed part is tested once however often it is listed; a repeat costs what its first test did, as the entry walk was
-    // measured.
+    // measured. Only allocate the memo map when duplicates actually appear in `entries`.
     let mut walks: FxHashMap<InstanceId, Walked> = FxHashMap::default();
     let (mut checked, mut total, mut tested_parts, mut touches) = (0usize, Walked::default(), 0usize, false);
     for &part in entries.iter().flatten() {
         // (Terrain and a part with CanCollide off are not tested)
         let own = {
             let state = engine.state.borrow();
-            let skipped = reflection.class(state.dom.at(part).class).is_a(names.terrain) || state.dom.boolean(part, names.can_collide) == Some(false);
-            (!skipped).then(|| query::solid(&state, engine, part))
+            if let Some(entry) = world.0.and_then(|w| broadphase::indexed_entry(&state, w, part)) {
+                entry.can_collide.then_some(entry.solid)
+            } else {
+                let skipped = reflection.class(state.dom.at(part).class).is_a(names.terrain) || state.dom.boolean(part, names.can_collide) == Some(false);
+                (!skipped).then(|| query::solid(&state, engine, part))
+            }
         };
         let Some(own) = own else { continue };
         checked += 1;
-        let walked = *walks.entry(part).or_insert_with(|| walk(engine, world, &listed, &own, overlap));
+        let walked = if has_dups {
+            *walks.entry(part).or_insert_with(|| walk(engine, world, &listed, &own, overlap))
+        } else {
+            walk(engine, world, &listed, &own, overlap)
+        };
         (total.tested, total.listed, total.off, total.far) = (total.tested + walked.tested, total.listed + walked.listed, total.off + walked.off, total.far + walked.far);
         tested_parts += usize::from(walked.tested > 0);
         if walked.touched {
@@ -553,6 +567,7 @@ fn walk(engine: &Engine, world: &mut World, listed: &FxHashSet<InstanceId>, own:
     if !(lo.is_finite() && hi.is_finite()) {
         return walked;
     }
+    let own_oriented = query::Oriented::of(&own.frame, own.half_extents());
     world.visit(engine, lo, hi, |near| {
         if near.part == own.part {
             return true;
@@ -566,7 +581,7 @@ fn walk(engine: &Engine, world: &mut World, listed: &FxHashSet<InstanceId>, own:
             walked.off += 1;
         } else {
             walked.tested += 1;
-            if depth(own, near.solid) > overlap {
+            if touches(own, &own_oriented, near.solid, overlap) {
                 walked.touched = true;
                 return false;
             }

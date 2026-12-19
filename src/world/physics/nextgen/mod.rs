@@ -127,6 +127,9 @@ struct Eq {
 enum Write { None, Point { pair: u32, point: u8, t1: Vec3, t2: Vec3 }, Row(u32) }
 
 /// The island's Hessian as 6x6 blocks: one per body and one per pair of bodies a row couples.
+/// `diag` blocks are stored column-major (`block[6 * c + r] = D[r, c]`) and `base_off_col` caches
+/// column-major copies of `base_off` so unchanged iterations execute pure column-oriented SIMD with
+/// zero horizontal sums while deviating iterations only clone/update single-layout `off` blocks.
 #[derive(Default)]
 struct Blocks {
     diag: Vec<[f64; 36]>,
@@ -135,17 +138,42 @@ struct Blocks {
     /// built once per step: each Newton step adds only the rows whose weight differs from it.
     base_diag: Vec<[f64; 36]>,
     base_off: Vec<[f64; 36]>,
+    base_off_col: Vec<[f64; 36]>,
+    /// Inverse diagonal of `base_diag`, reused directly when no row deviates from its nominal weight.
+    base_inv_diag: Vec<f64>,
+    /// Whether the active Hessian lives in `diag`/`off` (true) or unchanged in `base_diag`/`base_off` (false).
+    dirty: bool,
     pairs: Vec<(u32, u32)>,
     eq_block: Vec<u32>,
     keys: Vec<(u64, u32)>,
 }
 
 #[inline]
-fn outer(block: &mut [f64; 36], weight: f64, a: &[f64; 6], b: &[f64; 6]) {
+fn outer_col(block: &mut [f64; 36], weight: f64, a: &[f64; 6], b: &[f64; 6]) {
     for r in 0..6 {
         let x = weight * a[r];
         if x == 0.0 { continue; }
-        for c in 0..6 { block[6 * r + c] += x * b[c]; }
+        block[r] += x * b[0];
+        block[6 + r] += x * b[1];
+        block[12 + r] += x * b[2];
+        block[18 + r] += x * b[3];
+        block[24 + r] += x * b[4];
+        block[30 + r] += x * b[5];
+    }
+}
+
+#[inline]
+fn outer_row(block: &mut [f64; 36], weight: f64, a: &[f64; 6], b: &[f64; 6]) {
+    for r in 0..6 {
+        let x = weight * a[r];
+        if x == 0.0 { continue; }
+        let row = &mut block[6 * r..6 * r + 6];
+        row[0] += x * b[0];
+        row[1] += x * b[1];
+        row[2] += x * b[2];
+        row[3] += x * b[3];
+        row[4] += x * b[4];
+        row[5] += x * b[5];
     }
 }
 
@@ -178,11 +206,11 @@ impl Blocks {
     fn add(&mut self, block: u32, x: &Eq, y: &Eq, weight: f64) {
         for side in 0..2 {
             let l = x.local[side];
-            if l != FIXED { outer(&mut self.diag[l as usize], weight, &x.j[side], &y.j[side]); }
+            if l != FIXED { outer_col(&mut self.diag[l as usize], weight, &x.j[side], &y.j[side]); }
         }
         if block != FIXED {
             let (lo, hi) = if x.local[0] < x.local[1] { (0, 1) } else { (1, 0) };
-            outer(&mut self.off[block as usize], weight, &x.j[lo], &y.j[hi]);
+            outer_row(&mut self.off[block as usize], weight, &x.j[lo], &y.j[hi]);
         }
     }
 
@@ -201,12 +229,35 @@ impl Blocks {
         self.assemble_with(local, eqs, n, Self::nominal);
         std::mem::swap(&mut self.diag, &mut self.base_diag);
         std::mem::swap(&mut self.off, &mut self.base_off);
+        self.base_off_col.resize(self.base_off.len(), [0.0; 36]);
+        for (src, dst) in self.base_off.iter().zip(&mut self.base_off_col) {
+            for r in 0..6 {
+                for c in 0..6 {
+                    dst[6 * c + r] = src[6 * r + c];
+                }
+            }
+        }
+        self.base_inv_diag.clear();
+        self.base_inv_diag.reserve(6 * n);
+        for l in 0..n {
+            let block = &self.base_diag[l];
+            for c in 0..6 {
+                let d = block[c * 7];
+                self.base_inv_diag.push(if d > 0.0 { 1.0 / d } else { 0.0 });
+            }
+        }
+        self.dirty = false;
+    }
+
+    #[inline]
+    fn active_diag(&self) -> &[[f64; 36]] {
+        if self.dirty { &self.diag } else { &self.base_diag }
     }
 
     /// The Hessian at the rows' current weights: the nominal one plus each deviating row's difference.
-    fn assemble(&mut self, _local: &Local, eqs: &[Eq], _n: usize) {
-        self.diag.clone_from(&self.base_diag);
-        self.off.clone_from(&self.base_off);
+    /// Avoids cloning `base_diag`/`base_off` completely when every row stays at its nominal weight.
+    fn assemble(&mut self, _local: &Local, eqs: &[Eq], _n: usize) -> bool {
+        let mut deviated = false;
         let mut e = 0;
         while e < eqs.len() {
             let eq = &eqs[e];
@@ -214,6 +265,11 @@ impl Blocks {
             let h = [eq.h[0] - nominal[0], eq.h[1] - nominal[1], eq.h[2] - nominal[2]];
             if eq.kind == Kind::Tangent {
                 if h != [0.0; 3] {
+                    if !deviated {
+                        self.diag.clone_from(&self.base_diag);
+                        self.off.clone_from(&self.base_off);
+                        deviated = true;
+                    }
                     let (a, b) = (&eqs[e], &eqs[e + 1]);
                     let block = self.eq_block[e];
                     if h[0] != 0.0 { self.add(block, a, a, h[0]); }
@@ -223,9 +279,18 @@ impl Blocks {
                 e += 2;
                 continue;
             }
-            if h[0] != 0.0 { self.add(self.eq_block[e], eq, eq, h[0]); }
+            if h[0] != 0.0 {
+                if !deviated {
+                    self.diag.clone_from(&self.base_diag);
+                    self.off.clone_from(&self.base_off);
+                    deviated = true;
+                }
+                self.add(self.eq_block[e], eq, eq, h[0]);
+            }
             e += 1;
         }
+        self.dirty = deviated;
+        deviated
     }
 
     fn assemble_with(&mut self, local: &Local, eqs: &[Eq], n: usize, weight: impl Fn(&Eq) -> [f64; 3]) {
@@ -234,7 +299,7 @@ impl Blocks {
             let mut block = [0.0; 36];
             for c in 0..3 { block[7 * c] = local.m[l]; }
             let i = &local.inertia[l];
-            for r in 0..3 { for c in 0..3 { block[6 * (3 + r) + 3 + c] = i[c * 3 + r]; } }
+            for r in 0..3 { for c in 0..3 { block[6 * (3 + c) + 3 + r] = i[c * 3 + r]; } }
             self.diag.push(block);
         }
         for block in &mut self.off { *block = [0.0; 36]; }
@@ -260,26 +325,234 @@ impl Blocks {
     }
 
     fn product(&self, n: usize, x: &[f64], y: &mut [f64]) {
-        for l in 0..n {
-            let block = &self.diag[l];
-            for r in 0..6 {
-                let mut s = 0.0;
-                for c in 0..6 { s += block[6 * r + c] * x[6 * l + c]; }
-                y[6 * l + r] = s;
+        let m = self.pairs.len();
+        if !self.dirty {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // Safety: AVX2 runtime detection succeeded; slice lengths match `n` and `m`.
+                unsafe {
+                    Self::product_avx2_dual(&self.base_diag[..n], &self.base_off[..m], &self.base_off_col[..m], &self.pairs, &x[..6 * n], &mut y[..6 * n]);
+                }
+                return;
             }
+            Self::product_scalar_dual(&self.base_diag[..n], &self.base_off[..m], &self.base_off_col[..m], &self.pairs, &x[..6 * n], &mut y[..6 * n]);
+            return;
         }
-        for (k, &(lo, hi)) in self.pairs.iter().enumerate() {
-            let block = &self.off[k];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // Safety: AVX2 runtime detection succeeded; slice lengths match `n` and `m`.
+            unsafe {
+                Self::product_avx2_row(&self.diag[..n], &self.off[..m], &self.pairs, &x[..6 * n], &mut y[..6 * n]);
+            }
+            return;
+        }
+        Self::product_scalar_row(&self.diag[..n], &self.off[..m], &self.pairs, &x[..6 * n], &mut y[..6 * n]);
+    }
+
+    fn product_scalar_dual(diag: &[[f64; 36]], off_row: &[[f64; 36]], off_col: &[[f64; 36]], pairs: &[(u32, u32)], x: &[f64], y: &mut [f64]) {
+        for (l, block) in diag.iter().enumerate() {
+            let base = 6 * l;
+            let x0 = x[base];
+            let mut s = [block[0] * x0, block[1] * x0, block[2] * x0, block[3] * x0, block[4] * x0, block[5] * x0];
+            for c in 1..6 {
+                let xc = x[base + c];
+                let col = &block[6 * c..6 * c + 6];
+                s[0] += col[0] * xc;
+                s[1] += col[1] * xc;
+                s[2] += col[2] * xc;
+                s[3] += col[3] * xc;
+                s[4] += col[4] * xc;
+                s[5] += col[5] * xc;
+            }
+            y[base..base + 6].copy_from_slice(&s);
+        }
+        for ((&(lo, hi), row_major), col_major) in pairs.iter().zip(off_row).zip(off_col) {
             let (lo, hi) = (6 * lo as usize, 6 * hi as usize);
-            for r in 0..6 {
-                let mut s = 0.0;
-                for c in 0..6 { s += block[6 * r + c] * x[hi + c]; }
-                y[lo + r] += s;
+            let mut s_lo = [0.0f64; 6];
+            let mut s_hi = [0.0f64; 6];
+            for k in 0..6 {
+                let xh = x[hi + k];
+                let col = &col_major[6 * k..6 * k + 6];
+                s_lo[0] += col[0] * xh;
+                s_lo[1] += col[1] * xh;
+                s_lo[2] += col[2] * xh;
+                s_lo[3] += col[3] * xh;
+                s_lo[4] += col[4] * xh;
+                s_lo[5] += col[5] * xh;
+                let xl = x[lo + k];
+                let row = &row_major[6 * k..6 * k + 6];
+                s_hi[0] += row[0] * xl;
+                s_hi[1] += row[1] * xl;
+                s_hi[2] += row[2] * xl;
+                s_hi[3] += row[3] * xl;
+                s_hi[4] += row[4] * xl;
+                s_hi[5] += row[5] * xl;
             }
             for c in 0..6 {
-                let mut s = 0.0;
-                for r in 0..6 { s += block[6 * r + c] * x[lo + r]; }
-                y[hi + c] += s;
+                y[lo + c] += s_lo[c];
+                y[hi + c] += s_hi[c];
+            }
+        }
+    }
+
+    fn product_scalar_row(diag: &[[f64; 36]], off: &[[f64; 36]], pairs: &[(u32, u32)], x: &[f64], y: &mut [f64]) {
+        for (l, block) in diag.iter().enumerate() {
+            let base = 6 * l;
+            let x0 = x[base];
+            let mut s = [block[0] * x0, block[1] * x0, block[2] * x0, block[3] * x0, block[4] * x0, block[5] * x0];
+            for c in 1..6 {
+                let xc = x[base + c];
+                let col = &block[6 * c..6 * c + 6];
+                s[0] += col[0] * xc;
+                s[1] += col[1] * xc;
+                s[2] += col[2] * xc;
+                s[3] += col[3] * xc;
+                s[4] += col[4] * xc;
+                s[5] += col[5] * xc;
+            }
+            y[base..base + 6].copy_from_slice(&s);
+        }
+        for (&(lo, hi), block) in pairs.iter().zip(off) {
+            let (lo, hi) = (6 * lo as usize, 6 * hi as usize);
+            let x_lo: [f64; 6] = [x[lo], x[lo + 1], x[lo + 2], x[lo + 3], x[lo + 4], x[lo + 5]];
+            let x_hi: [f64; 6] = [x[hi], x[hi + 1], x[hi + 2], x[hi + 3], x[hi + 4], x[hi + 5]];
+            let mut s_lo = [0.0f64; 6];
+            let mut s_hi = [0.0f64; 6];
+            for r in 0..6 {
+                let row = &block[6 * r..6 * r + 6];
+                s_lo[r] = (((((row[0] * x_hi[0]) + row[1] * x_hi[1]) + row[2] * x_hi[2]) + row[3] * x_hi[3]) + row[4] * x_hi[4]) + row[5] * x_hi[5];
+                let xr = x_lo[r];
+                s_hi[0] += row[0] * xr;
+                s_hi[1] += row[1] * xr;
+                s_hi[2] += row[2] * xr;
+                s_hi[3] += row[3] * xr;
+                s_hi[4] += row[4] * xr;
+                s_hi[5] += row[5] * xr;
+            }
+            for c in 0..6 {
+                y[lo + c] += s_lo[c];
+                y[hi + c] += s_hi[c];
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn product_avx2_dual(diag: &[[f64; 36]], off_row: &[[f64; 36]], off_col: &[[f64; 36]], pairs: &[(u32, u32)], x: &[f64], y: &mut [f64]) {
+        use std::arch::x86_64::*;
+        for (l, block) in diag.iter().enumerate() {
+            let base = 6 * l;
+            let xp = unsafe { x.as_ptr().add(base) };
+            let bp = block.as_ptr();
+            let x0 = unsafe { *xp };
+            let mut y03 = unsafe { _mm256_mul_pd(_mm256_loadu_pd(bp), _mm256_set1_pd(x0)) };
+            let mut y45 = unsafe { _mm_mul_pd(_mm_loadu_pd(bp.add(4)), _mm_set1_pd(x0)) };
+            for c in 1..6 {
+                let xc = unsafe { *xp.add(c) };
+                let cp = unsafe { bp.add(6 * c) };
+                y03 = _mm256_add_pd(y03, _mm256_mul_pd(unsafe { _mm256_loadu_pd(cp) }, _mm256_set1_pd(xc)));
+                y45 = _mm_add_pd(y45, _mm_mul_pd(unsafe { _mm_loadu_pd(cp.add(4)) }, _mm_set1_pd(xc)));
+            }
+            unsafe {
+                let yp = y.as_mut_ptr().add(base);
+                _mm256_storeu_pd(yp, y03);
+                _mm_storeu_pd(yp.add(4), y45);
+            }
+        }
+        for ((&(lo, hi), row_major), col_major) in pairs.iter().zip(off_row).zip(off_col) {
+            let (lo, hi) = (6 * lo as usize, 6 * hi as usize);
+            let xlo_p = unsafe { x.as_ptr().add(lo) };
+            let xhi_p = unsafe { x.as_ptr().add(hi) };
+            let rp = row_major.as_ptr();
+            let cp = col_major.as_ptr();
+            let xh0 = unsafe { *xhi_p };
+            let xl0 = unsafe { *xlo_p };
+            let mut slo_03 = unsafe { _mm256_mul_pd(_mm256_loadu_pd(cp), _mm256_set1_pd(xh0)) };
+            let mut slo_45 = unsafe { _mm_mul_pd(_mm_loadu_pd(cp.add(4)), _mm_set1_pd(xh0)) };
+            let mut shi_03 = unsafe { _mm256_mul_pd(_mm256_loadu_pd(rp), _mm256_set1_pd(xl0)) };
+            let mut shi_45 = unsafe { _mm_mul_pd(_mm_loadu_pd(rp.add(4)), _mm_set1_pd(xl0)) };
+            for k in 1..6 {
+                let xh = unsafe { *xhi_p.add(k) };
+                let xl = unsafe { *xlo_p.add(k) };
+                let ck = unsafe { cp.add(6 * k) };
+                let rk = unsafe { rp.add(6 * k) };
+                slo_03 = _mm256_add_pd(slo_03, _mm256_mul_pd(unsafe { _mm256_loadu_pd(ck) }, _mm256_set1_pd(xh)));
+                slo_45 = _mm_add_pd(slo_45, _mm_mul_pd(unsafe { _mm_loadu_pd(ck.add(4)) }, _mm_set1_pd(xh)));
+                shi_03 = _mm256_add_pd(shi_03, _mm256_mul_pd(unsafe { _mm256_loadu_pd(rk) }, _mm256_set1_pd(xl)));
+                shi_45 = _mm_add_pd(shi_45, _mm_mul_pd(unsafe { _mm_loadu_pd(rk.add(4)) }, _mm_set1_pd(xl)));
+            }
+            unsafe {
+                let ylo_p = y.as_mut_ptr().add(lo);
+                _mm256_storeu_pd(ylo_p, _mm256_add_pd(_mm256_loadu_pd(ylo_p), slo_03));
+                _mm_storeu_pd(ylo_p.add(4), _mm_add_pd(_mm_loadu_pd(ylo_p.add(4)), slo_45));
+                let yhi_p = y.as_mut_ptr().add(hi);
+                _mm256_storeu_pd(yhi_p, _mm256_add_pd(_mm256_loadu_pd(yhi_p), shi_03));
+                _mm_storeu_pd(yhi_p.add(4), _mm_add_pd(_mm_loadu_pd(yhi_p.add(4)), shi_45));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn product_avx2_row(diag: &[[f64; 36]], off: &[[f64; 36]], pairs: &[(u32, u32)], x: &[f64], y: &mut [f64]) {
+        use std::arch::x86_64::*;
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn hsum6_exact(p03: __m256d, p45: __m128d) -> f64 {
+            let lo128 = _mm256_castpd256_pd128(p03);
+            let hi128 = _mm256_extractf128_pd::<1>(p03);
+            let p0 = _mm_cvtsd_f64(lo128);
+            let p1 = _mm_cvtsd_f64(_mm_unpackhi_pd(lo128, lo128));
+            let p2 = _mm_cvtsd_f64(hi128);
+            let p3 = _mm_cvtsd_f64(_mm_unpackhi_pd(hi128, hi128));
+            let p4 = _mm_cvtsd_f64(p45);
+            let p5 = _mm_cvtsd_f64(_mm_unpackhi_pd(p45, p45));
+            ((((p0 + p1) + p2) + p3) + p4) + p5
+        }
+        for (l, block) in diag.iter().enumerate() {
+            let base = 6 * l;
+            let xp = unsafe { x.as_ptr().add(base) };
+            let bp = block.as_ptr();
+            let x0 = unsafe { *xp };
+            let mut y03 = unsafe { _mm256_mul_pd(_mm256_loadu_pd(bp), _mm256_set1_pd(x0)) };
+            let mut y45 = unsafe { _mm_mul_pd(_mm_loadu_pd(bp.add(4)), _mm_set1_pd(x0)) };
+            for c in 1..6 {
+                let xc = unsafe { *xp.add(c) };
+                let cp = unsafe { bp.add(6 * c) };
+                y03 = _mm256_add_pd(y03, _mm256_mul_pd(unsafe { _mm256_loadu_pd(cp) }, _mm256_set1_pd(xc)));
+                y45 = _mm_add_pd(y45, _mm_mul_pd(unsafe { _mm_loadu_pd(cp.add(4)) }, _mm_set1_pd(xc)));
+            }
+            unsafe {
+                let yp = y.as_mut_ptr().add(base);
+                _mm256_storeu_pd(yp, y03);
+                _mm_storeu_pd(yp.add(4), y45);
+            }
+        }
+        for (&(lo, hi), block) in pairs.iter().zip(off) {
+            let (lo, hi) = (6 * lo as usize, 6 * hi as usize);
+            let xlo_p = unsafe { x.as_ptr().add(lo) };
+            let xhi_p = unsafe { x.as_ptr().add(hi) };
+            let xhi_03 = unsafe { _mm256_loadu_pd(xhi_p) };
+            let xhi_45 = unsafe { _mm_loadu_pd(xhi_p.add(4)) };
+            let mut shi_03 = _mm256_setzero_pd();
+            let mut shi_45 = _mm_setzero_pd();
+            let bp = block.as_ptr();
+            let ylo_p = unsafe { y.as_mut_ptr().add(lo) };
+            for r in 0..6 {
+                let rp = unsafe { bp.add(6 * r) };
+                let r03 = unsafe { _mm256_loadu_pd(rp) };
+                let r45 = unsafe { _mm_loadu_pd(rp.add(4)) };
+                let p03 = _mm256_mul_pd(r03, xhi_03);
+                let p45 = _mm_mul_pd(r45, xhi_45);
+                unsafe { *ylo_p.add(r) += hsum6_exact(p03, p45); }
+                let xr = unsafe { *xlo_p.add(r) };
+                shi_03 = _mm256_add_pd(shi_03, _mm256_mul_pd(r03, _mm256_set1_pd(xr)));
+                shi_45 = _mm_add_pd(shi_45, _mm_mul_pd(r45, _mm_set1_pd(xr)));
+            }
+            unsafe {
+                let yhi_p = y.as_mut_ptr().add(hi);
+                _mm256_storeu_pd(yhi_p, _mm256_add_pd(_mm256_loadu_pd(yhi_p), shi_03));
+                _mm_storeu_pd(yhi_p.add(4), _mm_add_pd(_mm_loadu_pd(yhi_p.add(4)), shi_45));
             }
         }
     }
@@ -321,6 +594,9 @@ pub(super) struct NextGen {
     sorted_members: Vec<BodyId>,
     counts: Vec<u32>,
     local: Local,
+    pos_weights: Local,
+    pos_rows: Vec<Eq>,
+    pos_out: Vec<[f64; 6]>,
     grad: Vec<f64>,
     delta: Vec<f64>,
     dense: Vec<f64>,
@@ -352,8 +628,10 @@ fn row6(linear: Vec3, angular: Vec3) -> [f64; 6] {
     [linear.x, linear.y, linear.z, angular.x, angular.y, angular.z].map(f64::from)
 }
 
-#[inline]
-fn dot6(a: &[f64; 6], b: &[f64; 6]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+#[inline(always)]
+fn dot6(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+    (((((a[0] * b[0]) + a[1] * b[1]) + a[2] * b[2]) + a[3] * b[3]) + a[4] * b[4]) + a[5] * b[5]
+}
 
 impl NextGen {
     pub fn new() -> Self {
@@ -725,13 +1003,14 @@ impl NextGen {
         let coupled = eqs.iter().any(|eq| eq.local[0] != FIXED && eq.local[1] != FIXED && eq.local[0] != eq.local[1]);
         let solver = match n { _ if !coupled => trace::Solver::BlockDiagonal, 2 => trace::Solver::TwoBody, 3 => trace::Solver::Pcr, _ => trace::Solver::PcrSimd };
         let mut log = self.trace.as_ref().map(|_| trace::Step::new(self.frame, self.world_phase, island, dt, n, eqs, &local.m, iterations, cap));
+        let tracing = log.is_some();
         for iteration in 0..iterations {
             let before = log.as_ref().map(|_| Self::objective(local, eqs, &local.v, dt));
             let stats = log.as_ref().map(|_| Self::kkt(local, eqs, dt));
             // One Newton step per dual iteration, from the previous iterate. A slack unilateral row keeps its penalty in
             // the matrix and only loses its force, so a body leaving a warm contact moves a fraction μ/(μ+K) of the way
             // per iteration (NEXTGEN-MEASURE round 4: a leaving ball's push 3.27·r^28 = 0.797101 measured exactly).
-            let linear_stats = Self::newton(local, eqs, &mut self.grad, &mut self.delta, &mut self.dense, &mut self.diag, &mut self.pcr, &mut self.blocks, n, cap);
+            let linear_stats = Self::newton(local, eqs, &mut self.grad, &mut self.delta, &mut self.dense, &mut self.diag, &mut self.pcr, &mut self.blocks, n, cap, tracing);
             for (v, delta) in local.v.iter_mut().zip(self.delta.chunks_exact(6)) {
                 for (x, d) in v.iter_mut().zip(delta) { *x += d; }
             }
@@ -744,18 +1023,19 @@ impl NextGen {
             }
         }
         // Position stage: one Newton step from no displacement, mass^0.3 weights, the measured stiffness per row.
-        let mut position = vec![[0.0f64; 6]; 0];
+        self.pos_out.clear();
         let any_shift = eqs.iter().any(|eq| eq.shift != 0.0 || eq.positional || (!eq.joint && eq.kind == Kind::Normal));
         if any_shift {
-            position = Self::position_stage(local, eqs, g, dt, &mut self.grad, &mut self.delta, &mut self.dense, &mut self.diag, &mut self.pcr, &mut self.blocks, n, cap);
-            if let Some(log) = log.as_mut() { log.position(local, eqs, &position, dt); }
+            Self::position_stage(local, eqs, g, dt, &mut self.pos_weights, &mut self.pos_rows, &mut self.pos_out,
+                &mut self.grad, &mut self.delta, &mut self.dense, &mut self.diag, &mut self.pcr, &mut self.blocks, n, cap);
+            if let Some(log) = log.as_mut() { log.position(local, eqs, &self.pos_out, dt); }
         }
         // Write back.
         for (l, &id) in local.id.iter().enumerate() {
             let v = local.v[l];
             bodies.velocity.linear[id] = Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32);
             bodies.velocity.spin[id] = Vec3::new(v[3] as f32, v[4] as f32, v[5] as f32);
-            if let Some(dx) = position.get(l) {
+            if let Some(dx) = self.pos_out.get(l) {
                 bodies.correction.linear[id] = Vec3::new((dx[0] / dt) as f32, (dx[1] / dt) as f32, (dx[2] / dt) as f32);
                 bodies.correction.spin[id] = Vec3::new((dx[3] / dt) as f32, (dx[4] / dt) as f32, (dx[5] / dt) as f32);
             }
@@ -773,7 +1053,7 @@ impl NextGen {
                 Write::None => {}
             }
         }
-        if let Some(log) = log && let Some(trace) = &mut self.trace { trace.write(log.finish(local, &position, dt), self.solves); }
+        if let Some(log) = log && let Some(trace) = &mut self.trace { trace.write(log.finish(local, &self.pos_out, dt), self.solves); }
         self.solves += 1;
     }
 
@@ -883,11 +1163,10 @@ impl NextGen {
     /// Returns the linear iterations, the linear residual and the mass-normalised gradient norm.
     #[allow(clippy::too_many_arguments)]
     fn newton(local: &Local, eqs: &mut [Eq], grad: &mut Vec<f64>, delta: &mut Vec<f64>, dense: &mut Vec<f64>, diag: &mut Vec<f64>,
-        pcr: &mut linear::Pcr, blocks: &mut Blocks, n: usize, cap: usize) -> (usize, f64, f64) {
+        pcr: &mut linear::Pcr, blocks: &mut Blocks, n: usize, cap: usize, compute_gradient: bool) -> (usize, f64, f64) {
         Self::evaluate(local, eqs);
         let dof = 6 * n;
-        grad.clear();
-        grad.resize(dof, 0.0);
+        if grad.len() < dof { grad.resize(dof, 0.0); } else { grad.truncate(dof); }
         for l in 0..n {
             let (v, vt) = (&local.v[l], &local.vt[l]);
             for c in 0..3 { grad[6 * l + c] = local.m[l] * (v[c] - vt[c]); }
@@ -903,15 +1182,16 @@ impl NextGen {
                 for c in 0..6 { grad[6 * l + c] -= eq.j[side][c] * eq.p; }
             }
         }
-        let mut gradient = 0.0;
-        for l in 0..n {
-            for c in 0..3 { gradient += (grad[6 * l + c] * local.inv_m[l]).powi(2); }
-            let a = mul3(&local.inv_inertia[l], [grad[6 * l + 3], grad[6 * l + 4], grad[6 * l + 5]]);
-            gradient += a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
-        }
-        let gradient = gradient.sqrt();
-        delta.clear();
-        delta.resize(dof, 0.0);
+        let gradient = if compute_gradient {
+            let mut sum = 0.0;
+            for l in 0..n {
+                for c in 0..3 { sum += (grad[6 * l + c] * local.inv_m[l]).powi(2); }
+                let a = mul3(&local.inv_inertia[l], [grad[6 * l + 3], grad[6 * l + 4], grad[6 * l + 5]]);
+                sum += a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+            }
+            sum.sqrt()
+        } else { 0.0 };
+        if delta.len() < dof { delta.resize(dof, 0.0); }
         let rhs: &mut Vec<f64> = grad;
         for x in rhs.iter_mut() { *x = -*x; }
         if n <= 2 {
@@ -939,35 +1219,47 @@ impl NextGen {
                 if eq.h[0] != 0.0 { Self::add_outer(dense, dof, eq, eq, eq.h[0]); }
                 e += 1;
             }
-            delta.copy_from_slice(rhs);
-            if !linear::cholesky(dense, delta, dof) { delta.fill(0.0); }
+            delta[..dof].copy_from_slice(rhs);
+            if !linear::cholesky(dense, delta, dof) { delta[..dof].fill(0.0); }
             return (0, 0.0, gradient);
         }
         // Block-sparse Hessian: one 6x6 block per body and per coupled pair, assembled once per Newton step, so each PCR
         // iteration costs the island's blocks rather than its rows.
-        blocks.assemble(local, eqs, n);
+        let deviated = blocks.assemble(local, eqs, n);
         if blocks.pairs.is_empty() {
             // No row couples two solved bodies: Roblox switches to its per-body direct solve (Direct_BlockDiagonal)
             // whatever the group's size (NEXTGEN-MEASURE round 4; CORE s33 g2_fast120).
+            let active = blocks.active_diag();
+            dense.resize(36, 0.0);
             for l in 0..n {
-                dense.clear();
-                dense.extend_from_slice(&blocks.diag[l]);
+                let col_block = &active[l];
+                for r in 0..6 {
+                    for c in 0..6 {
+                        dense[6 * r + c] = col_block[6 * c + r];
+                    }
+                }
                 let x = &mut delta[6 * l..6 * l + 6];
                 x.copy_from_slice(&rhs[6 * l..6 * l + 6]);
                 if !linear::cholesky(dense, x, 6) { x.fill(0.0); }
             }
             return (0, 0.0, gradient);
         }
-        diag.clear();
-        diag.resize(dof, 0.0);
-        for l in 0..n {
-            for c in 0..6 {
-                let d = blocks.diag[l][c * 7];
-                diag[6 * l + c] = if d > 0.0 { 1.0 / d } else { 0.0 };
+        let inv_diag: &[f64] = if deviated {
+            diag.clear();
+            diag.reserve(dof);
+            for l in 0..n {
+                let block = &blocks.diag[l];
+                for c in 0..6 {
+                    let d = block[c * 7];
+                    diag.push(if d > 0.0 { 1.0 / d } else { 0.0 });
+                }
             }
-        }
+            diag
+        } else {
+            &blocks.base_inv_diag
+        };
         let stop = linear::Stop { relative: LINEAR_RELATIVE, absolute: LINEAR_ABSOLUTE, cap };
-        let result = pcr.solve(dof, rhs, diag, delta, stop, |x, y| blocks.product(n, x, y));
+        let result = pcr.solve(dof, rhs, inv_diag, delta, stop, |x, y| blocks.product(n, x, y));
         (result.iterations, result.residual, gradient)
     }
 
@@ -1077,10 +1369,11 @@ impl NextGen {
 
     /// The position stage (spec §5.4, §6): `Δx = (W + Σ K·JᵀJ)⁻¹ Σ K·J·shift`, W = m^0.3 per body.
     #[allow(clippy::too_many_arguments)]
-    fn position_stage(local: &Local, eqs: &mut [Eq], g: f64, dt: f64, grad: &mut Vec<f64>, delta: &mut Vec<f64>, dense: &mut Vec<f64>,
-        diag: &mut Vec<f64>, pcr: &mut linear::Pcr, blocks: &mut Blocks, n: usize, cap: usize) -> Vec<[f64; 6]> {
-        // Position weights stand in for the masses: a local copy with W in place of M.
-        let mut weights = Local::default();
+    fn position_stage(local: &Local, eqs: &mut [Eq], g: f64, dt: f64, weights: &mut Local, rows: &mut Vec<Eq>, out: &mut Vec<[f64; 6]>,
+        grad: &mut Vec<f64>, delta: &mut Vec<f64>, dense: &mut Vec<f64>,
+        diag: &mut Vec<f64>, pcr: &mut linear::Pcr, blocks: &mut Blocks, n: usize, cap: usize) {
+        // Position weights stand in for the masses: a reused scratch Local with W in place of M.
+        weights.clear();
         for l in 0..n {
             let m = local.m[l];
             let a = m.powf(POSITION_EXPONENT);
@@ -1094,12 +1387,12 @@ impl NextGen {
             weights.v.push([0.0; 6]);
         }
         // Rows: each position target as a bilateral (joints) or pushing (contacts) row with no multiplier.
-        let mut rows: Vec<Eq> = Vec::new();
+        rows.clear();
         for eq in eqs.iter() {
             // Every contact normal stays in the matrix, inside the 0.05 allowance with a zero target and no force
             // (NEXTGEN-MEASURE round 5: the 5-stack's sink to 8.8e-6 stud with the island's PCR).
             if eq.shift == 0.0 && !eq.positional && (eq.joint || eq.kind != Kind::Normal) { continue; }
-            let w = Self::inverse_mass(&weights, eq);
+            let w = Self::inverse_mass(weights, eq);
             let mut row = *eq;
             row.mu = 0.0;
             row.alpha = 0.0;
@@ -1139,11 +1432,16 @@ impl NextGen {
             e = end;
         }
         if n > 2 {
-            blocks.structure(&rows);
-            blocks.prepare(&weights, &rows, n);
+            blocks.structure(rows);
+            blocks.prepare(weights, rows, n);
         }
-        let _ = Self::newton(&weights, &mut rows, grad, delta, dense, diag, pcr, blocks, n, cap);
-        (0..n).map(|l| std::array::from_fn(|c| delta[6 * l + c] * dt)).collect()
+        let _ = Self::newton(weights, rows, grad, delta, dense, diag, pcr, blocks, n, cap, false);
+        out.clear();
+        out.reserve(n);
+        for l in 0..n {
+            let base = 6 * l;
+            out.push([delta[base] * dt, delta[base + 1] * dt, delta[base + 2] * dt, delta[base + 3] * dt, delta[base + 4] * dt, delta[base + 5] * dt]);
+        }
     }
 
     /// Bring the island's speed band and contact islands to one rate (spec §3): each body near a contact or row takes the

@@ -58,8 +58,26 @@ pub enum Shape {
 #[derive(Clone, Copy, Debug)]
 pub struct Solid {
     pub part: InstanceId,
+    /// True when `frame.matrix3` is exact `Mat3A::IDENTITY` (fits in alignment padding before `Affine3A`: 0 extra bytes).
+    pub identity: bool,
     pub frame: Affine3A,
     pub shape: Shape,
+}
+
+#[inline]
+fn is_identity_rot(frame: &Affine3A) -> bool {
+    let m = frame.matrix3;
+    Vec3::from(m.x_axis) == Vec3::X && Vec3::from(m.y_axis) == Vec3::Y && Vec3::from(m.z_axis) == Vec3::Z
+}
+
+#[inline(always)]
+fn solid_to_local(solid: &Solid, origin: Vec3, direction: Vec3) -> (Vec3, Vec3) {
+    if solid.identity {
+        (origin - frame::translation(&solid.frame), direction)
+    } else {
+        let inverse = solid.frame.inverse();
+        (inverse.transform_point3(origin), inverse.transform_vector3(direction))
+    }
 }
 
 impl Solid {
@@ -164,6 +182,12 @@ impl Filter {
         self.check(state, id, false).0
     }
 
+    /// Whether any instance filter list (FilterDescendantsInstances, ExcludeInstances, IncludeInstances) holds entries.
+    #[inline]
+    fn has_lists(&self) -> bool {
+        !self.instances.is_empty() || !self.exclude_instances.ids.is_empty() || !self.include_instances.ids.is_empty()
+    }
+
     /// [`Filter::admits`]'s answer, and with `costed` what a client spends on deciding it (else 0): for FilterDescendantsInstances,
     /// a walk up from the part for each instance of the list in its order until one is the part or an ancestor of it, every walk
     /// before it to the top of the tree, each step at cost.rs filter_step for the part's depth; for ExcludeInstances and
@@ -173,6 +197,9 @@ impl Filter {
         let (exclude, include) = (&self.exclude_instances.ids, &self.include_instances.ids);
         let lists = !exclude.is_empty() || !include.is_empty();
         let scanning = !self.instances.is_empty();
+        if !scanning && !lists {
+            return (!self.include && !self.include_instances.given, 0.0);
+        }
         // (the first instance of FilterDescendantsInstances, in the list's order, that is the part or an ancestor: its place and
         // how far up it is)
         let mut first: Option<(u32, u32)> = None;
@@ -246,10 +273,9 @@ impl Filter {
 
     /// RaycastParams / OverlapParams (a prelude proxy of the type `kind`; nil for the default params) read into this filter, its
     /// lists' storage kept: a query reading its params allocates nothing.
-    fn read(&mut self, engine: &Engine, world: InstanceId, kind: Params, params: &LuaValue) {
-        let data = params_data(engine, kind, params);
+    fn read(&mut self, engine: &Engine, world: InstanceId, data: Option<&LuaTable>) {
         // (a proxy's stored fields are a plain table: raw reads, without mlua's protected call)
-        let get = |key: &str| match &data {
+        let get = |key: &str| match data {
             Some(data) => data.raw_get::<LuaValue>(key).unwrap_or(LuaValue::Nil),
             None => LuaValue::Nil,
         };
@@ -332,6 +358,7 @@ impl Filter {
 #[derive(Clone, Copy)]
 pub(super) struct ShapeNames {
     pub cframe: NameId,
+    material: Option<NameId>,
     part: Option<ClassId>,
     shape: Option<NameId>,
     wedge_part: Option<ClassId>,
@@ -347,6 +374,7 @@ impl ShapeNames {
     pub(super) fn resolve(reflection: &Reflection) -> Option<Self> {
         Some(ShapeNames {
             cframe: reflection.name_id("CFrame")?,
+            material: reflection.name_id("Material"),
             part: reflection.class_id("Part"),
             shape: reflection.name_id("Shape"),
             wedge_part: reflection.class_id("WedgePart"),
@@ -387,7 +415,8 @@ pub(super) fn solid_with(state: &State, reflection: &Reflection, names: &ShapeNa
         None if names.truss_part.is_some_and(|c| info.is_a(c)) => Shape::Truss(half),
         None => Shape::Box(half),
     };
-    Solid { part, frame, shape }
+    let identity = is_identity_rot(&frame);
+    Solid { part, identity, frame, shape }
 }
 
 /// The shape `part` collides as (unit-scale frame; the size is in the shape).
@@ -401,7 +430,8 @@ pub fn solid(state: &State, engine: &Engine, part: InstanceId) -> Solid {
         Some(Value::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
         _ => Vec3::ONE,
     };
-    Solid { part, frame, shape: shape_of(state, engine, part, size) }
+    let identity = is_identity_rot(&frame);
+    Solid { part, identity, frame, shape: shape_of(state, engine, part, size) }
 }
 
 /// The shape `part` collides as at `size`: a Block part a box, a Ball a sphere of the smallest axis,
@@ -435,6 +465,10 @@ struct QueryCache {
     near: RefCell<Vec<(InstanceId, Entry)>>,
     /// The parts and cells the last ray walk gave ([`walk_ray`])
     rays: RefCell<RayParts>,
+    /// Cached entry fractions (`f32::NAN` uncached, `f32::NEG_INFINITY` miss, finite hit `t`) across cast + charge passes
+    t_cache: RefCell<Vec<f32>>,
+    /// Per-cell status flags (0 unseen, 1 missed, 2 met) reused across `ray_walk` calls without hashing
+    cell_state: RefCell<Vec<u8>>,
     /// Pre-resolved reflection ids for [`solid`]
     shapes: OnceCell<Option<ShapeNames>>,
 }
@@ -448,11 +482,11 @@ fn query_cache(engine: &Engine) -> &QueryCache {
     engine.extension_or_insert_with(QueryCache::default)
 }
 
-/// A query's filter, read from its params into the spare filter's storage; [`keep_filter`] hands it
+/// A query's filter, read from its params table into the spare filter's storage; [`keep_filter`] hands it
 /// back for the next query.
-fn take_filter(engine: &Engine, world: InstanceId, kind: Params, params: &LuaValue) -> Filter {
+fn take_filter(engine: &Engine, world: InstanceId, data: Option<&LuaTable>) -> Filter {
     let mut filter = query_cache(engine).spare.take();
-    filter.read(engine, world, kind, params);
+    filter.read(engine, world, data);
     filter
 }
 
@@ -686,17 +720,27 @@ pub(crate) fn mesh_reach(state: &State, solid: &Solid) -> Option<(Vec3, Vec3)> {
 /// nor one only reaching it at its end). A swept sphere meets a box as the box grown by its radius with rounded edges and corners
 /// ([`sweep_sphere_box`]), a ball or cylinder grown by it.
 pub(crate) fn ray_solid(solid: &Solid, origin: Vec3, direction: Vec3, grow: f32) -> Option<(f32, Vec3)> {
+    ray_solid_until(solid, origin, direction, grow, 1.0)
+}
+
+/// [`ray_solid`] restricted to entry fractions `t <= max_t` (`0.0..=1.0`): rejects solids beyond the active segment end before
+/// inverting the solid's frame.
+#[inline]
+fn ray_solid_until(solid: &Solid, origin: Vec3, direction: Vec3, grow: f32, max_t: f32) -> Option<(f32, Vec3)> {
     // a ray passing beyond the solid's bounding sphere misses it, found before the frame's inverse (most of a map's solids)
     let center = frame::translation(&solid.frame);
-    let reach = solid.half_extents().length() + grow;
+    let reach_sq = if grow == 0.0 {
+        solid.half_extents().length_squared()
+    } else {
+        let reach = solid.half_extents().length() + grow;
+        reach * reach
+    };
     let length_squared = direction.length_squared();
-    let along = if length_squared > 0.0 { ((center - origin).dot(direction) / length_squared).clamp(0.0, 1.0) } else { 0.0 };
-    if (origin + direction * along - center).length_squared() > reach * reach {
+    let along = if length_squared > 0.0 { ((center - origin).dot(direction) / length_squared).clamp(0.0, max_t) } else { 0.0 };
+    if (origin + direction * along - center).length_squared() > reach_sq {
         return None;
     }
-    let inverse = solid.frame.inverse();
-    let o = inverse.transform_point3(origin);
-    let d = inverse.transform_vector3(direction);
+    let (o, d) = solid_to_local(solid, origin, direction);
     match solid.shape {
         Shape::Box(half) | Shape::Truss(half) if grow > 0.0 => sweep_sphere_box(o, d, half, grow),
         Shape::Box(half) => ray_box(o, d, half + Vec3::splat(grow)),
@@ -795,6 +839,29 @@ fn within<T: PartialOrd + From<u8>>(t: T) -> bool {
 pub fn sweep_sphere_box(o: Vec3, d: Vec3, half: Vec3, radius: f32) -> Option<(f32, Vec3)> {
     // (in doubles: a contact found by a quadratic loses digits in floats that a client's does not)
     let (o, d, half, radius) = (o.as_dvec3(), d.as_dvec3(), half.as_dvec3(), f64::from(radius));
+    // Fast f64 slab reject against the outer expanded box (the rounded box is a strict subset of half + radius; computed in f64
+    // with relative slack so large boxes never suffer f32 ULP rounding false-negative misses).
+    let r = radius.abs();
+    let ext = half + glam::DVec3::splat(r) + (half.abs() + glam::DVec3::splat(r)) * 1e-9 + glam::DVec3::splat(1e-6);
+    if ext.is_finite() {
+        let (mut enter, mut exit) = (0.0f64, 1.0f64);
+        for axis in 0..3 {
+            let (origin, dir, e) = (o[axis], d[axis], ext[axis]);
+            if dir == 0.0 {
+                if origin.abs() > e {
+                    return None;
+                }
+                continue;
+            }
+            let (t0, t1) = ((-e - origin) / dir, (e - origin) / dir);
+            let (near, far) = if t0 < t1 { (t0, t1) } else { (t1, t0) };
+            enter = enter.max(near);
+            exit = exit.min(far);
+            if enter > exit + 1e-12 {
+                return None;
+            }
+        }
+    }
     if (o - o.clamp(-half, half)).length_squared() <= radius * radius {
         return None;
     }
@@ -920,8 +987,9 @@ pub fn cast_ray<'a>(near: impl IntoIterator<Item = (InstanceId, &'a Entry)>, see
 
 fn cast_ray_by<'a>(
     near: impl IntoIterator<Item = (InstanceId, &'a Entry)>, sees: impl Fn(InstanceId, &Entry) -> bool,
-    origin: Vec3, direction: Vec3, grow: f32, except: Option<InstanceId>, intersect: impl Fn(&Solid) -> Option<(f32, Vec3)>,
+    origin: Vec3, direction: Vec3, grow: f32, except: Option<InstanceId>, mut intersect: impl FnMut(&Solid) -> Option<(f32, Vec3)>,
 ) -> Option<Hit> {
+    let dir_len = direction.length();
     let mut best: Option<Hit> = None;
     for (part, entry) in near {
         if except == Some(part) {
@@ -930,7 +998,7 @@ fn cast_ray_by<'a>(
         let Some((t, local_normal)) = intersect(&entry.solid) else { continue };
         let hull = entry.solid.hull().is_some();
         // (a client reads a wedge's Distance off the hit's float position: 10.79999 for a hit at z 296.79999 from 286)
-        let distance = if hull && grow == 0.0 { (origin + direction * t - origin).length() } else { direction.length() * t };
+        let distance = if hull && grow == 0.0 { (origin + direction * t - origin).length() } else { dir_len * t };
         if best.is_some_and(|hit| hit.distance <= distance) || !sees(part, entry) {
             continue;
         }
@@ -955,6 +1023,7 @@ pub(super) struct Oriented {
 }
 
 impl Oriented {
+    #[inline]
     pub(super) fn of(frame: &Affine3A, half: Vec3) -> Self {
         Oriented {
             center: frame::translation(frame),
@@ -963,59 +1032,118 @@ impl Oriented {
         }
     }
 
+    #[inline]
     pub(super) fn radius(&self, axis: Vec3) -> f32 {
-        (0..3).map(|i| self.axes[i].dot(axis).abs() * self.half[i]).sum()
+        self.axes[0].dot(axis).abs() * self.half.x
+            + self.axes[1].dot(axis).abs() * self.half.y
+            + self.axes[2].dot(axis).abs() * self.half.z
     }
 }
 
-/// The separating axes of two boxes (their own and the cross products).
-pub(super) fn sat_axes(a: &Oriented, b: &Oriented) -> Vec<Vec3> {
-    let mut axes = Vec::with_capacity(15);
-    axes.extend_from_slice(&a.axes);
-    axes.extend_from_slice(&b.axes);
-    for x in &a.axes {
-        for y in &b.axes {
-            let cross = x.cross(*y);
-            if cross.length_squared() > 1e-10 {
-                axes.push(cross.normalize());
+/// Whether two oriented boxes overlap by strictly more than `overlap` along every separating axis (zero heap allocations,
+/// early-exits on face axes before computing cross products). Uses `!(... > ...)` so NaN offsets/extents return false.
+#[inline]
+pub(super) fn boxes_overlap_by(a: &Oriented, b: &Oriented, offset: Vec3, overlap: f32) -> bool {
+    for axis in a.axes {
+        if !(a.radius(axis) + b.radius(axis) - offset.dot(axis).abs() > overlap) {
+            return false;
+        }
+    }
+    for axis in b.axes {
+        if !(a.radius(axis) + b.radius(axis) - offset.dot(axis).abs() > overlap) {
+            return false;
+        }
+    }
+    for x in a.axes {
+        for y in b.axes {
+            let cross = x.cross(y);
+            let len_sq = cross.length_squared();
+            if len_sq > 1e-10 {
+                let sum = a.radius(cross) + b.radius(cross);
+                let dist = offset.dot(cross).abs();
+                if overlap >= 0.0 && !(sum > dist) {
+                    return false;
+                }
+                if !(sum - dist > overlap * len_sq.sqrt()) {
+                    return false;
+                }
             }
         }
     }
-    axes
+    true
 }
 
-/// Whether two oriented boxes overlap (touching counts).
+/// Whether two oriented boxes overlap (touching counts). Uses `!(... <= ...)` so NaN offsets/extents return false.
+#[inline]
 fn boxes_overlap(a: &Oriented, b: &Oriented) -> bool {
     let offset = b.center - a.center;
-    sat_axes(a, b).into_iter().all(|axis| offset.dot(axis).abs() <= a.radius(axis) + b.radius(axis))
+    // Test the 6 face axes first (rejects >90% of pairs before computing any cross products).
+    for axis in a.axes {
+        if !(offset.dot(axis).abs() <= a.radius(axis) + b.radius(axis)) {
+            return false;
+        }
+    }
+    for axis in b.axes {
+        if !(offset.dot(axis).abs() <= a.radius(axis) + b.radius(axis)) {
+            return false;
+        }
+    }
+    for x in a.axes {
+        for y in b.axes {
+            let cross = x.cross(y);
+            if cross.length_squared() > 1e-10 && !(offset.dot(cross).abs() <= a.radius(cross) + b.radius(cross)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Box `a` moving along `direction` against box `b`: the fraction of the direction at first
 /// contact and the contact normal (from `b` towards `a`); None when it never touches or already
 /// overlaps at the start.
 fn sweep_boxes(a: &Oriented, direction: Vec3, b: &Oriented) -> Option<(f32, Vec3)> {
+    let delta = a.center - b.center;
     let (mut enter, mut exit) = (f32::NEG_INFINITY, f32::INFINITY);
     let mut normal = Vec3::ZERO;
-    for axis in sat_axes(a, b) {
+    #[inline(always)]
+    fn test_axis(a: &Oriented, b: &Oriented, delta: Vec3, direction: Vec3, axis: Vec3, enter: &mut f32, exit: &mut f32, normal: &mut Vec3) -> bool {
         let reach = a.radius(axis) + b.radius(axis);
-        let start = (a.center - b.center).dot(axis);
+        let start = delta.dot(axis);
         let speed = direction.dot(axis);
         if speed.abs() < 1e-12 {
-            if start.abs() > reach {
-                return None;
-            }
-            continue;
+            return start.abs() <= reach;
         }
         let (t0, t1) = ((-reach - start) / speed, (reach - start) / speed);
         let (near, far) = if t0 < t1 { (t0, t1) } else { (t1, t0) };
-        if near > enter {
-            enter = near;
+        if near > *enter {
+            *enter = near;
             // (+ 0: no negative zero in a component, which a client's normal does not hold)
-            normal = if speed > 0.0 { -axis } else { axis } + Vec3::ZERO;
+            *normal = if speed > 0.0 { -axis } else { axis } + Vec3::ZERO;
         }
-        exit = exit.min(far);
-        if enter > exit {
+        *exit = (*exit).min(far);
+        *enter <= *exit && *enter < 1.0 && *exit > 0.0
+    }
+    for axis in a.axes {
+        if !test_axis(a, b, delta, direction, axis, &mut enter, &mut exit, &mut normal) {
             return None;
+        }
+    }
+    for axis in b.axes {
+        if !test_axis(a, b, delta, direction, axis, &mut enter, &mut exit, &mut normal) {
+            return None;
+        }
+    }
+    for x in a.axes {
+        for y in b.axes {
+            let cross = x.cross(y);
+            let len_sq = cross.length_squared();
+            if len_sq > 1e-10 {
+                let axis = cross / len_sq.sqrt();
+                if !test_axis(a, b, delta, direction, axis, &mut enter, &mut exit, &mut normal) {
+                    return None;
+                }
+            }
         }
     }
     within(enter).then_some((enter, normal))
@@ -1068,18 +1196,33 @@ fn box_contact(moving: &Oriented, signed: Vec3, normal: Vec3, other: &Oriented) 
 /// The closest part of `near` that `sees` lets through a box (`frame`, `size`) swept along `direction` touches, `except` aside:
 /// the parts it touches in the order its walk of the grid gave them, the nearest kept, the first of equals.
 pub fn cast_box(near: &[(InstanceId, Entry)], sees: impl Fn(InstanceId, &Entry) -> bool, frame: &Affine3A, size: Vec3, direction: Vec3, except: Option<InstanceId>) -> Option<Hit> {
+    cast_box_cached(near, sees, frame, size, direction, except, None)
+}
+
+fn cast_box_cached(
+    near: &[(InstanceId, Entry)],
+    sees: impl Fn(InstanceId, &Entry) -> bool,
+    frame: &Affine3A,
+    size: Vec3,
+    direction: Vec3,
+    except: Option<InstanceId>,
+    mut t_cache: Option<&mut [f32]>,
+) -> Option<Hit> {
     // (a negative side sweeps as its size: measured, the distance of a cast down with size (1, -2, 1) is a 2-stud box's)
-    let moving = Oriented::of(&unit_frame(frame), (size * 0.5).abs());
-    // (a wedge's or corner wedge's own shape is met by separating axes: world/convex.rs)
-    let shape = convex::Polytope::of_box(&unit_frame(frame), size * 0.5);
+    let unit = unit_frame(frame);
+    let moving = Oriented::of(&unit, (size * 0.5).abs());
+    let dir_len = direction.length();
+    // (a wedge's or corner wedge's own shape is met by separating axes: world/convex.rs; built lazily only if a hull is seen)
+    let mut shape: Option<convex::Polytope> = None;
     let mut best: Option<Hit> = None;
-    for (part, entry) in near {
+    for (idx, (part, entry)) in near.iter().enumerate() {
         if except == Some(*part) {
             continue;
         }
         if entry.solid.hull().is_some() {
+            let shape = shape.get_or_insert_with(|| convex::Polytope::of_box(&unit, size * 0.5));
             let other = entry.solid.polytope();
-            let Some((t, normal)) = convex::sweep(&shape, direction, &other) else { continue };
+            let Some((t, normal)) = convex::sweep(shape, direction, &other) else { continue };
             let distance = (direction.as_dvec3().length() * t) as f32;
             if best.is_some_and(|hit| hit.distance <= distance) || !sees(*part, entry) {
                 continue;
@@ -1089,8 +1232,12 @@ pub fn cast_box(near: &[(InstanceId, Entry)], sees: impl Fn(InstanceId, &Entry) 
             continue;
         }
         let other = Oriented::of(&entry.solid.frame, entry.solid.half_extents());
-        let Some((t, normal)) = sweep_boxes(&moving, direction, &other) else { continue };
-        let distance = direction.length() * t;
+        let hit_t = sweep_boxes(&moving, direction, &other);
+        if let Some(cache) = t_cache.as_deref_mut() {
+            cache[idx] = hit_t.map_or(f32::NEG_INFINITY, |(t, _)| t);
+        }
+        let Some((t, normal)) = hit_t else { continue };
+        let distance = dir_len * t;
         if best.is_some_and(|hit| hit.distance <= distance) || !sees(*part, entry) {
             continue;
         }
@@ -1128,17 +1275,35 @@ fn unit_frame(frame: &Affine3A) -> Affine3A {
     Affine3A::from_mat3_translation(Mat3::from_cols(m.x_axis.normalize_or(Vec3::X), m.y_axis.normalize_or(Vec3::Y), m.z_axis.normalize_or(Vec3::Z)), frame::translation(frame))
 }
 
+/// Precomputed box query geometry hoisted outside per-part loops in `GetPartBoundsInBox`.
+struct BoxQuery {
+    oriented: Oriented,
+    inv_unit: Affine3A,
+}
+
+impl BoxQuery {
+    #[inline]
+    fn new(frame: &Affine3A, size: Vec3) -> Self {
+        let unit = unit_frame(frame);
+        BoxQuery { oriented: Oriented::of(&unit, size * 0.5), inv_unit: unit.inverse() }
+    }
+
+    #[inline]
+    fn overlaps(&self, solid: &Solid) -> bool {
+        match solid.shape {
+            Shape::Ball(radius) => {
+                let local = self.inv_unit.transform_point3(frame::translation(&solid.frame));
+                let closest = local.clamp(-self.oriented.half, self.oriented.half);
+                (local - closest).length() <= radius
+            }
+            _ => boxes_overlap(&Oriented::of(&solid.frame, solid.half_extents()), &self.oriented),
+        }
+    }
+}
+
 /// Whether `solid` overlaps the box (`frame`, `size`).
 pub fn overlaps_box(solid: &Solid, frame: &Affine3A, size: Vec3) -> bool {
-    let query = Oriented::of(&unit_frame(frame), size * 0.5);
-    match solid.shape {
-        Shape::Ball(radius) => {
-            let local = unit_frame(frame).inverse().transform_point3(frame::translation(&solid.frame));
-            let closest = local.clamp(-query.half, query.half);
-            (local - closest).length() <= radius
-        }
-        _ => boxes_overlap(&Oriented::of(&solid.frame, solid.half_extents()), &query),
-    }
+    BoxQuery::new(frame, size).overlaps(solid)
 }
 
 /// Whether `solid` overlaps the sphere (`center`, `radius`).
@@ -1150,8 +1315,20 @@ pub fn overlaps_sphere(solid: &Solid, center: Vec3, radius: f32) -> bool {
 }
 
 pub(crate) fn bounds_overlap_sphere(solid: &Solid, center: Vec3, radius: f32) -> bool {
-    let local = solid.frame.inverse().transform_point3(center);
+    if !(radius >= 0.0) {
+        return false;
+    }
     let half = solid.half_extents();
+    let max_r = radius + half.x + half.y + half.z;
+    let delta = center - frame::translation(&solid.frame);
+    if !(delta.length_squared() <= max_r * max_r) {
+        return false;
+    }
+    let local = if solid.identity {
+        delta
+    } else {
+        solid.frame.inverse().transform_point3(center)
+    };
     (local - local.clamp(-half, half)).length() <= radius
 }
 
@@ -1246,11 +1423,14 @@ fn optional<T>(engine: &Engine, args: &Args, at: usize, kind: &str, cast: impl F
     cast(value).map_or_else(|| raise(format!("Unable to cast {} to {kind}", super::camera::cast_name(engine, value))), |value| Ok(Some(value)))
 }
 
-/// A RaycastParams or OverlapParams argument: nil (the default params), or a params object of that type.
-fn params_argument(engine: &Engine, args: &Args, at: usize, kind: Params) -> Result<LuaValue, Flow> {
+/// A RaycastParams or OverlapParams argument: nil (the default params), or a params object of that type (returns its data table once).
+fn params_argument(engine: &Engine, args: &Args, at: usize, kind: Params) -> Result<Option<LuaTable>, Flow> {
     let value = args.get(at);
-    if value.is_nil() || params_data(engine, kind, value).is_some() {
-        return Ok(value.clone());
+    if value.is_nil() {
+        return Ok(None);
+    }
+    if let Some(data) = params_data(engine, kind, value) {
+        return Ok(Some(data));
     }
     raise(format!("Unable to cast {} to {}", super::camera::cast_name(engine, value), kind.name()))
 }
@@ -1332,7 +1512,12 @@ fn read_instances(value: &LuaValue, ids: &mut Vec<InstanceId>) -> usize {
 }
 
 fn material_of(engine: &Engine, part: InstanceId) -> Option<EnumItemId> {
-    let name = engine.reflection.name_id("Material")?;
+    let name = query_cache(engine)
+        .shapes
+        .get_or_init(|| ShapeNames::resolve(&engine.reflection))
+        .as_ref()
+        .and_then(|s| s.material)
+        .or_else(|| engine.reflection.name_id("Material"))?;
     engine.state.borrow().dom.raw_get(part, name).and_then(Value::as_enum)
 }
 
@@ -1344,13 +1529,13 @@ fn vector_lua(v: Vec3) -> LuaValue {
 /// equality).
 fn result_value(lua: &Lua, engine: &Rc<Engine>, hit: &Hit) -> LuaResult<LuaValue> {
     let make: LuaFunction = engine.prelude().exports.raw_get("RaycastResult")?;
-    let data = lua.create_table()?;
-    data.set("Instance", instance_value(lua, engine, hit.part)?)?;
-    data.set("Position", vector_lua(hit.position))?;
-    data.set("Normal", vector_lua(hit.normal))?;
-    data.set("Distance", hit.distance as f64)?;
+    let data = lua.create_table_with_capacity(0, 5)?;
+    data.raw_set("Instance", instance_value(lua, engine, hit.part)?)?;
+    data.raw_set("Position", vector_lua(hit.position))?;
+    data.raw_set("Normal", vector_lua(hit.normal))?;
+    data.raw_set("Distance", hit.distance as f64)?;
     if let Some(material) = material_of(engine, hit.part) {
-        data.set("Material", enum_item_value(lua, engine, material)?)?;
+        data.raw_set("Material", enum_item_value(lua, engine, material)?)?;
     }
     make.call(data)
 }
@@ -1487,8 +1672,7 @@ pub(crate) const FILTER_STEP: f32 = 4.0;
 /// How many times a Raycast's filter is asked about the part of `entry` ([`FILTER_STEP`]), its path from `origin` along `direction`
 /// up to `until` (0 to 1).
 fn ray_checks(entry: &Entry, origin: Vec3, direction: Vec3, until: f32) -> u32 {
-    let inverse = entry.solid.frame.inverse();
-    let (o, d) = (inverse.transform_point3(origin), inverse.transform_vector3(direction));
+    let (o, d) = solid_to_local(&entry.solid, origin, direction);
     let half = entry.solid.half_extents() + Vec3::splat(FILTER_MARGIN);
     let (mut enter, mut exit) = (0.0f32, until);
     for axis in 0..3 {
@@ -1514,26 +1698,55 @@ fn ray_checks(entry: &Entry, origin: Vec3, direction: Vec3, until: f32) -> u32 {
 /// (a part close behind the hit, or close beside the path; anywhere on a miss): those are checked without being met. `checks`
 /// says how often the filter is asked about a part, the path ending where its argument says ([`ray_checks`] for a ray, once for a
 /// shape's: not measured).
-fn cast_counts<'a>(state: &State, near: impl IntoIterator<Item = (InstanceId, &'a Entry)>, filter: &Filter, hit: Option<f32>, length: f32, enter: impl Fn(&Entry, f32) -> Option<f32>, checks: impl Fn(&Entry, f32) -> u32) -> (usize, usize, f64) {
+fn cast_counts<'a>(
+    state: &State,
+    near: impl IntoIterator<Item = (InstanceId, &'a Entry)>,
+    t_cache: &[f32],
+    filter: &Filter,
+    hit: Option<f32>,
+    length: f32,
+    enter: impl Fn(&Entry, f32) -> Option<f32>,
+    checks: impl Fn(&Entry, f32) -> u32,
+) -> (usize, usize, f64) {
     let (mut met, mut admitted, mut walks) = (0usize, 0usize, 0.0);
     let before = |t: f32| hit.is_none_or(|distance| length * t <= distance);
-    for (part, entry) in near {
+    let has_lists = filter.has_lists();
+    let until = hit.map_or(1.0, |distance| if length > 0.0 { distance / length } else { 0.0 });
+    for (idx, (part, entry)) in near.into_iter().enumerate() {
         // (the parts a query with no filter sees: CanQuery and CanCollide off left out)
         if !entry.can_query {
             continue;
         }
         // (the hit's own distance is reckoned the same way: the hit and the parts tied with it are met)
-        let meets = enter(entry, 0.0).is_some_and(before);
-        if !meets && !enter(entry, FILTER_MARGIN).is_some_and(before) {
+        let cached = t_cache.get(idx).copied().unwrap_or(f32::NAN);
+        let t0 = if cached.is_nan() {
+            enter(entry, 0.0)
+        } else if cached == f32::NEG_INFINITY {
+            None
+        } else {
+            Some(cached)
+        };
+        let meets = t0.is_some_and(before);
+        if !meets {
+            if !has_lists {
+                continue;
+            }
+            let collides = (!filter.respect_can_collide || entry.can_collide) && filter.groups_pass(state, part);
+            if !collides || !enter(entry, FILTER_MARGIN).is_some_and(before) {
+                continue;
+            }
+            let (_, walk) = filter.check(state, part, true);
+            if walk > 0.0 {
+                walks += walk * f64::from(checks(entry, until));
+            }
             continue;
         }
         let collides = (!filter.respect_can_collide || entry.can_collide) && filter.groups_pass(state, part);
         // (a client's cast asks its filter of each part it meets or comes that close to, at what a client spends on it: Filter::check)
         let (admits, walk) = if collides { filter.check(state, part, true) } else { (false, 0.0) };
         // (a part along the path is asked about again every few studs: `checks`, given where the path stops)
-        walks += if walk > 0.0 { walk * f64::from(checks(entry, hit.map_or(1.0, |distance| if length > 0.0 { distance / length } else { 0.0 }))) } else { 0.0 };
-        if !meets {
-            continue;
+        if walk > 0.0 {
+            walks += walk * f64::from(checks(entry, until));
         }
         met += 1;
         if hit.is_some() && admits {
@@ -1550,13 +1763,27 @@ fn cast_counts<'a>(state: &State, near: impl IntoIterator<Item = (InstanceId, &'
 /// hit and by [`cast_counts`] for what its path (along `direction`, `enter` the shape's entry test) meets. It takes in
 /// `world`'s parts ([`take_in_of`]); a WorldModel outside the DataModel has none.
 #[allow(clippy::too_many_arguments)]
-fn cast_and_count(engine: &Engine, world: InstanceId, filter: &Filter, direction: Vec3, enter: impl Fn(&Entry, f32) -> Option<f32>, swept: Option<(Vec3, Vec3)>, cast: impl FnOnce(&State, &[(InstanceId, Entry)]) -> Option<Hit>) -> (Option<Hit>, (usize, usize)) {
+fn cast_and_count(
+    engine: &Engine,
+    world: InstanceId,
+    filter: &Filter,
+    direction: Vec3,
+    enter: impl Fn(&Entry, f32) -> Option<f32>,
+    swept: Option<(Vec3, Vec3)>,
+    cast: impl FnOnce(&State, &[(InstanceId, Entry)], &mut [f32]) -> Option<Hit>,
+) -> (Option<Hit>, (usize, usize)) {
     let Some(index) = take_in_of(engine, world) else { return (None, (0, 0)) };
     let then = |near: &[(InstanceId, Entry)]| {
+        let cache = query_cache(engine);
+        let mut t_cache = cache.t_cache.take();
+        t_cache.clear();
+        t_cache.resize(near.len(), f32::NAN);
         let state = engine.state.borrow();
-        let hit = cast(&state, near);
-        let (met, admitted, walks) = cast_counts(&state, near.iter().map(|(part, entry)| (*part, entry)), filter, hit.map(|hit| hit.distance), direction.length(), &enter, |_, _| 1);
+        let hit = cast(&state, near, &mut t_cache);
+        let (met, admitted, walks) = cast_counts(&state, near.iter().map(|(part, entry)| (*part, entry)), &t_cache, filter, hit.map(|hit| hit.distance), direction.length(), &enter, |_, _| 1);
         drop(state);
+        t_cache.clear();
+        *cache.t_cache.borrow_mut() = t_cache;
         charge_query(engine, walks);
         (hit, (met, admitted))
     };
@@ -1574,22 +1801,46 @@ fn cast_and_count(engine: &Engine, world: InstanceId, filter: &Filter, direction
 fn raycast(engine: &Engine, world: InstanceId, filter: &Filter, origin: Vec3, direction: Vec3) -> Option<Hit> {
     let index = take_in_of(engine, world)?;
     let reach = cut(direction);
+    let reach_len = reach.length();
     let (hit, counts, walk) = walk_ray(engine, index, origin, reach, |near, passed| {
+        let cache = query_cache(engine);
+        let mut t_cache = cache.t_cache.take();
+        t_cache.clear();
+        t_cache.reserve(near.len());
+        let mut cell_state = cache.cell_state.take();
         let state = engine.state.borrow();
         let parts = || near.iter().map(|(part, entry, _)| (*part, entry));
-        let intersect = |solid: &Solid| {
-            if state.mesh_collision.is_some() {
+        let has_mesh = state.mesh_collision.is_some();
+        let hit = cast_ray_by(parts(), |part, entry| filter.sees(&state, part, entry), origin, reach, 0.0, None, |solid| {
+            let res = if has_mesh {
                 crate::meshes_collision::ray::intersect(&state, solid, origin, reach)
             } else {
                 ray_solid(solid, origin, reach, 0.0)
+            };
+            t_cache.push(res.map_or(f32::NEG_INFINITY, |(t, _)| t));
+            res
+        });
+        let until = hit.map_or(1.0, |hit| if reach_len > 0.0 { (hit.distance / reach_len).clamp(0.0, 1.0) } else { 0.0 });
+        let enter = |entry: &Entry, grow: f32| {
+            if grow == 0.0 {
+                if has_mesh {
+                    crate::meshes_collision::ray::intersect(&state, &entry.solid, origin, reach)
+                } else {
+                    ray_solid(&entry.solid, origin, reach, 0.0)
+                }
+            } else {
+                ray_solid_until(&entry.solid, origin, reach, grow, until)
             }
+            .map(|(t, _)| t)
         };
-        let hit = cast_ray_by(parts(), |part, entry| filter.sees(&state, part, entry), origin, reach, 0.0, None, intersect);
-        let enter = |entry: &Entry, grow| {
-            if grow == 0.0 { intersect(&entry.solid) } else { ray_solid(&entry.solid, origin, reach, grow) }.map(|(t, _)| t)
-        };
-        let (met, admitted, walks) = cast_counts(&state, parts(), filter, hit.map(|hit| hit.distance), reach.length(), enter, |entry, until| ray_checks(entry, origin, reach, until));
-        (hit, (met, admitted, walks), ray_walk(near, passed, hit, reach, intersect))
+        let (met, admitted, walks) = cast_counts(&state, parts(), &t_cache, filter, hit.map(|hit| hit.distance), reach_len, enter, |entry, until| ray_checks(entry, origin, reach, until));
+        let walk = ray_walk_cached(near, passed, &t_cache, &mut cell_state, hit, reach_len);
+        drop(state);
+        t_cache.clear();
+        *cache.t_cache.borrow_mut() = t_cache;
+        cell_state.clear();
+        *cache.cell_state.borrow_mut() = cell_state;
+        (hit, (met, admitted, walks), walk)
     });
     charge_query(engine, counts.2);
     charge_cast(engine, (counts.0, counts.1), crate::cost::RAY_MET, crate::cost::RAY_CROSSED, 0);
@@ -1607,25 +1858,30 @@ pub(crate) struct RayWalk {
     pub missed: usize,
 }
 
-/// [`RayWalk`] for a ray walk's parts and cells ([`walk_ray`]) and its hit: a part counts when the ray enters the cell that first
-/// holds it before the hit
-fn ray_walk(near: &[(InstanceId, Entry, u32)], passed: &[Passed], hit: Option<Hit>, direction: Vec3, intersect: impl Fn(&Solid) -> Option<(f32, Vec3)>) -> RayWalk {
-    let length = direction.length();
+/// [`RayWalk`] for a ray walk's parts and cells ([`walk_ray`]) using cached `t_cache` fractions and a flat `cell_state` byte slice
+/// (0 = unseen, 1 = missed only, 2 = met): zero duplicate ray tests and zero hash-set allocations.
+fn ray_walk_cached(near: &[(InstanceId, Entry, u32)], passed: &[Passed], t_cache: &[f32], cell_state: &mut Vec<u8>, hit: Option<Hit>, length: f32) -> RayWalk {
     let reach = hit.map_or(1.0, |hit| if length > 0.0 { f64::from(hit.distance / length) } else { 0.0 });
-    let before = |cell: u32| passed.get(cell as usize).is_some_and(|cell| cell.enter <= reach);
-    let (mut missed, mut met_cells, mut missed_cells) = (0usize, rustc_hash::FxHashSet::default(), rustc_hash::FxHashSet::default());
-    for (_, entry, cell) in near {
-        if !before(*cell) {
+    cell_state.clear();
+    cell_state.resize(passed.len(), 0);
+    let mut missed = 0usize;
+    for (idx, &(_, _, cell)) in near.iter().enumerate() {
+        let cell_idx = cell as usize;
+        let Some(p) = passed.get(cell_idx) else { continue };
+        if p.enter > reach {
             continue;
         }
-        if intersect(&entry.solid).is_some_and(|(t, _)| f64::from(t) <= reach) {
-            met_cells.insert(*cell);
+        let t = t_cache[idx];
+        if t.is_finite() && f64::from(t) <= reach {
+            cell_state[cell_idx] = 2;
         } else {
             missed += 1;
-            missed_cells.insert(*cell);
+            if cell_state[cell_idx] == 0 {
+                cell_state[cell_idx] = 1;
+            }
         }
     }
-    let cells = missed_cells.difference(&met_cells).count();
+    let cells = cell_state.iter().filter(|&&s| s == 1).count();
     RayWalk { length: hit.map_or(length, |hit| hit.distance), cells, missed }
 }
 
@@ -1757,7 +2013,7 @@ pub fn install(engine: &Rc<Engine>) {
         let params = params_argument(engine, args, 3, Params::Raycast)?;
         let direction = vector3(engine, args, 2)?;
         let origin = vector3(engine, args, 1)?;
-        let filter = take_filter(engine, world, Params::Raycast, &params);
+        let filter = take_filter(engine, world, params.as_ref());
         if !finite_path(origin, direction) {
             return missed(lua, engine, world, filter);
         }
@@ -1782,14 +2038,22 @@ pub fn install(engine: &Rc<Engine>) {
         if !center.is_finite() {
             return raise("Invalid position. Must contain finite values.");
         }
-        let filter = take_filter(engine, world, Params::Raycast, &params);
+        let filter = take_filter(engine, world, params.as_ref());
         if !finite_path(center, direction) {
             return missed(lua, engine, world, filter);
         }
         let grow = radius;
         let swept = (center.min(center + direction) - Vec3::splat(grow), center.max(center + direction) + Vec3::splat(grow));
         let enter = |entry: &Entry, extra: f32| ray_solid(&entry.solid, center, direction, grow + extra).map(|(t, _)| t);
-        let (hit, counts) = cast_and_count(engine, world, &filter, direction, enter, Some(swept), |state, near| cast_ray(near.iter().map(|(part, entry)| (*part, entry)), |part, entry| filter.sees(state, part, entry), center, direction, grow, None));
+        let (hit, counts) = cast_and_count(engine, world, &filter, direction, enter, Some(swept), |state, near, t_cache| {
+            let mut idx = 0usize;
+            cast_ray_by(near.iter().map(|(part, entry)| (*part, entry)), |part, entry| filter.sees(state, part, entry), center, direction, grow, None, |solid| {
+                let res = ray_solid(solid, center, direction, grow);
+                t_cache[idx] = res.map_or(f32::NEG_INFINITY, |(t, _)| t);
+                idx += 1;
+                res
+            })
+        });
         charge_cast(engine, counts, crate::cost::SPHERE_MET, crate::cost::SPHERE_CROSSED, 0);
         keep_filter(engine, filter);
         hit_values(lua, engine, hit)
@@ -1803,7 +2067,7 @@ pub fn install(engine: &Rc<Engine>) {
         shapecast_size(size)?;
         shapecast_direction(direction)?;
         shapecast_frame(&frame)?;
-        let filter = take_filter(engine, world, Params::Raycast, &params);
+        let filter = take_filter(engine, world, params.as_ref());
         // (a negative side past the largest finds nothing, where a positive one raises: measured, size (-600, 1, 1) found nothing and
         // sides of -1 to -20 hit; the bound is taken to be the positive one's, inferred)
         if !finite_path(frame::translation(&frame), direction) || size.min_element() < -SHAPECAST_SIDE {
@@ -1815,7 +2079,9 @@ pub fn install(engine: &Rc<Engine>) {
         let swept = box_extent(&frame, size).map(|extent| (center.min(center + direction) - extent, center.max(center + direction) + extent));
         let moving = Oriented::of(&unit_frame(&frame), (size * 0.5).abs());
         let enter = |entry: &Entry, extra: f32| sweep_boxes(&moving, direction, &Oriented::of(&entry.solid.frame, entry.solid.half_extents() + Vec3::splat(extra))).map(|(t, _)| t);
-        let (hit, counts) = cast_and_count(engine, world, &filter, direction, enter, swept, |state, near| cast_box(near, |part, entry| filter.sees(state, part, entry), &frame, size, direction, None));
+        let (hit, counts) = cast_and_count(engine, world, &filter, direction, enter, swept, |state, near, t_cache| {
+            cast_box_cached(near, |part, entry| filter.sees(state, part, entry), &frame, size, direction, None, Some(t_cache))
+        });
         charge_cast(engine, counts, crate::cost::BLOCK_MET, crate::cost::BLOCK_CROSSED, 0);
         keep_filter(engine, filter);
         hit_values(lua, engine, hit)
@@ -1850,7 +2116,7 @@ pub fn install(engine: &Rc<Engine>) {
         shapecast_size(size)?;
         shapecast_direction(direction)?;
         shapecast_frame(&frame)?;
-        let filter = take_filter(engine, world, Params::Raycast, &params);
+        let filter = take_filter(engine, world, params.as_ref());
         if !finite_path(frame::translation(&frame), direction) {
             return missed(lua, engine, world, filter);
         }
@@ -1876,10 +2142,24 @@ pub fn install(engine: &Rc<Engine>) {
             Shape::Ball(radius) => ray_solid(&entry.solid, center, direction, radius + extra).map(|(t, _)| t),
             _ => sweep_boxes(&moving, direction, &Oriented::of(&entry.solid.frame, entry.solid.half_extents() + Vec3::splat(extra))).map(|(t, _)| t),
         };
-        let (hit, counts) = cast_and_count(engine, world, &filter, direction, enter, swept, |state, near| match cast.shape {
-            Shape::Ball(radius) => cast_ray(near.iter().map(|(part, entry)| (*part, entry)), |part, entry| filter.sees(state, part, entry), center, direction, radius, Some(part)),
+        let (hit, counts) = cast_and_count(engine, world, &filter, direction, enter, swept, |state, near, t_cache| match cast.shape {
+            Shape::Ball(radius) => {
+                let mut idx = 0usize;
+                cast_ray_by(near.iter().map(|(part, entry)| (*part, entry)), |part, entry| filter.sees(state, part, entry), center, direction, radius, Some(part), |solid| {
+                    // Advance past skipped `except` slot(s) via exact index match.
+                    while idx < near.len() && near[idx].0 == part {
+                        idx += 1;
+                    }
+                    let res = ray_solid(solid, center, direction, radius);
+                    if idx < t_cache.len() {
+                        t_cache[idx] = res.map_or(f32::NEG_INFINITY, |(t, _)| t);
+                    }
+                    idx += 1;
+                    res
+                })
+            }
             Shape::Wedge(_) | Shape::CornerWedge(_) => cast_polytope(near, |part, entry| filter.sees(state, part, entry), &cast.polytope(), direction, Some(part)),
-            _ => cast_box(near, |part, entry| filter.sees(state, part, entry), &cast.frame, cast.half_extents() * 2.0, direction, Some(part)),
+            _ => cast_box_cached(near, |part, entry| filter.sees(state, part, entry), &cast.frame, cast.half_extents() * 2.0, direction, Some(part), Some(t_cache)),
         });
         let first = if matches!(cast.shape, Shape::Ball(_)) { crate::cost::SPHERE_MET } else { crate::cost::BLOCK_MET };
         charge_query(engine, crate::cost::SHAPECAST_CALL);
@@ -1892,7 +2172,7 @@ pub fn install(engine: &Rc<Engine>) {
         let frame = frame_argument(engine, args, 1)?;
         let size = vector3(engine, args, 2)?;
         let params = params_argument(engine, args, 3, Params::Overlap)?;
-        let filter = take_filter(engine, world, Params::Overlap, &params);
+        let filter = take_filter(engine, world, params.as_ref());
         // (a frame that is not finite finds nothing, rotation or position: measured; it and a side that is not finite cost a
         // client what it spends on them, cost.rs QUERY_NOT_FINITE, QUERY_SIDE_NOT_FINITE)
         if !finite_frame(&frame) {
@@ -1906,7 +2186,8 @@ pub fn install(engine: &Rc<Engine>) {
         let extent = box_extent(&frame, size);
         // (a box reaching the clamp on an axis reaches everywhere: each part it lists costs a client more, cost.rs QUERY_WIDE_PART)
         let wide = extent.is_none_or(|extent| extent.cmpge(Vec3::splat(CLAMP)).any());
-        let parts = overlapping(engine, world, filter, frame::translation(&frame), extent, true, |s| overlaps_box(s, &frame, size));
+        let box_query = BoxQuery::new(&frame, size);
+        let parts = overlapping(engine, world, filter, frame::translation(&frame), extent, true, |s| box_query.overlaps(s));
         charge_query(engine, parts.len() as f64 * (crate::cost::QUERY_BOX_PART + if wide { crate::cost::QUERY_WIDE_PART } else { 0.0 }));
         parts_table(lua, engine, parts)
     })));
@@ -1914,7 +2195,7 @@ pub fn install(engine: &Rc<Engine>) {
         let center = vector3(engine, args, 1)?;
         let radius = f64::from(super::camera::float_argument(lua, engine, args, 2)?);
         let params = params_argument(engine, args, 3, Params::Overlap)?;
-        let filter = take_filter(engine, world, Params::Overlap, &params);
+        let filter = take_filter(engine, world, params.as_ref());
         // (a NaN radius or a position that is not finite finds nothing: measured, at what a client spends on it; an infinite
         // radius every part)
         if radius.is_nan() || !center.is_finite() {
@@ -1932,7 +2213,7 @@ pub fn install(engine: &Rc<Engine>) {
         let part = object_argument(args, 1)?;
         let part = base_part(engine, part, "Part parameter must be BasePart")?;
         let params = params_argument(engine, args, 2, Params::Overlap)?;
-        let filter = take_filter(engine, world, Params::Overlap, &params);
+        let filter = take_filter(engine, world, params.as_ref());
         let query = solid(&engine.state.borrow(), engine, part);
         // (its walk over the part's world box grown a little: PART_QUERY_GROWTH)
         let (center, extent) = match query.shape {

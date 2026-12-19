@@ -14870,3 +14870,105 @@ fn only_mass_contributors_can_supply_a_partial_mesh_record() {
         assert_eq!(super::gravity::has_partial_mesh_mass(&state, state.gravity.setup.as_ref().unwrap(), &assembly), contributes);
     }
 }
+
+#[test]
+fn broadphase_indexed_entry_handles_waiting_and_world_bounds() {
+    let (lua, engine) = start_play();
+    let workspace = engine.world().workspace;
+    // Open the Workspace index first so a subsequent part enters Place::Waits before take_in.
+    run(
+        &lua,
+        &engine,
+        r#"
+        workspace:Raycast(Vector3.new(0, 100, 0), Vector3.new(0, -1, 0))
+        local p = Instance.new("Part")
+        p.Name = "WaitPart"
+        p.Anchored = true
+        p.CanCollide = true
+        p.Size = Vector3.new(4, 6, 8)
+        p.CFrame = CFrame.new(10, 20, 30)
+        p.Parent = workspace
+        shared.WaitPart = p
+        "#,
+    );
+    let part = {
+        let state = engine.state.borrow();
+        let ws = state.dom.at(workspace);
+        ws.children.iter().copied().find(|&id| state.dom.at(id).name.as_bytes() == b"WaitPart").expect("WaitPart")
+    };
+    assert_eq!(super::broadphase::waiting(&engine.state.borrow(), workspace), 1, "WaitPart is in Place::Waits");
+    {
+        let state = engine.state.borrow();
+        assert!(super::broadphase::indexed_entry(&state, 0, part).is_none(), "must not return Entry::unread while Place::Waits");
+        assert!(super::broadphase::indexed_entry(&state, 1, part).is_none(), "out-of-world lookup must return None without panicking");
+        assert!(super::broadphase::indexed_entry(&state, u32::MAX, part).is_none(), "u32::MAX world must return None without panicking");
+    }
+    // Take WaitPart into world 0 (Workspace).
+    let (world, taken, _) = super::broadphase::take_in(&engine, workspace);
+    assert_eq!(world, Some(0));
+    assert_eq!(taken, 1);
+    assert_eq!(super::broadphase::waiting(&engine.state.borrow(), workspace), 0);
+    {
+        let state = engine.state.borrow();
+        let entry = super::broadphase::indexed_entry(&state, 0, part).expect("filed workspace part must resolve via indexed_entry");
+        assert!(entry.can_collide);
+        assert_eq!(entry.solid.half_extents(), glam::Vec3::new(2.0, 3.0, 4.0));
+        assert_eq!(super::frame::translation(&entry.solid.frame), glam::Vec3::new(10.0, 20.0, 30.0));
+        assert!(super::broadphase::indexed_entry(&state, 1, part).is_none(), "wrong world must return None without panicking");
+    }
+    // Also verify with a second world (WorldModel, world = 1) and ArePartsTouchingOthers fast path.
+    run(
+        &lua,
+        &engine,
+        r#"
+        local wm = Instance.new("WorldModel")
+        wm.Name = "ExtraWorld"
+        local wp = Instance.new("Part")
+        wp.Name = "ModelPart"
+        wp.Anchored = true
+        wp.Size = Vector3.new(2, 2, 2)
+        wp.CFrame = CFrame.new(50, 0, 0)
+        wp.Parent = wm
+        wm.Parent = workspace
+        assert(not workspace:ArePartsTouchingOthers({ shared.WaitPart }))
+        local other = Instance.new("Part")
+        other.Anchored = true
+        other.Size = Vector3.new(4, 6, 8)
+        other.CFrame = CFrame.new(11, 20, 30)
+        other.Parent = workspace
+        assert(workspace:ArePartsTouchingOthers({ shared.WaitPart }))
+        "#,
+    );
+    let (wm, wp) = {
+        let state = engine.state.borrow();
+        let ws = state.dom.at(workspace);
+        let wm = ws.children.iter().copied().find(|&id| state.dom.at(id).name.as_bytes() == b"ExtraWorld").expect("ExtraWorld");
+        let wp = state.dom.at(wm).children.iter().copied().find(|&id| state.dom.at(id).name.as_bytes() == b"ModelPart").expect("ModelPart");
+        (wm, wp)
+    };
+    let (wm_world, _, _) = super::broadphase::take_in(&engine, wm);
+    assert_eq!(wm_world, Some(1));
+    let state = engine.state.borrow();
+    assert!(super::broadphase::indexed_entry(&state, 1, wp).is_some());
+    assert!(super::broadphase::indexed_entry(&state, 0, wp).is_none());
+    assert!(super::broadphase::indexed_entry(&state, 1, part).is_none());
+    assert!(super::broadphase::indexed_entry(&state, 0, part).is_some());
+}
+
+#[test]
+fn sweep_sphere_box_large_box_avoids_f32_ulp_pre_reject() {
+    let o = glam::Vec3::new(4096.00048828125, 0.0, 0.0);
+    let d = glam::Vec3::new(-0.00045, 0.0, 0.0);
+    let half = glam::Vec3::new(4096.0, 10.0, 10.0);
+    let radius = 1e-4_f32;
+
+    let hit = super::query::sweep_sphere_box(o, d, half, radius);
+    let (t, normal) = hit.expect("large-box sphere sweep must not false-negative due to f32 ULP rounding");
+    let expected_t = ((f64::from(half.x) + f64::from(radius) - f64::from(o.x)) / f64::from(d.x)) as f32;
+    assert!((t - expected_t).abs() <= 1e-6, "expected t={expected_t}, got t={t}");
+    assert_eq!(normal, glam::Vec3::X);
+
+    // Genuine miss on the same large box still rejects cleanly.
+    let miss = super::query::sweep_sphere_box(glam::Vec3::new(4096.00048828125, 0.0, 0.0), glam::Vec3::new(-0.0001, 0.0, 0.0), half, radius);
+    assert!(miss.is_none(), "short sweep stopping outside half + radius must miss, got {miss:?}");
+}

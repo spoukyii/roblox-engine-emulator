@@ -61,7 +61,7 @@ pub struct Entry {
 impl Entry {
     /// What a part that came into a wait holds until its world's index reads it (the next query reads every part that came in)
     fn unread(part: InstanceId) -> Entry {
-        Entry { solid: Solid { part, frame: Affine3A::IDENTITY, shape: Shape::Box(Vec3::ZERO) }, can_query: false, can_collide: false }
+        Entry { solid: Solid { part, identity: true, frame: Affine3A::IDENTITY, shape: Shape::Box(Vec3::ZERO) }, can_query: false, can_collide: false }
     }
 }
 
@@ -2320,26 +2320,44 @@ pub(crate) fn walk_ray(state: &mut State, world: u32, origin: Vec3, direction: V
     let slots = index.units.len();
     let WorldIndex { grid, entries: held, parts, units, loose, .. } = index;
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut found = Vec::new();
-    #[cfg_attr(not(test), allow(unused_mut))]
     let mut done = false;
     #[cfg(test)]
     if scan() && grid::count_ray(origin, direction, grid.top(sched.frame)) <= 2_000_000 {
         let (cells, order) = grid.walk_ray_reference(origin, direction, sched.frame, slots);
         *passed = cells;
-        found = order;
+        for (unit, cell) in order {
+            out.extend(units[unit as usize].parts().map(|entry| (parts[entry as usize], held[entry as usize], cell)));
+        }
         done = true;
     }
     if !done {
-        grid.walk_ray(origin, direction, sched.frame, slots, passed, &mut found);
-    }
-    for (unit, cell) in found {
-        out.extend(units[unit as usize].parts().map(|entry| (parts[entry as usize], held[entry as usize], cell)));
+        grid.walk_ray_visit(origin, direction, sched.frame, slots, passed, |unit, cell| {
+            out.extend(units[unit as usize].parts().map(|entry| (parts[entry as usize], held[entry as usize], cell)));
+        });
     }
     for &unit in loose.iter() {
         out.extend(units[unit as usize].parts().map(|entry| (parts[entry as usize], held[entry as usize], u32::MAX)));
     }
     taken(out.len() - before);
+}
+
+/// The indexed [`Entry`] of `part` in `world`, if indexed and filed/loose (O(1) slot lookup, avoiding redundant DOM/CFrame reads).
+#[inline]
+pub(crate) fn indexed_entry(state: &State, world: u32, part: InstanceId) -> Option<&Entry> {
+    let (w, slot) = state.spatial.slots.get(part.index as usize).copied()?;
+    if slot == 0 || w != world.checked_add(1)? {
+        return None;
+    }
+    let index = state.spatial.worlds.get(world as usize)?.as_deref()?;
+    let i = slot as usize - 1;
+    if index.parts.get(i) != Some(&part) {
+        return None;
+    }
+    let unit = *index.unit_of.get(i)?;
+    if unit == NONE || matches!(index.units[unit as usize].place, Place::Waits) {
+        return None;
+    }
+    Some(&index.entries[i])
 }
 
 /// Every part of the world's index that is filed or loose (a waiting part is not), into `out`, in no particular order

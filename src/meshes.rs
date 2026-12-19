@@ -266,6 +266,438 @@ struct Bone {
     virtual_bone: bool,
 }
 
+/// Flat AABB BVH node (32 bytes, two per cache line): `count == 0` marks an internal node whose left child is at
+/// `node_index + 1` and right child at `index`; `count > 0` marks a leaf covering `items[index..index + count]`.
+#[derive(Clone, Copy, Debug)]
+struct BvhNode {
+    lo: Vec3,
+    index: u32,
+    hi: Vec3,
+    count: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FaceTri {
+    face: u32,
+    order: u32,
+    ids: [u32; 3],
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+}
+
+#[derive(Clone, Debug)]
+struct FaceBvh {
+    nodes: Vec<BvhNode>,
+    tris: Vec<FaceTri>,
+    all_finite: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VertexEntry {
+    slot: u32,
+    place: u32,
+    pos: Vec3,
+}
+
+#[derive(Clone, Debug)]
+struct VertexBvh {
+    nodes: Vec<BvhNode>,
+    verts: Vec<VertexEntry>,
+    all_finite: bool,
+}
+
+const FACE_BVH_LEAF: usize = 8;
+const FACE_BVH_MIN_FACES: usize = 16;
+const VERTEX_BVH_LEAF: usize = 16;
+const VERTEX_BVH_MIN_VERTS: usize = 32;
+
+#[inline(always)]
+fn aabb_dist_sq(p: Vec3, lo: Vec3, hi: Vec3) -> f32 {
+    (p - p.clamp(lo, hi)).length_squared()
+}
+
+#[inline(always)]
+fn bvh_prune_limit(best_sq: f32) -> f32 {
+    best_sq * (1.0 + 1e-5) + 1e-12
+}
+
+struct RaySlab {
+    origin: [f64; 3],
+    dir: [f64; 3],
+    inv: [f64; 3],
+}
+
+impl RaySlab {
+    #[inline]
+    fn new(origin: Vec3, direction: Vec3) -> Self {
+        let dir = [f64::from(direction.x), f64::from(direction.y), f64::from(direction.z)];
+        Self {
+            origin: [f64::from(origin.x), f64::from(origin.y), f64::from(origin.z)],
+            dir,
+            inv: [
+                if dir[0] != 0.0 { 1.0 / dir[0] } else { 0.0 },
+                if dir[1] != 0.0 { 1.0 / dir[1] } else { 0.0 },
+                if dir[2] != 0.0 { 1.0 / dir[2] } else { 0.0 },
+            ],
+        }
+    }
+
+    #[inline(always)]
+    fn enter(&self, lo: Vec3, hi: Vec3, max_t: f64) -> Option<f64> {
+        let lo = [f64::from(lo.x), f64::from(lo.y), f64::from(lo.z)];
+        let hi = [f64::from(hi.x), f64::from(hi.y), f64::from(hi.z)];
+        let mut t_min = 0.0_f64;
+        let mut t_max = max_t;
+        for axis in 0..3 {
+            let d = self.dir[axis];
+            if d == 0.0 {
+                let o = self.origin[axis];
+                if o < lo[axis] - 1e-6 || o > hi[axis] + 1e-6 {
+                    return None;
+                }
+            } else {
+                let t0 = (lo[axis] - self.origin[axis]) * self.inv[axis];
+                let t1 = (hi[axis] - self.origin[axis]) * self.inv[axis];
+                let (near, far) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+                if near > t_min {
+                    t_min = near;
+                }
+                if far < t_max {
+                    t_max = far;
+                }
+                if t_min > t_max + 1e-6 {
+                    return None;
+                }
+            }
+        }
+        (t_max >= -1e-6 && t_min <= max_t + 1e-6).then_some(t_min)
+    }
+}
+
+impl FaceBvh {
+    fn build(mesh: &Mesh) -> Self {
+        let mut tris = Vec::with_capacity(mesh.faces.count());
+        let mut all_finite = true;
+        let mut order = 0u32;
+        for (f, face) in mesh.faces.live() {
+            let (first, second) = mesh.query_triangles(face);
+            for corners in std::iter::once(first).chain(second) {
+                let ids = corners.map(|corner| face.vertices[corner]);
+                let [a, b, c] = ids.map(|v| mesh.positions.get(v).copied().unwrap_or(Vec3::ZERO));
+                if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                    all_finite = false;
+                }
+                tris.push(FaceTri { face: f, order, ids, a, b, c });
+                order += 1;
+            }
+        }
+        if !all_finite || tris.is_empty() {
+            return Self { nodes: Vec::new(), tris: Vec::new(), all_finite };
+        }
+        let mut nodes = Vec::with_capacity((tris.len() / FACE_BVH_LEAF).max(1) * 2 + 1);
+        let len = tris.len();
+        Self::build_node(&mut nodes, &mut tris, 0, len);
+        Self { nodes, tris, all_finite: true }
+    }
+
+    fn build_node(nodes: &mut Vec<BvhNode>, tris: &mut [FaceTri], start: usize, len: usize) -> u32 {
+        let slice = &mut tris[start..start + len];
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for t in slice.iter() {
+            lo = lo.min(t.a).min(t.b).min(t.c);
+            hi = hi.max(t.a).max(t.b).max(t.c);
+        }
+        let node_idx = nodes.len() as u32;
+        if len <= FACE_BVH_LEAF {
+            nodes.push(BvhNode { lo, index: start as u32, hi, count: len as u32 });
+            return node_idx;
+        }
+        let mut c_lo = Vec3::splat(f32::INFINITY);
+        let mut c_hi = Vec3::splat(f32::NEG_INFINITY);
+        for t in slice.iter() {
+            let c = t.a + t.b + t.c;
+            c_lo = c_lo.min(c);
+            c_hi = c_hi.max(c);
+        }
+        let extent = c_hi - c_lo;
+        let axis = if extent.max_element() > 0.0 { extent.max_position() } else { (hi - lo).max_position() };
+        let mid = len / 2;
+        slice.select_nth_unstable_by(mid, |x, y| {
+            let cx = x.a[axis] + x.b[axis] + x.c[axis];
+            let cy = y.a[axis] + y.b[axis] + y.c[axis];
+            cx.total_cmp(&cy)
+        });
+        nodes.push(BvhNode { lo, index: 0, hi, count: 0 });
+        Self::build_node(nodes, tris, start, mid);
+        let right = Self::build_node(nodes, tris, start + mid, len - mid);
+        nodes[node_idx as usize].index = right;
+        node_idx
+    }
+
+    fn raycast(&self, origin: Vec3, direction: Vec3) -> Option<(f32, u32, [u32; 3])> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let slab = RaySlab::new(origin, direction);
+        let root = &self.nodes[0];
+        let Some(root_t) = slab.enter(root.lo, root.hi, 1.0) else { return None };
+        let mut best: Option<(f32, u32, [u32; 3])> = None;
+        let mut best_t = 1.0_f64;
+        let mut best_order = u32::MAX;
+        let mut stack = [(0u32, 0.0_f64); 64];
+        let mut sp = 1usize;
+        stack[0] = (0, root_t);
+        while sp > 0 {
+            sp -= 1;
+            let (idx, node_t) = stack[sp];
+            if node_t > best_t + 1e-6 {
+                continue;
+            }
+            let node = &self.nodes[idx as usize];
+            if node.count > 0 {
+                let start = node.index as usize;
+                let end = start + node.count as usize;
+                for tri in &self.tris[start..end] {
+                    if let Some(t) = ray_triangle(origin, direction, tri.a, tri.b, tri.c) {
+                        if best.is_none_or(|(nearest, ..)| t < nearest || (t == nearest && tri.order < best_order)) {
+                            best = Some((t, tri.face, tri.ids));
+                            best_t = f64::from(t);
+                            best_order = tri.order;
+                        }
+                    }
+                }
+            } else {
+                let left_idx = idx + 1;
+                let right_idx = node.index;
+                let left_n = &self.nodes[left_idx as usize];
+                let right_n = &self.nodes[right_idx as usize];
+                let tl = slab.enter(left_n.lo, left_n.hi, best_t);
+                let tr = slab.enter(right_n.lo, right_n.hi, best_t);
+                match (tl, tr) {
+                    (Some(dl), Some(dr)) => {
+                        if dl <= dr {
+                            stack[sp] = (right_idx, dr);
+                            stack[sp + 1] = (left_idx, dl);
+                        } else {
+                            stack[sp] = (left_idx, dl);
+                            stack[sp + 1] = (right_idx, dr);
+                        }
+                        sp += 2;
+                    }
+                    (Some(dl), None) => {
+                        stack[sp] = (left_idx, dl);
+                        sp += 1;
+                    }
+                    (None, Some(dr)) => {
+                        stack[sp] = (right_idx, dr);
+                        sp += 1;
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        best
+    }
+
+    fn closest_point(&self, p: Vec3) -> Option<(f32, u32, [u32; 3], Vec3)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best: Option<(f32, u32, [u32; 3], Vec3)> = None;
+        let mut best_sq = f32::INFINITY;
+        let mut best_order = u32::MAX;
+        let mut stack = [(0u32, 0.0_f32); 64];
+        let mut sp = 1usize;
+        stack[0] = (0, aabb_dist_sq(p, self.nodes[0].lo, self.nodes[0].hi));
+        while sp > 0 {
+            sp -= 1;
+            let (idx, node_d2) = stack[sp];
+            if best_sq.is_finite() && node_d2 > bvh_prune_limit(best_sq) {
+                continue;
+            }
+            let node = &self.nodes[idx as usize];
+            if node.count > 0 {
+                let start = node.index as usize;
+                let end = start + node.count as usize;
+                for tri in &self.tris[start..end] {
+                    let q = closest_on_triangle(p, tri.a, tri.b, tri.c);
+                    let distance = (p - q).length_squared();
+                    if best.is_none_or(|(nearest, ..)| distance < nearest || (distance == nearest && tri.order < best_order)) {
+                        best = Some((distance, tri.face, tri.ids, q));
+                        best_sq = distance;
+                        best_order = tri.order;
+                    }
+                }
+            } else {
+                let left_idx = idx + 1;
+                let right_idx = node.index;
+                let dl = aabb_dist_sq(p, self.nodes[left_idx as usize].lo, self.nodes[left_idx as usize].hi);
+                let dr = aabb_dist_sq(p, self.nodes[right_idx as usize].lo, self.nodes[right_idx as usize].hi);
+                let limit = if best_sq.is_finite() { bvh_prune_limit(best_sq) } else { f32::INFINITY };
+                if dl <= dr {
+                    if dr <= limit {
+                        stack[sp] = (right_idx, dr);
+                        sp += 1;
+                    }
+                    if dl <= limit {
+                        stack[sp] = (left_idx, dl);
+                        sp += 1;
+                    }
+                } else {
+                    if dl <= limit {
+                        stack[sp] = (left_idx, dl);
+                        sp += 1;
+                    }
+                    if dr <= limit {
+                        stack[sp] = (right_idx, dr);
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+impl VertexBvh {
+    fn build(mesh: &Mesh) -> Self {
+        let mut verts = Vec::with_capacity(mesh.positions.count());
+        let mut all_finite = true;
+        for (slot, &pos) in mesh.positions.live() {
+            if !pos.is_finite() {
+                all_finite = false;
+            }
+            verts.push(VertexEntry { slot, place: mesh.positions.place(slot), pos });
+        }
+        if !all_finite || verts.is_empty() {
+            return Self { nodes: Vec::new(), verts: Vec::new(), all_finite };
+        }
+        let mut nodes = Vec::with_capacity((verts.len() / VERTEX_BVH_LEAF).max(1) * 2 + 1);
+        let len = verts.len();
+        Self::build_node(&mut nodes, &mut verts, 0, len);
+        Self { nodes, verts, all_finite: true }
+    }
+
+    fn build_node(nodes: &mut Vec<BvhNode>, verts: &mut [VertexEntry], start: usize, len: usize) -> u32 {
+        let slice = &mut verts[start..start + len];
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for v in slice.iter() {
+            lo = lo.min(v.pos);
+            hi = hi.max(v.pos);
+        }
+        let node_idx = nodes.len() as u32;
+        if len <= VERTEX_BVH_LEAF {
+            nodes.push(BvhNode { lo, index: start as u32, hi, count: len as u32 });
+            return node_idx;
+        }
+        let axis = (hi - lo).max_position();
+        let mid = len / 2;
+        slice.select_nth_unstable_by(mid, |a, b| a.pos[axis].total_cmp(&b.pos[axis]));
+        nodes.push(BvhNode { lo, index: 0, hi, count: 0 });
+        Self::build_node(nodes, verts, start, mid);
+        let right = Self::build_node(nodes, verts, start + mid, len - mid);
+        nodes[node_idx as usize].index = right;
+        node_idx
+    }
+
+    fn closest_vertex(&self, p: Vec3) -> Option<(f32, u32)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best: Option<(f32, u32)> = None;
+        let mut best_sq = f32::INFINITY;
+        let mut stack = [(0u32, 0.0_f32); 64];
+        let mut sp = 1usize;
+        stack[0] = (0, aabb_dist_sq(p, self.nodes[0].lo, self.nodes[0].hi));
+        while sp > 0 {
+            sp -= 1;
+            let (idx, node_d2) = stack[sp];
+            if best_sq.is_finite() && node_d2 > bvh_prune_limit(best_sq) {
+                continue;
+            }
+            let node = &self.nodes[idx as usize];
+            if node.count > 0 {
+                let start = node.index as usize;
+                let end = start + node.count as usize;
+                for v in &self.verts[start..end] {
+                    let distance = (p - v.pos).length_squared();
+                    if best.is_none_or(|(nearest, slot)| distance < nearest || (distance == nearest && v.slot < slot)) {
+                        best = Some((distance, v.slot));
+                        best_sq = distance;
+                    }
+                }
+            } else {
+                let left_idx = idx + 1;
+                let right_idx = node.index;
+                let dl = aabb_dist_sq(p, self.nodes[left_idx as usize].lo, self.nodes[left_idx as usize].hi);
+                let dr = aabb_dist_sq(p, self.nodes[right_idx as usize].lo, self.nodes[right_idx as usize].hi);
+                let limit = if best_sq.is_finite() { bvh_prune_limit(best_sq) } else { f32::INFINITY };
+                if dl <= dr {
+                    if dr <= limit {
+                        stack[sp] = (right_idx, dr);
+                        sp += 1;
+                    }
+                    if dl <= limit {
+                        stack[sp] = (left_idx, dl);
+                        sp += 1;
+                    }
+                } else {
+                    if dl <= limit {
+                        stack[sp] = (left_idx, dl);
+                        sp += 1;
+                    }
+                    if dr <= limit {
+                        stack[sp] = (right_idx, dr);
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn within_sphere(&self, center: Vec3, reach: f32, out: &mut Vec<(u32, u32)>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let limit = bvh_prune_limit(reach);
+        if aabb_dist_sq(center, self.nodes[0].lo, self.nodes[0].hi) > limit {
+            return;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+        while sp > 0 {
+            sp -= 1;
+            let idx = stack[sp];
+            let node = &self.nodes[idx as usize];
+            if node.count > 0 {
+                let start = node.index as usize;
+                let end = start + node.count as usize;
+                for v in &self.verts[start..end] {
+                    if (center - v.pos).length_squared() <= reach {
+                        out.push((v.place, v.slot));
+                    }
+                }
+            } else {
+                let left_idx = idx + 1;
+                let right_idx = node.index;
+                if aabb_dist_sq(center, self.nodes[right_idx as usize].lo, self.nodes[right_idx as usize].hi) <= limit {
+                    stack[sp] = right_idx;
+                    sp += 1;
+                }
+                if aabb_dist_sq(center, self.nodes[left_idx as usize].lo, self.nodes[left_idx as usize].hi) <= limit {
+                    stack[sp] = left_idx;
+                    sp += 1;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Mesh {
     positions: Slots<Vec3>,
@@ -287,9 +719,30 @@ pub struct Mesh {
     facs: BTreeMap<u32, Vec<(u32, [f32; 12])>>,
     /// Corrective FACS poses: per sorted set of 2 or 3 action values
     correctives: BTreeMap<Vec<u32>, Vec<(u32, [f32; 12])>>,
+    /// Lazy AABB BVHs for spatial queries, invalidated on mesh edits (Arc keeps Mesh::clone O(1))
+    face_bvh: Option<Arc<FaceBvh>>,
+    vertex_bvh: Option<Arc<VertexBvh>>,
 }
 
 impl Mesh {
+    fn invalidate_accel(&mut self) {
+        self.face_bvh = None;
+        self.vertex_bvh = None;
+    }
+
+    fn face_bvh(&mut self) -> &FaceBvh {
+        if self.face_bvh.is_none() {
+            self.face_bvh = Some(Arc::new(FaceBvh::build(self)));
+        }
+        self.face_bvh.as_deref().expect("built above")
+    }
+
+    fn vertex_bvh(&mut self) -> &VertexBvh {
+        if self.vertex_bvh.is_none() {
+            self.vertex_bvh = Some(Arc::new(VertexBvh::build(self)));
+        }
+        self.vertex_bvh.as_deref().expect("built above")
+    }
     /// Face positions for the physical shape frozen when CreateMeshPartAsync runs.
     pub(crate) fn collision_triangles(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
         self.faces.by_slot().flat_map(move |(_, face)| {
@@ -506,6 +959,7 @@ impl Mesh {
     /// After a change that can take a vertex's front corner away (a face removed, a face's vertices set).
     fn faces_moved(&mut self) {
         self.corners = None;
+        self.invalidate_accel();
     }
 
     /// A new face over `vertices` (3 or 4): each corner takes what the corner at the front of its vertex's corners uses (a
@@ -1250,6 +1704,9 @@ fn with_mesh_dyn(engine: &Engine, id: InstanceId, changed: bool, f: &mut dyn FnM
     let result = {
         let mut meshes = ext.meshes.borrow_mut();
         let mesh = meshes.get_mut(&id).ok_or_else(|| err("This EditableMesh has been destroyed"))?;
+        if changed {
+            mesh.invalidate_accel();
+        }
         f(mesh)
     };
     if changed {
@@ -3167,13 +3624,18 @@ pub fn install(engine: &Rc<Engine>, behaviors: &mut Behaviors) {
     add("FindClosestVertex", method(|_, engine, id, args| {
         let p = vector3_arg(engine, args, 1)?;
         let found = with_mesh(engine, id, false, |m| {
-            let mut best: Option<(f32, u32)> = None;
-            for (slot, q) in m.positions.by_slot() {
-                let distance = (p - *q).length_squared();
-                if best.is_none_or(|(nearest, _)| distance < nearest) {
-                    best = Some((distance, slot));
+            let best = if p.is_finite() && m.positions.count() >= VERTEX_BVH_MIN_VERTS && m.vertex_bvh().all_finite {
+                m.vertex_bvh().closest_vertex(p)
+            } else {
+                let mut best: Option<(f32, u32)> = None;
+                for (slot, q) in m.positions.by_slot() {
+                    let distance = (p - *q).length_squared();
+                    if best.is_none_or(|(nearest, _)| distance < nearest) {
+                        best = Some((distance, slot));
+                    }
                 }
-            }
+                best
+            };
             engine.state.borrow().sched.charge(m.positions.count() as f64 * crate::cost::LISTED_VERTEX);
             Ok(best.map_or(0.0, |(_, slot)| m.positions.id(VERTEX, slot)))
         })?;
@@ -3187,7 +3649,14 @@ pub fn install(engine: &Rc<Engine>, behaviors: &mut Behaviors) {
         let ids = with_mesh(engine, id, false, |m| {
             let reach = radius * radius;
             engine.state.borrow().sched.charge(m.positions.count() as f64 * crate::cost::LISTED_VERTEX);
-            Ok(m.positions.live().filter(|(_, q)| (center - **q).length_squared() <= reach).map(|(slot, _)| m.positions.id(VERTEX, slot)).collect::<Vec<f64>>())
+            if center.is_finite() && reach.is_finite() && m.positions.count() >= VERTEX_BVH_MIN_VERTS && m.vertex_bvh().all_finite {
+                let mut found = Vec::new();
+                m.vertex_bvh().within_sphere(center, reach, &mut found);
+                found.sort_unstable_by_key(|&(place, _)| place);
+                Ok(found.into_iter().map(|(_, slot)| m.positions.id(VERTEX, slot)).collect::<Vec<f64>>())
+            } else {
+                Ok(m.positions.live().filter(|(_, q)| (center - **q).length_squared() <= reach).map(|(slot, _)| m.positions.id(VERTEX, slot)).collect::<Vec<f64>>())
+            }
         })?;
         Ok(values([ids_value(lua, ids.into_iter())?]))
     }));
@@ -3198,19 +3667,24 @@ pub fn install(engine: &Rc<Engine>, behaviors: &mut Behaviors) {
     add("FindClosestPointOnSurface", method(|lua, engine, id, args| {
         let p = vector3_arg(engine, args, 1)?;
         with_mesh(engine, id, false, |m| {
-            let mut best: Option<(f32, u32, [u32; 3], Vec3)> = None;
-            for (f, face) in m.faces.live() {
-                let (first, second) = m.query_triangles(face);
-                for corners in std::iter::once(first).chain(second) {
-                    let ids = corners.map(|corner| face.vertices[corner]);
-                    let [a, b, c] = ids.map(|v| m.positions.get(v).copied().unwrap_or(Vec3::ZERO));
-                    let q = closest_on_triangle(p, a, b, c);
-                    let distance = (p - q).length_squared();
-                    if best.is_none_or(|(nearest, ..)| distance < nearest) {
-                        best = Some((distance, f, ids, q));
+            let best = if p.is_finite() && m.faces.count() >= FACE_BVH_MIN_FACES && m.face_bvh().all_finite {
+                m.face_bvh().closest_point(p)
+            } else {
+                let mut best: Option<(f32, u32, [u32; 3], Vec3)> = None;
+                for (f, face) in m.faces.live() {
+                    let (first, second) = m.query_triangles(face);
+                    for corners in std::iter::once(first).chain(second) {
+                        let ids = corners.map(|corner| face.vertices[corner]);
+                        let [a, b, c] = ids.map(|v| m.positions.get(v).copied().unwrap_or(Vec3::ZERO));
+                        let q = closest_on_triangle(p, a, b, c);
+                        let distance = (p - q).length_squared();
+                        if best.is_none_or(|(nearest, ..)| distance < nearest) {
+                            best = Some((distance, f, ids, q));
+                        }
                     }
                 }
-            }
+                best
+            };
             let Some((_, f, ids, q)) = best else { return Err(err("EditableMesh Error: Empty Result")) };
             m.query_answer(lua, engine, f, ids, q)
         })
@@ -3222,19 +3696,24 @@ pub fn install(engine: &Rc<Engine>, behaviors: &mut Behaviors) {
         let direction = vector3_arg(engine, args, 2)?;
         let origin = vector3_arg(engine, args, 1)?;
         with_mesh(engine, id, false, |m| {
-            let mut best: Option<(f32, u32, [u32; 3])> = None;
-            for (f, face) in m.faces.live() {
-                let (first, second) = m.query_triangles(face);
-                for corners in std::iter::once(first).chain(second) {
-                    let ids = corners.map(|corner| face.vertices[corner]);
-                    let [a, b, c] = ids.map(|v| m.positions.get(v).copied().unwrap_or(Vec3::ZERO));
-                    if let Some(t) = ray_triangle(origin, direction, a, b, c) {
-                        if best.is_none_or(|(nearest, ..)| t < nearest) {
-                            best = Some((t, f, ids));
+            let best = if origin.is_finite() && direction.is_finite() && m.faces.count() >= FACE_BVH_MIN_FACES && m.face_bvh().all_finite {
+                m.face_bvh().raycast(origin, direction)
+            } else {
+                let mut best: Option<(f32, u32, [u32; 3])> = None;
+                for (f, face) in m.faces.live() {
+                    let (first, second) = m.query_triangles(face);
+                    for corners in std::iter::once(first).chain(second) {
+                        let ids = corners.map(|corner| face.vertices[corner]);
+                        let [a, b, c] = ids.map(|v| m.positions.get(v).copied().unwrap_or(Vec3::ZERO));
+                        if let Some(t) = ray_triangle(origin, direction, a, b, c) {
+                            if best.is_none_or(|(nearest, ..)| t < nearest) {
+                                best = Some((t, f, ids));
+                            }
                         }
                     }
                 }
-            }
+                best
+            };
             match best {
                 Some((t, f, ids)) => m.query_answer(lua, engine, f, ids, origin + direction * t),
                 None => Ok(LuaMultiValue::new()),
@@ -3440,5 +3919,306 @@ mod tests {
             assert_eq!(face_vertex(&mesh, &integer).ok(), vertex_of_number, "face vertex {id}");
         }
         assert!(integers >= 5, "{integers} ids as Integers");
+    }
+
+    #[test]
+    fn mesh_bvh_matches_linear_scan_for_rays_surface_and_vertices() {
+        let mut mesh = Mesh::default();
+        let mut verts = Vec::new();
+        for iy in 0..8 {
+            for ix in 0..8 {
+                let p = Vec3::new(ix as f32 * 0.75, ((ix * 3 + iy * 5) % 7) as f32 * 0.2, iy as f32 * 0.75);
+                verts.push(mesh.positions.add(p));
+            }
+        }
+        // Mix of triangles and quads
+        for iy in 0..7 {
+            for ix in 0..7 {
+                let a = verts[iy * 8 + ix];
+                let b = verts[iy * 8 + ix + 1];
+                let c = verts[(iy + 1) * 8 + ix];
+                let d = verts[(iy + 1) * 8 + ix + 1];
+                if (ix + iy) % 2 == 0 {
+                    let f = mesh.new_face(&[a, b, d, c]);
+                    mesh.faces.add(f);
+                } else {
+                    let f1 = mesh.new_face(&[a, b, d]);
+                    mesh.faces.add(f1);
+                    let f2 = mesh.new_face(&[a, d, c]);
+                    mesh.faces.add(f2);
+                }
+            }
+        }
+        let face_bvh = FaceBvh::build(&mesh);
+        let vertex_bvh = VertexBvh::build(&mesh);
+        assert!(face_bvh.all_finite && vertex_bvh.all_finite);
+
+        // Compare 200 rays (including axis-aligned zero-component rays) and 200 closest-point / vertex queries
+        let mut seed = 0x1234_5678u64;
+        let mut next_f = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32) / (u32::MAX as f32 / 2.0)
+        };
+        for i in 0..200 {
+            let origin = Vec3::new(next_f() * 7.0 - 1.0, next_f() * 4.0 - 0.5, next_f() * 7.0 - 1.0);
+            let dir = if i % 4 == 0 {
+                Vec3::new(0.0, -5.0, 0.0)
+            } else {
+                Vec3::new(next_f() * 6.0 - 3.0, -next_f() * 5.0 - 0.2, next_f() * 6.0 - 3.0)
+            };
+            let mut lin_ray: Option<(f32, u32, [u32; 3])> = None;
+            for (f, face) in mesh.faces.live() {
+                let (first, second) = mesh.query_triangles(face);
+                for corners in std::iter::once(first).chain(second) {
+                    let ids = corners.map(|corner| face.vertices[corner]);
+                    let [a, b, c] = ids.map(|v| mesh.positions.get(v).copied().unwrap_or(Vec3::ZERO));
+                    if let Some(t) = ray_triangle(origin, dir, a, b, c) {
+                        if lin_ray.is_none_or(|(nearest, ..)| t < nearest) {
+                            lin_ray = Some((t, f, ids));
+                        }
+                    }
+                }
+            }
+            let bvh_ray = face_bvh.raycast(origin, dir);
+            assert_eq!(bvh_ray, lin_ray, "raycast mismatch at {i}");
+
+            let mut lin_surf: Option<(f32, u32, [u32; 3], Vec3)> = None;
+            for (f, face) in mesh.faces.live() {
+                let (first, second) = mesh.query_triangles(face);
+                for corners in std::iter::once(first).chain(second) {
+                    let ids = corners.map(|corner| face.vertices[corner]);
+                    let [a, b, c] = ids.map(|v| mesh.positions.get(v).copied().unwrap_or(Vec3::ZERO));
+                    let q = closest_on_triangle(origin, a, b, c);
+                    let d = (origin - q).length_squared();
+                    if lin_surf.is_none_or(|(nearest, ..)| d < nearest) {
+                        lin_surf = Some((d, f, ids, q));
+                    }
+                }
+            }
+            let bvh_surf = face_bvh.closest_point(origin);
+            assert_eq!(bvh_surf, lin_surf, "closest_point mismatch at {i}");
+
+            let mut lin_v: Option<(f32, u32)> = None;
+            for (slot, q) in mesh.positions.by_slot() {
+                let d = (origin - *q).length_squared();
+                if lin_v.is_none_or(|(nearest, _)| d < nearest) {
+                    lin_v = Some((d, slot));
+                }
+            }
+            assert_eq!(vertex_bvh.closest_vertex(origin), lin_v, "closest_vertex mismatch at {i}");
+
+            let radius = 0.5 + next_f() * 2.5;
+            let reach = radius * radius;
+            let lin_sphere: Vec<u32> = mesh.positions.live().filter(|(_, q)| (origin - **q).length_squared() <= reach).map(|(s, _)| s).collect();
+            let mut bvh_sphere = Vec::new();
+            vertex_bvh.within_sphere(origin, reach, &mut bvh_sphere);
+            bvh_sphere.sort_unstable_by_key(|&(place, _)| place);
+            let bvh_sphere: Vec<u32> = bvh_sphere.into_iter().map(|(_, s)| s).collect();
+            assert_eq!(bvh_sphere, lin_sphere, "within_sphere mismatch at {i}");
+        }
+    }
+
+    #[test]
+    fn face_bvh_closest_point_tie_breaks_by_live_order() {
+        // Symmetric equidistant TOP (y = +1) and BOT (y = -1) triangles with 16+ total faces so FaceBvh is active
+        // and splits TOP / BOT across separate leaves; both insertion orders must match linear mesh.faces.live() order.
+        for top_first in [true, false] {
+            let mut mesh = Mesh::default();
+            let add_tri = |m: &mut Mesh, a: Vec3, b: Vec3, c: Vec3| -> u32 {
+                let va = m.positions.add(a);
+                let vb = m.positions.add(b);
+                let vc = m.positions.add(c);
+                let f = m.new_face(&[va, vb, vc]);
+                m.faces.add(f)
+            };
+            let top_pts = (Vec3::new(-1.0, 1.0, -1.0), Vec3::new(1.0, 1.0, -1.0), Vec3::new(0.0, 1.0, 1.0));
+            let bot_pts = (Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, -1.0, -1.0), Vec3::new(0.0, -1.0, 1.0));
+            let (first_face, second_face) = if top_first {
+                let top = add_tri(&mut mesh, top_pts.0, top_pts.1, top_pts.2);
+                let bot = add_tri(&mut mesh, bot_pts.0, bot_pts.1, bot_pts.2);
+                (top, bot)
+            } else {
+                let bot = add_tri(&mut mesh, bot_pts.0, bot_pts.1, bot_pts.2);
+                let top = add_tri(&mut mesh, top_pts.0, top_pts.1, top_pts.2);
+                (bot, top)
+            };
+            // Add 16 filler faces separated along +Y and -Y so total faces >= FACE_BVH_MIN_FACES and TOP/BOT split cleanly.
+            for k in 0..8 {
+                let y_hi = 10.0 + k as f32 * 2.0;
+                add_tri(&mut mesh, Vec3::new(-1.0, y_hi, -1.0), Vec3::new(1.0, y_hi, -1.0), Vec3::new(0.0, y_hi, 1.0));
+                let y_lo = -10.0 - k as f32 * 2.0;
+                add_tri(&mut mesh, Vec3::new(-1.0, y_lo, -1.0), Vec3::new(1.0, y_lo, -1.0), Vec3::new(0.0, y_lo, 1.0));
+            }
+            assert!(mesh.faces.count() >= FACE_BVH_MIN_FACES);
+            let bvh = FaceBvh::build(&mesh);
+            let p = Vec3::ZERO;
+            let bvh_hit = bvh.closest_point(p).expect("bvh closest_point hit");
+            assert_eq!(bvh_hit.1, first_face, "expected earlier live face (top_first={top_first}), got second={second_face}");
+
+            let mut lin: Option<(f32, u32, [u32; 3], Vec3)> = None;
+            for (f, face) in mesh.faces.live() {
+                let (first, second) = mesh.query_triangles(face);
+                for corners in std::iter::once(first).chain(second) {
+                    let ids = corners.map(|corner| face.vertices[corner]);
+                    let [a, b, c] = ids.map(|v| mesh.positions.get(v).copied().unwrap_or(Vec3::ZERO));
+                    let q = closest_on_triangle(p, a, b, c);
+                    let d = (p - q).length_squared();
+                    if lin.is_none_or(|(nearest, ..)| d < nearest) {
+                        lin = Some((d, f, ids, q));
+                    }
+                }
+            }
+            assert_eq!(Some(bvh_hit), lin, "FaceBvh::closest_point must match linear live() order (top_first={top_first})");
+        }
+
+        // Also exercise EditableMesh:FindClosestPointOnSurface end-to-end through Luau (16+ faces -> FaceBvh path).
+        let lua = Lua::new();
+        let engine = Engine::new(crate::Options::default()).expect("engine");
+        crate::lua::start(&lua, &engine).expect("start");
+        let script = {
+            let mut state = engine.state.borrow_mut();
+            let class = engine.reflection.class_id("ModuleScript").unwrap();
+            crate::instance::create_named(&mut state, &engine.reflection, class, "Test")
+        };
+        let env = crate::lua::modules::environment(&lua, &engine, script).expect("environment");
+        let chunk = lua
+            .load(
+                r#"
+                local AssetService = game:GetService("AssetService")
+                for _, topFirst in { true, false } do
+                    local m = AssetService:CreateEditableMesh()
+                    local function addTri(a, b, c)
+                        return m:AddTriangle(m:AddVertex(a), m:AddVertex(b), m:AddVertex(c))
+                    end
+                    local expected
+                    if topFirst then
+                        expected = addTri(Vector3.new(-1, 1, -1), Vector3.new(1, 1, -1), Vector3.new(0, 1, 1))
+                        addTri(Vector3.new(-1, -1, -1), Vector3.new(1, -1, -1), Vector3.new(0, -1, 1))
+                    else
+                        expected = addTri(Vector3.new(-1, -1, -1), Vector3.new(1, -1, -1), Vector3.new(0, -1, 1))
+                        addTri(Vector3.new(-1, 1, -1), Vector3.new(1, 1, -1), Vector3.new(0, 1, 1))
+                    end
+                    for k = 0, 7 do
+                        local y = 10 + k * 2
+                        addTri(Vector3.new(-1, y, -1), Vector3.new(1, y, -1), Vector3.new(0, y, 1))
+                        addTri(Vector3.new(-1, -y, -1), Vector3.new(1, -y, -1), Vector3.new(0, -y, 1))
+                    end
+                    local face, pt = m:FindClosestPointOnSurface(Vector3.zero)
+                    assert(face == expected, "FindClosestPointOnSurface tie mismatch topFirst=" .. tostring(topFirst))
+                    local expectedY = if topFirst then 1 else -1
+                    assert(pt == Vector3.new(0, expectedY, 0), "unexpected closest point: " .. tostring(pt))
+                end
+                "#,
+            )
+            .set_environment(env)
+            .into_function()
+            .expect("compile");
+        chunk.call::<()>(()).expect("FindClosestPointOnSurface Luau test");
+    }
+
+    #[test]
+    fn face_bvh_raycast_shared_edge_tie_breaks_by_live_order() {
+        // Two triangles EdgeA and EdgeB sharing the edge (0, 0, -1)..(0, 0, 1) with 16+ total faces so FaceBvh is active
+        // and places EdgeA / EdgeB in separate leaves; a ray hitting the shared edge must tie-break by live() order.
+        for edge_a_first in [true, false] {
+            let mut mesh = Mesh::default();
+            let v_s0 = mesh.positions.add(Vec3::new(0.0, 0.0, -1.0));
+            let v_s1 = mesh.positions.add(Vec3::new(0.0, 0.0, 1.0));
+            let v_left = mesh.positions.add(Vec3::new(-2.0, 0.0, 0.0));
+            let v_right = mesh.positions.add(Vec3::new(2.0, 0.0, 0.0));
+            let (first_face, second_face) = if edge_a_first {
+                let fa = mesh.new_face(&[v_s0, v_s1, v_left]);
+                let a = mesh.faces.add(fa);
+                let fb = mesh.new_face(&[v_s0, v_right, v_s1]);
+                let b = mesh.faces.add(fb);
+                (a, b)
+            } else {
+                let fb = mesh.new_face(&[v_s0, v_right, v_s1]);
+                let b = mesh.faces.add(fb);
+                let fa = mesh.new_face(&[v_s0, v_s1, v_left]);
+                let a = mesh.faces.add(fa);
+                (b, a)
+            };
+            // Add 16 filler faces spread along -X and +X so EdgeA and EdgeB split across leaves.
+            for k in 0..8 {
+                let x_lo = -10.0 - k as f32 * 2.0;
+                let a0 = mesh.positions.add(Vec3::new(x_lo, 0.0, -1.0));
+                let a1 = mesh.positions.add(Vec3::new(x_lo - 1.0, 0.0, 0.0));
+                let a2 = mesh.positions.add(Vec3::new(x_lo, 0.0, 1.0));
+                let fl = mesh.new_face(&[a0, a1, a2]);
+                mesh.faces.add(fl);
+                let x_hi = 10.0 + k as f32 * 2.0;
+                let b0 = mesh.positions.add(Vec3::new(x_hi, 0.0, -1.0));
+                let b1 = mesh.positions.add(Vec3::new(x_hi + 1.0, 0.0, 0.0));
+                let b2 = mesh.positions.add(Vec3::new(x_hi, 0.0, 1.0));
+                let fr = mesh.new_face(&[b0, b1, b2]);
+                mesh.faces.add(fr);
+            }
+            assert!(mesh.faces.count() >= FACE_BVH_MIN_FACES);
+            let bvh = FaceBvh::build(&mesh);
+            let origin = Vec3::new(0.0, 2.0, 0.0);
+            let dir = Vec3::new(0.0, -4.0, 0.0);
+            let bvh_hit = bvh.raycast(origin, dir).expect("bvh raycast hit on shared edge");
+            assert_eq!(bvh_hit.1, first_face, "expected earlier live face (edge_a_first={edge_a_first}), got second={second_face}");
+
+            let mut lin: Option<(f32, u32, [u32; 3])> = None;
+            for (f, face) in mesh.faces.live() {
+                let (first, second) = mesh.query_triangles(face);
+                for corners in std::iter::once(first).chain(second) {
+                    let ids = corners.map(|corner| face.vertices[corner]);
+                    let [a, b, c] = ids.map(|v| mesh.positions.get(v).copied().unwrap_or(Vec3::ZERO));
+                    if let Some(t) = ray_triangle(origin, dir, a, b, c) {
+                        if lin.is_none_or(|(nearest, ..)| t < nearest) {
+                            lin = Some((t, f, ids));
+                        }
+                    }
+                }
+            }
+            assert_eq!(Some(bvh_hit), lin, "FaceBvh::raycast must match linear live() order (edge_a_first={edge_a_first})");
+        }
+
+        // Also exercise EditableMesh:RaycastLocal end-to-end through Luau (16+ faces -> FaceBvh path).
+        let lua = Lua::new();
+        let engine = Engine::new(crate::Options::default()).expect("engine");
+        crate::lua::start(&lua, &engine).expect("start");
+        let script = {
+            let mut state = engine.state.borrow_mut();
+            let class = engine.reflection.class_id("ModuleScript").unwrap();
+            crate::instance::create_named(&mut state, &engine.reflection, class, "Test")
+        };
+        let env = crate::lua::modules::environment(&lua, &engine, script).expect("environment");
+        let chunk = lua
+            .load(
+                r#"
+                local AssetService = game:GetService("AssetService")
+                for _, edgeAFirst in { true, false } do
+                    local m = AssetService:CreateEditableMesh()
+                    local s0 = m:AddVertex(Vector3.new(0, 0, -1))
+                    local s1 = m:AddVertex(Vector3.new(0, 0, 1))
+                    local vl = m:AddVertex(Vector3.new(-2, 0, 0))
+                    local vr = m:AddVertex(Vector3.new(2, 0, 0))
+                    local expected
+                    if edgeAFirst then
+                        expected = m:AddTriangle(s0, s1, vl)
+                        m:AddTriangle(s0, vr, s1)
+                    else
+                        expected = m:AddTriangle(s0, vr, s1)
+                        m:AddTriangle(s0, s1, vl)
+                    end
+                    for k = 0, 7 do
+                        local x = 10 + k * 2
+                        m:AddTriangle(m:AddVertex(Vector3.new(-x, 0, -1)), m:AddVertex(Vector3.new(-x - 1, 0, 0)), m:AddVertex(Vector3.new(-x, 0, 1)))
+                        m:AddTriangle(m:AddVertex(Vector3.new(x, 0, -1)), m:AddVertex(Vector3.new(x + 1, 0, 0)), m:AddVertex(Vector3.new(x, 0, 1)))
+                    end
+                    local face, pt = m:RaycastLocal(Vector3.new(0, 2, 0), Vector3.new(0, -4, 0))
+                    assert(face == expected, "RaycastLocal shared-edge tie mismatch edgeAFirst=" .. tostring(edgeAFirst))
+                    assert(pt == Vector3.zero, "unexpected raycast point: " .. tostring(pt))
+                end
+                "#,
+            )
+            .set_environment(env)
+            .into_function()
+            .expect("compile");
+        chunk.call::<()>(()).expect("RaycastLocal Luau test");
     }
 }
