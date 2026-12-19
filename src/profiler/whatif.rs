@@ -1112,13 +1112,42 @@ impl Clean {
     }
 }
 
+/// With a fixed seed, two comparisons with the same number of paired rounds draw exactly
+/// the same noise estimate. Keep it only for this pool, separate for milliseconds and cycles.
+struct NoisePool {
+    samples: Vec<f64>,
+    levels: FxHashMap<usize, Option<f64>>,
+}
+
+impl NoisePool {
+    fn new(clean: &Clean) -> Self {
+        Self { samples: clean.pool(), levels: FxHashMap::default() }
+    }
+
+    fn level(&mut self, rounds: usize) -> Option<f64> {
+        *self.levels.entry(rounds).or_insert_with(|| stats::noise_level(&self.samples, rounds, stats::NOISE_QUANTILE, stats::NOISE_DRAWS, 0x5eed))
+    }
+
+    // Same verdict as stats::paired, sharing the bootstrap across pairs and input sizes.
+    fn paired(&mut self, d: &[f64], floor: f64, later: bool) -> stats::Paired {
+        let n = d.len();
+        let wins = d.iter().filter(|&&v| v > 0.0).count();
+        let p = stats::sign_tail(wins, n);
+        let alpha = if later { stats::LATER_ALPHA } else { stats::ALPHA };
+        let (estimate, interval) = stats::shift(d, 0.95).map_or((0.0, None), |s| (s.estimate, s.interval));
+        let noise = self.level(n.max(1));
+        let clear = n >= stats::MIN_ROUNDS && p <= alpha && interval.is_some_and(|(low, _)| low > 0.0) && estimate >= noise.unwrap_or(f64::INFINITY).max(floor);
+        stats::Paired { n, wins, p, alpha, estimate, interval, noise, floor, clear }
+    }
+}
+
 /// The paired host-time verdict on b against a at a size: whether b is clearly slower (stats::paired: the sign test, the
 /// shift's interval, the A/A noise at that many rounds and [`HOST_FLOOR`], and how far the size's own A/A pair parted when
 /// it did; a pair looked at again, both having run in added rounds, clears the later, stricter level), and its fastest
 /// round slower too (Clean::fastest_agrees)
-fn host_verdict(clean: &Clean, pool: &[f64], timing: &Timing, size: usize, a: usize, b: usize) -> Option<stats::Paired> {
+fn host_verdict(clean: &Clean, pool: &mut NoisePool, timing: &Timing, size: usize, a: usize, b: usize) -> Option<stats::Paired> {
     let d = clean.ratios(size, a, b)?;
-    let mut verdict = stats::paired(&d, pool, HOST_FLOOR.ln_1p().max(clean.aa_bar(size)), timing.looked_again(size, a, b));
+    let mut verdict = pool.paired(&d, HOST_FLOOR.ln_1p().max(clean.aa_bar(size)), timing.looked_again(size, a, b));
     verdict.clear &= clean.fastest_agrees(size, a, b, verdict.estimate);
     Some(verdict)
 }
@@ -1133,7 +1162,7 @@ fn result_differs(run: &Run) -> bool {
 /// half the A/A noise, or it is a round or two short of the sign test. (size, faster, slower)
 fn undecided_pairs(runs: &[Run], timing: &Timing, spec: &Spec) -> Vec<(usize, usize, usize)> {
     let clean = timing.clean(runs, false);
-    let pool = clean.pool();
+    let mut pool = NoisePool::new(&clean);
     let floor = ms_floor(spec.per_frame);
     let mut out = Vec::new();
     for size in 0..spec.sizes.len() {
@@ -1141,7 +1170,7 @@ fn undecided_pairs(runs: &[Run], timing: &Timing, spec: &Spec) -> Vec<(usize, us
         let candidates: Vec<&Run> = runs.iter().filter(|run| run.size == size && run.status == "ok" && !result_differs(run) && fastest(run).is_finite()).collect();
         let Some(best) = candidates.iter().copied().min_by(|a, b| fastest(a).total_cmp(&fastest(b)).then(a.variant.cmp(&b.variant))) else { continue };
         for other in candidates.iter().filter(|run| run.variant != best.variant) {
-            let Some(verdict) = host_verdict(&clean, &pool, timing, size, best.variant, other.variant) else { continue };
+            let Some(verdict) = host_verdict(&clean, &mut pool, timing, size, best.variant, other.variant) else { continue };
             if verdict.clear {
                 continue;
             }
@@ -2211,7 +2240,7 @@ fn index<'a>(options: &'a Options, spec: &'a Spec, runs: &'a [Run], check: Check
     // the A/A pairs: how far two runs of the same code part at each size, and whether they parted beyond the noise (a size
     // where they did needs a gap beyond theirs: Clean::aa_bar)
     let cleans = (timing.clean(runs, false), timing.clean(runs, true));
-    let pools = (cleans.0.pool(), cleans.1.pool());
+    let mut pools = (NoisePool::new(&cleans.0), NoisePool::new(&cleans.1));
     let mut aa = Vec::new();
     let mut parted: FxHashSet<usize> = FxHashSet::default();
     for (size, n) in sizes.iter().enumerate() {
@@ -2232,7 +2261,7 @@ fn index<'a>(options: &'a Options, spec: &'a Spec, runs: &'a [Run], check: Check
             interval: found.interval.map(|(low, high)| [low.exp(), high.exp()]),
             min_ratio: fastest(&second) / fastest(&first),
             n: d.len(),
-            noise: stats::noise_level(&pools.0, d.len().max(1), stats::NOISE_QUANTILE, stats::NOISE_DRAWS, 0x5eed).map(f64::exp_m1),
+            noise: pools.0.level(d.len().max(1)).map(f64::exp_m1),
             ratio,
             second_ms: second,
             separated,
@@ -2248,8 +2277,8 @@ fn index<'a>(options: &'a Options, spec: &'a Spec, runs: &'a [Run], check: Check
         at_rounds: options.rounds,
         floor: HOST_FLOOR,
         later_alpha: stats::LATER_ALPHA,
-        level: stats::noise_level(&pools.0, options.rounds as usize, stats::NOISE_QUANTILE, stats::NOISE_DRAWS, 0x5eed).map(f64::exp_m1),
-        pool: pools.0.len(),
+        level: pools.0.level(options.rounds as usize).map(f64::exp_m1),
+        pool: pools.0.samples.len(),
         quantile: stats::NOISE_QUANTILE,
         slowed: stats::SLOWED,
     };
@@ -2281,19 +2310,21 @@ fn index<'a>(options: &'a Options, spec: &'a Spec, runs: &'a [Run], check: Check
             // (host time is ordered by the paired rounds its verdicts rest on, not by the fastest round alone: a variant whose
             // rounds put it ahead of the fastest round's leader leads, so the order and the ratios printed agree)
             if host {
-                let (clean, pool) = if metric.key == "host_cycles" { (&cleans.1, &pools.1) } else { (&cleans.0, &pools.0) };
-                (best, value) = paired_leader(&values, (best, value), |a, b| host_verdict(clean, pool, timing, size, a, b).map(|found| found.estimate));
+                let clean = if metric.key == "host_cycles" { &cleans.1 } else { &cleans.0 };
+                (best, value) = paired_leader(&values, (best, value), |a, b| {
+                    Some(stats::shift(&clean.ratios(size, a, b)?, 0.95).map_or(0.0, |s| s.estimate))
+                });
             }
             // (cycles are judged as time at the clock they ran at: host cycles at the timed rounds', the counters' core
             // cycles at the leader's counter runs')
             let floor = Floor { ms: floor_ms, per_frame: spec.per_frame, insns, lookups, cycles_per_ms: if metric.key == "hw_cycles" { run_of(best, size).and_then(|run| run.hw_cycles_per_ms) } else { cycles_per_ms } };
             // b against a (a the best, or the baseline): (b's figure over a's, oriented so above 1 is worse; its interval;
             // clear; material; the rounds) for b worse than a. `both` asks either way (against the baseline)
-            let verdict = |a: usize, a_value: f64, b: usize, b_value: f64, both: bool| -> Verdict {
+            let mut verdict = |a: usize, a_value: f64, b: usize, b_value: f64, both: bool| -> Verdict {
                 let plain = if metric.better == "higher" { (b_value > 0.0).then(|| a_value / b_value) } else { (a_value > 0.0).then(|| b_value / a_value) };
                 let (mut ratio, mut interval, mut rounds, mut clear) = (plain, None, None, false);
                 if host {
-                    let (clean, pool) = if metric.key == "host_cycles" { (&cleans.1, &pools.1) } else { (&cleans.0, &pools.0) };
+                    let (clean, pool) = if metric.key == "host_cycles" { (&cleans.1, &mut pools.1) } else { (&cleans.0, &mut pools.0) };
                     let worse = host_verdict(clean, pool, timing, size, a, b);
                     let better = if both { host_verdict(clean, pool, timing, size, b, a) } else { None };
                     if let Some(found) = &worse {
@@ -3107,14 +3138,26 @@ mod tests {
         slower[4] *= 4.0;
         let runs = vec![run(0, 0, &base), run(1, 0, &same), run(2, 0, &slower)];
         let clean = timing.clean(&runs, false);
-        let pool = clean.pool();
-        assert_eq!(pool.len(), 9);
+        let mut pool = NoisePool::new(&clean);
+        assert_eq!(pool.samples.len(), 9);
         assert_eq!((clean.slowed, clean.timed), (1, 36));
-        let verdict = host_verdict(&clean, &pool, &timing, 0, 0, 1).unwrap();
+        let verdict = host_verdict(&clean, &mut pool, &timing, 0, 0, 1).unwrap();
         assert!(!verdict.clear, "{verdict:?}");
-        let verdict = host_verdict(&clean, &pool, &timing, 0, 0, 2).unwrap();
+        let verdict = host_verdict(&clean, &mut pool, &timing, 0, 0, 2).unwrap();
         assert!(verdict.clear && verdict.n == 8, "the slowed round left out: {verdict:?}");
         assert!((verdict.estimate.exp() - 1.10).abs() < 0.02, "{verdict:?}");
+    }
+
+    #[test]
+    fn shared_noise_matches_fresh_verdicts_for_each_round_count_and_pool() {
+        for samples in [vec![], vec![0.01, -0.02, 0.03, -0.01], vec![0.2, -0.4, 0.3, -0.5]] {
+            let mut pool = NoisePool { samples, levels: FxHashMap::default() };
+            for (n, gap, later) in [(9, 0.1, false), (0, 0.0, false), (6, 0.1, true), (9, -0.2, true), (6, 0.01, false)] {
+                let d = vec![gap; n];
+                assert_eq!(pool.paired(&d, 0.02, later), stats::paired(&d, &pool.samples, 0.02, later));
+            }
+            assert_eq!(pool.levels.len(), 3);
+        }
     }
 
     #[test]
