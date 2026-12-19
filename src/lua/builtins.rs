@@ -327,11 +327,65 @@ const PHASE: c_int = 2;
 /// Waiting on a module's load: ask again when resumed
 const WAITING: ffi::lua_Integer = 1;
 
+#[inline]
+unsafe fn push_cached_require(
+    state: *mut ffi::lua_State,
+    api: &super::raw::Api,
+    engine: &crate::Engine,
+    vm: super::vms::Vm,
+    module: crate::InstanceId,
+) -> bool {
+    unsafe {
+        let refs = engine.modules.borrow();
+        let Some(cached) = refs.cached_result(vm, module) else {
+            return false;
+        };
+        ffi::luaL_checkstack(state, 3, c"require".as_ptr());
+        let pushed = match cached {
+            None | Some(LuaValue::Nil) => {
+                ffi::lua_pushnil(state);
+                true
+            }
+            Some(LuaValue::Boolean(b)) => {
+                ffi::lua_pushboolean(state, c_int::from(*b));
+                true
+            }
+            Some(LuaValue::Integer(n)) => {
+                ffi::lua_pushinteger(state, *n);
+                true
+            }
+            Some(LuaValue::Number(n)) => {
+                ffi::lua_pushnumber(state, *n);
+                true
+            }
+            Some(LuaValue::Vector(v)) => {
+                ffi::lua_pushvector(state, v.x(), v.y(), v.z());
+                true
+            }
+            Some(LuaValue::String(s)) => {
+                let bytes = s.as_bytes();
+                ffi::lua_pushlstring_(state, bytes.as_ptr().cast(), bytes.len());
+                true
+            }
+            Some(other) => api.push_bridged(state, other),
+        };
+        if pushed {
+            drop(refs);
+            crate::profiler::caches::hit(crate::profiler::caches::Cache::Requires);
+            engine.state.borrow().sched.charge(crate::cost::REQUIRE_KEPT);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 unsafe fn require_body(state: *mut ffi::lua_State) -> c_int {
     unsafe {
         ffi::lua_settop(state, TARGET);
-        // Fast path: cached `require(ModuleScript)` returns straight from C (no stack walk in Game/Studio VMs, no RequireBegin call).
-        if ffi::lua_type(state, TARGET) == ffi::LUA_TUSERDATA
+        let kind = ffi::lua_type(state, TARGET);
+        // Fast path 1: cached `require(ModuleScript)` returns straight from C (no stack walk in Game/Studio VMs, no RequireBegin call).
+        if kind == ffi::LUA_TUSERDATA
             && let Some(api) = require_api(state)
             && let Some(module) = super::raw::stack_instance(state, TARGET)
         {
@@ -349,41 +403,45 @@ unsafe fn require_body(state: *mut ffi::lua_State) -> c_int {
             } else {
                 caller_vm_from_stack(state, engine.game_env_meta.get())
             };
-            let refs = engine.modules.borrow();
-            if let Some(cached) = refs.cached_result(vm, module) {
-                ffi::luaL_checkstack(state, 3, c"require".as_ptr());
-                let pushed = match cached {
-                    None | Some(LuaValue::Nil) => {
-                        ffi::lua_pushnil(state);
-                        true
-                    }
-                    Some(LuaValue::Boolean(b)) => {
-                        ffi::lua_pushboolean(state, c_int::from(*b));
-                        true
-                    }
-                    Some(LuaValue::Integer(n)) => {
-                        ffi::lua_pushinteger(state, *n);
-                        true
-                    }
-                    Some(LuaValue::Number(n)) => {
-                        ffi::lua_pushnumber(state, *n);
-                        true
-                    }
-                    Some(LuaValue::Vector(v)) => {
-                        ffi::lua_pushvector(state, v.x(), v.y(), v.z());
-                        true
-                    }
-                    Some(LuaValue::String(s)) => {
-                        let bytes = s.as_bytes();
-                        ffi::lua_pushlstring_(state, bytes.as_ptr().cast(), bytes.len());
-                        true
-                    }
-                    Some(other) => api.push_bridged(state, other),
+            if push_cached_require(state, api, engine, vm, module) {
+                return 1;
+            }
+        } else if kind == ffi::LUA_TSTRING
+            && let Some(api) = require_api(state)
+        {
+            // Fast path 2: cached `require("./..." | "../..." | "@self/..." | "@game/...")` resolves directly in C
+            // without allocating Strings or round-tripping through mlua `RequireBegin`.
+            ffi::luaL_checkstack(state, 5, c"require".as_ptr());
+            let mut len = 0usize;
+            let ptr = ffi::lua_tolstring(state, TARGET, &mut len) as *const u8;
+            let path = if len == 0 { &[] } else { std::slice::from_raw_parts(ptr, len) };
+            let engine = api.engine_ref();
+            if push_calling_env(state) {
+                let caller = if ffi::lua_type(state, -1) == ffi::LUA_TTABLE {
+                    ffi::lua_rawgetfield(state, -1, c"script".as_ptr());
+                    let id = if ffi::lua_type(state, -1) == ffi::LUA_TUSERDATA {
+                        super::raw::stack_instance(state, -1)
+                    } else {
+                        None
+                    };
+                    ffi::lua_pop(state, 1);
+                    id
+                } else {
+                    None
                 };
-                if pushed {
-                    drop(refs);
-                    crate::profiler::caches::hit(crate::profiler::caches::Cache::Requires);
-                    engine.state.borrow().sched.charge(crate::cost::REQUIRE_KEPT);
+                let vm = if !engine.split_vms.get() {
+                    super::vms::Vm::Game
+                } else if super::vms::studio_thread_in(engine, state) {
+                    super::vms::Vm::Studio
+                } else if !engine.has_actor_vm.get() {
+                    super::vms::Vm::Game
+                } else {
+                    super::vms::env_realm(state, engine.game_env_meta.get()).0
+                };
+                ffi::lua_pop(state, 1);
+                if let Some(module) = super::modules::resolve_path_cached(engine, path, caller)
+                    && push_cached_require(state, api, engine, vm, module)
+                {
                     return 1;
                 }
             }

@@ -481,7 +481,7 @@ pub fn rebuild_crossed(lua: &Lua, sent: &Sent) -> LuaResult<LuaValue> {
 fn rebuild_with(lua: &Lua, sent: &Sent, crossed: bool) -> LuaResult<LuaValue> {
     Ok(match sent {
         Sent::Value(LuaValue::Function(_)) if crossed => LuaValue::Function(super::vms::foreign(lua)?),
-        Sent::Value(LuaValue::UserData(held)) if held.is::<super::shared_table::LSharedTable>() => {
+        Sent::Value(LuaValue::UserData(held)) if super::shared_table::is_shared_table(held) => {
             LuaValue::UserData(super::shared_table::fresh_handle(lua, held)?)
         }
         Sent::Value(LuaValue::UserData(held)) if held.is::<super::types::LInstanceHandle>() => super::types::copy_instance_handle(lua, held)?,
@@ -541,9 +541,10 @@ unsafe fn push_sent_on_stack(state: *mut ffi::lua_State, lua: &Lua, engine: &Eng
                 let bytes = s.as_bytes();
                 ffi::lua_pushlstring_(state, bytes.as_ptr().cast(), bytes.len());
             }
-            Sent::Value(LuaValue::UserData(held)) if held.is::<super::shared_table::LSharedTable>() => {
-                let value = LuaValue::UserData(super::shared_table::fresh_handle(lua, held)?);
-                push_bridged_checked(state, engine, &value)?;
+            Sent::Value(LuaValue::UserData(held)) if super::shared_table::is_shared_table(held) => {
+                if !super::shared_table::push_fresh_handle(state, held) {
+                    return Err(LuaError::StackError);
+                }
             }
             Sent::Value(LuaValue::UserData(held)) if held.is::<super::types::LInstanceHandle>() => {
                 let value = super::types::copy_instance_handle(lua, held)?;
@@ -641,7 +642,7 @@ pub(crate) fn sent_value_checked(
             let userdata = lua.create_userdata(Copied(Rc::new(sent))).map_err(|error| error.to_string())?;
             Ok(Value::Lua(Box::new(LuaValue::UserData(userdata))))
         }
-        LuaValue::UserData(held) if held.is::<super::shared_table::LSharedTable>() => {
+        LuaValue::UserData(held) if super::shared_table::is_shared_table(held) => {
             super::shared_table::mark_value(value);
             let userdata = lua.create_userdata(Copied(Rc::new(Sent::Value(value.clone())))).map_err(|error| error.to_string())?;
             Ok(Value::Lua(Box::new(LuaValue::UserData(userdata))))

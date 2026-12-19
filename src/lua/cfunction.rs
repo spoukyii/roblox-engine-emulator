@@ -278,7 +278,7 @@ unsafe fn rust_call(state: *mut ffi::lua_State, kind: Kind) -> c_int {
 }
 
 /// The body's results (the whole stack): a protocol error raised from here, a protocol yield made from here, else returned.
-unsafe fn finish(state: *mut ffi::lua_State) -> c_int {
+pub(crate) unsafe fn finish(state: *mut ffi::lua_State) -> c_int {
     unsafe {
         let count = ffi::lua_gettop(state);
         if count >= 1 && ffi::lua_type(state, 1) == ffi::LUA_TLIGHTUSERDATA && ffi::lua_tolightuserdata(state, 1) == super::signal_marker_ptr() {

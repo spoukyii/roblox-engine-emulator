@@ -729,3 +729,45 @@ fn a_batch_pins_its_hour_for_its_own_jobs_alone() {
     }
     assert_ne!(crate::scheduler::Scheduler::new(&options).epoch_millis, batch_hour, "after the batch, the thread's own hour again");
 }
+
+/// Raw C-API task.* fast paths: 0/1/2 inline args, 3+ args, string/table fallback args, slot reuse, cancel bursts,
+/// and running/normal thread cancel refusal.
+#[test]
+fn task_c_fast_paths_inline_args_cancel_and_errors() {
+    let (lua, engine) = start();
+    run(
+        &lua,
+        &engine,
+        r#"
+        local results = {}
+        -- task.spawn with 0, 1, 2, 3, vector, and table args
+        task.spawn(function() table.insert(results, "s0") end)
+        task.spawn(function(a) table.insert(results, "s1:" .. a) end, 7)
+        task.spawn(function(a, b, c) table.insert(results, "s3:" .. a .. ":" .. b .. ":" .. c.k) end, 1, "x", { k = 9 })
+        -- task.defer with 0, 1, 2 inline args, 3+ primitive args, string args, and table fallback
+        task.defer(function() table.insert(results, "d0") end)
+        task.defer(function(a) table.insert(results, "d1:" .. a) end, 11)
+        task.defer(function(a, b) table.insert(results, "d2:" .. tostring(a) .. ":" .. tostring(b.X)) end, true, Vector3.new(3, 4, 5))
+        task.defer(function(a, b, c) table.insert(results, "d3:" .. a .. b .. c) end, "a", "b", "c")
+        task.defer(function(t) table.insert(results, "dt:" .. t.v) end, { v = 42 })
+        -- task.delay with inline args and cancel burst (> 64 cancels)
+        task.delay(0.01, function(a, b) table.insert(results, "dl:" .. (a + b)) end, 20, 22)
+        for i = 1, 100 do
+            local co = task.delay(0.01, function() table.insert(results, "NEVER") end)
+            task.cancel(co)
+        end
+        -- Cannot cancel running thread
+        local ok, err = pcall(task.cancel, coroutine.running())
+        assert(not ok and tostring(err) == "cannot cancel thread", tostring(err))
+        -- task.wait yields and resumes with elapsed >= 0
+        local waited = task.wait(0.02)
+        assert(type(waited) == "number" and waited >= 0.015, tostring(waited))
+        _G.Results = table.concat(results, ",")
+        "#,
+    );
+    let out = match global(&engine, "Results") {
+        LuaValue::String(s) => s.to_string_lossy(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(out, "s0,s1:7,s3:1:x:9,d0,d1:11,d2:true:3,d3:abc,dt:42,dl:42");
+}

@@ -185,6 +185,9 @@ pub struct LuaRefs {
     pub raw: Option<Rc<raw::Api>>,
     pub enum_items: Vec<Option<LuaAnyUserData>>,
     pub enums: Vec<Option<LuaAnyUserData>>,
+    /// Luau tables mirroring `LEnum` userdata (`id + 1 -> ud` and `ud -> id`) for direct C `__index` lookups.
+    pub enum_objs: Option<LuaTable>,
+    pub enum_obj_ids: Option<LuaTable>,
     pub enums_global: Option<LuaAnyUserData>,
     pub signals: Vec<Option<LuaAnyUserData>>,
     /// Behaviour methods by the (class, name) that defines them
@@ -534,11 +537,20 @@ pub fn enum_value(lua: &Lua, engine: &Engine, id: EnumId) -> LuaResult<LuaValue>
         }
     }
     let userdata = lua.create_any_userdata(types::LEnum(id))?;
-    let mut refs = engine.lua.borrow_mut();
-    if refs.enums.len() <= index {
-        refs.enums.resize(index + 1, None);
+    let (objs, obj_ids) = {
+        let mut refs = engine.lua.borrow_mut();
+        if refs.enums.len() <= index {
+            refs.enums.resize(index + 1, None);
+        }
+        refs.enums[index] = Some(userdata.clone());
+        (refs.enum_objs.clone(), refs.enum_obj_ids.clone())
+    };
+    if let Some(objs) = objs {
+        objs.raw_set(id as i64 + 1, userdata.clone())?;
     }
-    refs.enums[index] = Some(userdata.clone());
+    if let Some(obj_ids) = obj_ids {
+        obj_ids.raw_set(userdata.clone(), id)?;
+    }
     Ok(LuaValue::UserData(userdata))
 }
 

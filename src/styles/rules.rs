@@ -206,7 +206,7 @@ fn held_value(lua: &Lua, engine: &Engine, held: Option<&Held>) -> LuaResult<LuaV
 /// A script's TweenInfo as a transition keeps it
 fn transition_of(engine: &Engine, value: &LuaValue) -> Option<Transition> {
     let LuaValue::UserData(userdata) = value else { return None };
-    let info = userdata.borrow::<LTweenInfo>().ok()?;
+    let info = crate::lua::types::tween_info_of(userdata)?;
     let item = |id| engine.reflection.enum_item_info(id).value as u32;
     Some(Transition {
         time: info.time() as f32,
@@ -230,12 +230,12 @@ fn tween_info(lua: &Lua, engine: &Engine, transition: &Transition) -> LuaResult<
         return Ok(LuaValue::Nil);
     };
     let info = LTweenInfo {
-        time: LuaValue::Number(transition.time as f64),
+        time: transition.time as f64,
         easing_style,
         easing_direction,
-        repeat_count: LuaValue::Number(transition.repeats as f64),
+        repeat_count: transition.repeats as f64,
         reverses: transition.reverses,
-        delay_time: LuaValue::Number(transition.delay as f64),
+        delay_time: transition.delay as f64,
     };
     Ok(LuaValue::UserData(tween_info_value(lua, info)?))
 }

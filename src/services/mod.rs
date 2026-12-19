@@ -1532,7 +1532,7 @@ fn install_run_service(engine: &Rc<Engine>, behaviors: &mut Behaviors, reflectio
                     crate::sort::by(list, |a, b| a.priority.partial_cmp(&b.priority).unwrap_or(std::cmp::Ordering::Equal).then(a.sequence.cmp(&b.sequence)));
                     *snap = Rc::from(list.as_slice());
                 }
-                let userdata = lua.create_any_userdata(crate::lua::types::LConnection(connection))?;
+                let userdata = crate::lua::types::connection_userdata(lua, connection)?;
                 Ok(values([LuaValue::UserData(userdata)]))
             }));
         }

@@ -55,6 +55,8 @@ pub struct Gauge {
     thread: *mut ffi::lua_State,
     /// Slots held at the last count plus what admissions since may have added
     held: Cell<c_int>,
+    /// Threads held in the scheduler's Luau slot table (counted alongside mlua ref slots)
+    extra_held: Cell<c_int>,
     /// [`WORK_LIMIT`] and [`WAIT_LIMIT`] (tests lower them)
     limits: Cell<(c_int, c_int)>,
 }
@@ -81,7 +83,12 @@ impl Gauge {
             .ok()?;
         }
         drop(marker);
-        (!found.is_null()).then(|| Gauge { thread: found, held: Cell::new(SLOTS), limits: Cell::new((WORK_LIMIT, WAIT_LIMIT)) })
+        (!found.is_null()).then(|| Gauge {
+            thread: found,
+            held: Cell::new(SLOTS),
+            extra_held: Cell::new(0),
+            limits: Cell::new((WORK_LIMIT, WAIT_LIMIT)),
+        })
     }
 
     /// Other limits than [`WORK_LIMIT`] and [`WAIT_LIMIT`] (a test's, to reach them with a few thousand threads).
@@ -94,8 +101,14 @@ impl Gauge {
     pub fn count(&self) -> c_int {
         unsafe {
             let top = ffi::lua_gettop(self.thread);
-            (1..=top).filter(|&index| ffi::lua_type(self.thread, index) != ffi::LUA_TNIL).count() as c_int
+            (1..=top).filter(|&index| ffi::lua_type(self.thread, index) != ffi::LUA_TNIL).count() as c_int + self.extra_held.get()
         }
+    }
+
+    /// Adjusts the count of threads held in the scheduler's Luau slot table.
+    #[inline]
+    pub(crate) fn add_extra(&self, delta: c_int) {
+        self.extra_held.set((self.extra_held.get() + delta).max(0));
     }
 
     /// Whether the reference thread has grown to capacity (within 1024 slots of [`SLOTS`]).
@@ -105,7 +118,7 @@ impl Gauge {
 
     /// Whether one more admission stays within `limit` held slots.
     pub fn admits(&self, limit: c_int) -> bool {
-        if unsafe { ffi::lua_gettop(self.thread) } < limit {
+        if unsafe { ffi::lua_gettop(self.thread) } + self.extra_held.get() < limit {
             return true;
         }
         let mut held = self.held.get();
@@ -115,6 +128,27 @@ impl Gauge {
         let admitted = held + PER_ADMISSION <= limit;
         self.held.set(if admitted { held + PER_ADMISSION } else { held });
         admitted
+    }
+}
+
+/// Non-allocating admission check for C-API fast paths (`false` falls back to [`admit`] for the formatted error).
+#[inline]
+pub(crate) fn admits_fast(engine: &Engine, hold: Hold) -> bool {
+    let refs = engine.lua.borrow();
+    let Some(gauge) = refs.gauge.as_ref() else { return true };
+    let (work, wait) = gauge.limits.get();
+    let limit = match hold {
+        Hold::Work => work,
+        Hold::Wait => wait,
+    };
+    gauge.admits(limit)
+}
+
+/// Adjusts the scheduler's parked-thread count on `engine`'s gauge.
+#[inline]
+pub(crate) fn add_extra_held(engine: &Engine, delta: c_int) {
+    if let Some(gauge) = engine.lua.borrow().gauge.as_ref() {
+        gauge.add_extra(delta);
     }
 }
 

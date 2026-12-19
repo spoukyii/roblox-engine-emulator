@@ -11,9 +11,11 @@ use rbx_dom_weak::types::{self as dom, Variant};
 use rustc_hash::FxHashMap;
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
+#[cfg(test)]
+use super::list;
 use super::{
     BEHAVIOR_METHODS, BEHAVIOR_PROPERTIES, ClassId, ClassInfo, DumpEnumItem, EnumId, EnumInfo, EnumItemId, EnumItemInfo, ITEM_ALIASES, NameId,
-    PropertyInfo, Reflection, ScriptType, engine_type, list, text,
+    PropertyInfo, Reflection, ScriptType, engine_type, text,
 };
 use crate::value::Value;
 
@@ -54,6 +56,7 @@ pub fn display_text<'a>(display: &'a [(Box<str>, Box<str>)], key: &str) -> Optio
 }
 
 /// Display data from the dump's `display` table (`[]` when empty).
+#[cfg(test)]
 pub(super) fn display_from_json(value: Option<&serde_json::Value>) -> DisplayData {
     match value {
         Some(serde_json::Value::Object(display)) => {
@@ -106,6 +109,7 @@ pub struct Permits(Box<[(Cow<'static, str>, Box<str>)]>);
 
 impl Permits {
     /// The dump's `permits` table (`[]` when empty), in action order.
+    #[cfg(test)]
     pub(super) fn from_json(value: Option<&serde_json::Value>) -> Permits {
         let Some(serde_json::Value::Object(map)) = value else { return Permits::default() };
         let mut permits: Vec<(Cow<'static, str>, Box<str>)> = map
@@ -166,6 +170,7 @@ pub struct TypeInfo {
     pub instance_type: Option<Box<str>>,
 }
 
+#[cfg(test)]
 impl TypeInfo {
     fn from_json(value: Option<&serde_json::Value>) -> TypeInfo {
         let field = |key: &str| text(value.and_then(|value| value.get(key)));
@@ -194,6 +199,7 @@ pub struct ParameterInfo {
 }
 
 impl ParameterInfo {
+    #[cfg(test)]
     fn from_json(value: &serde_json::Value) -> ParameterInfo {
         ParameterInfo {
             name: text(value.get("name")).unwrap_or("").into(),
@@ -537,15 +543,16 @@ const EVENTS: usize = 1;
 const CALLBACKS: usize = 2;
 const PROPERTIES: usize = 3;
 
-/// A class's own entries of one kind in the dump, by name (the first of a name).
-fn by_name(list: Option<&serde_json::Value>) -> FxHashMap<&str, &serde_json::Value> {
-    let mut found = FxHashMap::default();
-    for member in super::list(list) {
-        if let Some(name) = text(member.get("name")) {
-            found.entry(name).or_insert(member);
+/// Indexes a class's streamed dump entries by `NameId` (first occurrence wins, matching `by_name`).
+fn index_dump_members(reflection: &Reflection, list: &[Option<DumpMember>], map: &mut FxHashMap<NameId, usize>) {
+    map.clear();
+    for (idx, item) in list.iter().enumerate() {
+        if let Some(member) = item
+            && let Some(id) = reflection.name_id(&member.name)
+        {
+            map.entry(id).or_insert(idx);
         }
     }
-    found
 }
 
 impl Members {
@@ -554,20 +561,18 @@ impl Members {
     /// engine member has none). The load made class n of the dump's n-th entry with a name, so entries are matched by place.
     #[inline(never)]
     pub(super) fn build(reflection: &Reflection, dump: &[u8]) -> Members {
-        let classes = serde_json::from_slice::<MemberDump>(dump).map(|dump| dump.classes).unwrap_or_default();
-        let entries: Vec<&MemberClass> = classes.iter().filter(|class| text(class.name.as_ref()).is_some()).collect();
+        let mut entries: Vec<MemberClass> = serde_json::from_slice::<MemberDump>(dump)
+            .map(|dump| dump.classes.into_iter().filter(|class| class.name.is_some()).collect())
+            .unwrap_or_default();
         let mut members = Members::default();
+        members.own.reserve(reflection.classes.len());
+        let mut index_buf: FxHashMap<NameId, usize> = FxHashMap::default();
         for class in &reflection.classes {
-            let entry = if class.reflected { entries.get(class.id as usize).copied() } else { None };
-            let parameters = |member: Option<&serde_json::Value>| -> Box<[ParameterInfo]> {
-                list(member.and_then(|member| member.get("parameters"))).iter().map(ParameterInfo::from_json).collect()
-            };
-            let permits = |member: Option<&serde_json::Value>| Permits::from_json(member.and_then(|member| member.get("permits")));
-            let display = |member: Option<&serde_json::Value>| display_from_json(member.and_then(|member| member.get("display")));
-            let origin = |member: Option<&serde_json::Value>| if member.is_some() { MemberOrigin::Dump } else { MemberOrigin::Engine };
+            let mut entry = if class.reflected { entries.get_mut(class.id as usize) } else { None };
             let mut own = [(0u32, 0u32); 4];
 
-            let dumped = by_name(entry.and_then(|entry| entry.methods.as_ref()));
+            let mut dumped_methods = entry.as_deref_mut().map(|e| std::mem::take(&mut e.methods)).unwrap_or_default();
+            index_dump_members(reflection, &dumped_methods, &mut index_buf);
             own[METHODS].0 = members.methods.len() as u32;
             let behaviour_methods = BEHAVIOR_METHODS
                 .iter()
@@ -576,50 +581,87 @@ impl Members {
                 .filter_map(|name| reflection.name_id(name))
                 .filter(|name| !class.own_methods.contains(name));
             for name in class.own_methods.iter().copied().chain(behaviour_methods) {
-                let member = dumped.get(reflection.name(name)).copied();
+                let member = index_buf.get(&name).and_then(|&idx| dumped_methods[idx].take());
                 members.declared[METHODS].entry((class.id, name)).or_insert(members.methods.len() as u32);
-                members.methods.push(MethodInfo {
-                    name,
-                    owner: class.id,
-                    parameters: parameters(member),
-                    returns: member.map(|member| TypeInfo::from_json(member.get("returns"))),
-                    permits: permits(member),
-                    display: display(member),
-                    origin: origin(member),
-                });
+                let info = match member {
+                    Some(m) => MethodInfo {
+                        name,
+                        owner: class.id,
+                        parameters: m.parameters,
+                        returns: Some(m.returns),
+                        permits: m.permits,
+                        display: m.display,
+                        origin: MemberOrigin::Dump,
+                    },
+                    None => MethodInfo {
+                        name,
+                        owner: class.id,
+                        parameters: Box::new([]),
+                        returns: None,
+                        permits: Permits::default(),
+                        display: Box::new([]),
+                        origin: MemberOrigin::Engine,
+                    },
+                };
+                members.methods.push(info);
             }
             own[METHODS].1 = members.methods.len() as u32;
 
-            let dumped = by_name(entry.and_then(|entry| entry.events.as_ref()));
+            let mut dumped_events = entry.as_deref_mut().map(|e| std::mem::take(&mut e.events)).unwrap_or_default();
+            index_dump_members(reflection, &dumped_events, &mut index_buf);
             own[EVENTS].0 = members.events.len() as u32;
             for &name in &class.own_events {
-                let member = dumped.get(reflection.name(name)).copied();
+                let member = index_buf.get(&name).and_then(|&idx| dumped_events[idx].take());
                 members.declared[EVENTS].entry((class.id, name)).or_insert(members.events.len() as u32);
-                members.events.push(EventInfo {
-                    name,
-                    owner: class.id,
-                    parameters: parameters(member),
-                    permits: permits(member),
-                    display: display(member),
-                    origin: origin(member),
-                });
+                let info = match member {
+                    Some(m) => EventInfo {
+                        name,
+                        owner: class.id,
+                        parameters: m.parameters,
+                        permits: m.permits,
+                        display: m.display,
+                        origin: MemberOrigin::Dump,
+                    },
+                    None => EventInfo {
+                        name,
+                        owner: class.id,
+                        parameters: Box::new([]),
+                        permits: Permits::default(),
+                        display: Box::new([]),
+                        origin: MemberOrigin::Engine,
+                    },
+                };
+                members.events.push(info);
             }
             own[EVENTS].1 = members.events.len() as u32;
 
-            let dumped = by_name(entry.and_then(|entry| entry.callbacks.as_ref()));
+            let mut dumped_callbacks = entry.map(|e| std::mem::take(&mut e.callbacks)).unwrap_or_default();
+            index_dump_members(reflection, &dumped_callbacks, &mut index_buf);
             own[CALLBACKS].0 = members.callbacks.len() as u32;
             for &name in &class.own_callbacks {
-                let member = dumped.get(reflection.name(name)).copied();
+                let member = index_buf.get(&name).and_then(|&idx| dumped_callbacks[idx].take());
                 members.declared[CALLBACKS].entry((class.id, name)).or_insert(members.callbacks.len() as u32);
-                members.callbacks.push(CallbackInfo {
-                    name,
-                    owner: class.id,
-                    parameters: parameters(member),
-                    returns: member.map(|member| TypeInfo::from_json(member.get("returns"))),
-                    permits: permits(member),
-                    display: display(member),
-                    origin: origin(member),
-                });
+                let info = match member {
+                    Some(m) => CallbackInfo {
+                        name,
+                        owner: class.id,
+                        parameters: m.parameters,
+                        returns: Some(m.returns),
+                        permits: m.permits,
+                        display: m.display,
+                        origin: MemberOrigin::Dump,
+                    },
+                    None => CallbackInfo {
+                        name,
+                        owner: class.id,
+                        parameters: Box::new([]),
+                        returns: None,
+                        permits: Permits::default(),
+                        display: Box::new([]),
+                        origin: MemberOrigin::Engine,
+                    },
+                };
+                members.callbacks.push(info);
             }
             own[CALLBACKS].1 = members.callbacks.len() as u32;
 
@@ -953,13 +995,22 @@ struct MemberDump {
     classes: Vec<MemberClass>,
 }
 
-/// A class entry as the member info is built from it: its name and its member lists as JSON values (the rest skipped).
+/// A streamed method, event, or callback entry from the dump (no intermediate `serde_json::Value` tree).
+struct DumpMember {
+    name: Box<str>,
+    parameters: Box<[ParameterInfo]>,
+    returns: TypeInfo,
+    permits: Permits,
+    display: DisplayData,
+}
+
+/// A class entry as the member info is built from it: its name and streamed member lists (the rest skipped).
 #[derive(Default)]
 struct MemberClass {
-    name: Option<serde_json::Value>,
-    events: Option<serde_json::Value>,
-    methods: Option<serde_json::Value>,
-    callbacks: Option<serde_json::Value>,
+    name: Option<String>,
+    events: Vec<Option<DumpMember>>,
+    methods: Vec<Option<DumpMember>>,
+    callbacks: Vec<Option<DumpMember>>,
 }
 
 /// A key of an object the load reads, matched without an allocation.
@@ -984,6 +1035,9 @@ enum Key {
     Engine,
     Enum,
     Instance,
+    Parameters,
+    Returns,
+    Default,
     Other,
 }
 
@@ -1017,6 +1071,9 @@ impl<'de> Deserialize<'de> for Key {
                     "engine" => Key::Engine,
                     "enum" => Key::Enum,
                     "instance" => Key::Instance,
+                    "parameters" => Key::Parameters,
+                    "returns" => Key::Returns,
+                    "default" => Key::Default,
                     _ => Key::Other,
                 })
             }
@@ -2370,6 +2427,200 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for List<T> {
     }
 }
 
+#[derive(Default)]
+struct ParsedTypeInfo(TypeInfo);
+
+impl<'de> Deserialize<'de> for ParsedTypeInfo {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<ParsedTypeInfo, D::Error> {
+        struct TypeVisitor;
+        impl<'de> Visitor<'de> for TypeVisitor {
+            type Value = ParsedTypeInfo;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            scalars_read_empty!(ParsedTypeInfo);
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<ParsedTypeInfo, A::Error> {
+                skip_seq(seq).map(|()| ParsedTypeInfo::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ParsedTypeInfo, A::Error> {
+                let mut script = None;
+                let mut engine = None;
+                let mut enum_name = None;
+                let mut instance_type = None;
+                while let Some(key) = map.next_key::<Key>()? {
+                    match key {
+                        Key::Script => script = map.next_value::<OptText>()?.0,
+                        Key::Engine => engine = map.next_value::<OptText>()?.0,
+                        Key::Enum => enum_name = map.next_value::<OptText>()?.0,
+                        Key::Instance => instance_type = map.next_value::<OptText>()?.0,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ParsedTypeInfo(TypeInfo {
+                    script: script.unwrap_or_default().into_boxed_str(),
+                    engine: engine.unwrap_or_default().into_boxed_str(),
+                    enum_name: enum_name.map(String::into_boxed_str),
+                    instance_type: instance_type.map(String::into_boxed_str),
+                }))
+            }
+        }
+        deserializer.deserialize_any(TypeVisitor)
+    }
+}
+
+#[derive(Default)]
+struct ParsedParam(ParameterInfo);
+
+impl<'de> Deserialize<'de> for ParsedParam {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<ParsedParam, D::Error> {
+        struct ParamVisitor;
+        impl<'de> Visitor<'de> for ParamVisitor {
+            type Value = ParsedParam;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            scalars_read_empty!(ParsedParam);
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<ParsedParam, A::Error> {
+                skip_seq(seq).map(|()| ParsedParam::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ParsedParam, A::Error> {
+                let mut name = None;
+                let mut type_info = TypeInfo::default();
+                let mut default = None;
+                while let Some(key) = map.next_key::<Key>()? {
+                    match key {
+                        Key::Name => name = map.next_value::<OptText>()?.0,
+                        Key::Type => type_info = map.next_value::<ParsedTypeInfo>()?.0,
+                        Key::Default => default = Some(map.next_value::<serde_json::Value>()?),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ParsedParam(ParameterInfo {
+                    name: name.unwrap_or_default().into_boxed_str(),
+                    type_info,
+                    default,
+                }))
+            }
+        }
+        deserializer.deserialize_any(ParamVisitor)
+    }
+}
+
+impl Default for ParameterInfo {
+    fn default() -> Self {
+        ParameterInfo {
+            name: Box::from(""),
+            type_info: TypeInfo::default(),
+            default: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ParamsList(Box<[ParameterInfo]>);
+
+impl<'de> Deserialize<'de> for ParamsList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<ParamsList, D::Error> {
+        struct ParamsVisitor;
+        impl<'de> Visitor<'de> for ParamsVisitor {
+            type Value = ParamsList;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            scalars_read_empty!(ParamsList);
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ParamsList, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<ParsedParam>()? {
+                    items.push(item.0);
+                }
+                Ok(ParamsList(items.into_boxed_slice()))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<ParamsList, A::Error> {
+                skip_map(map).map(|()| ParamsList::default())
+            }
+        }
+        deserializer.deserialize_any(ParamsVisitor)
+    }
+}
+
+struct DumpMemberEntry(Option<DumpMember>);
+
+impl<'de> Deserialize<'de> for DumpMemberEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<DumpMemberEntry, D::Error> {
+        struct MemberVisitor;
+        impl<'de> Visitor<'de> for MemberVisitor {
+            type Value = Option<DumpMember>;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            scalars_read_empty!(Option<DumpMember>);
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Option<DumpMember>, A::Error> {
+                skip_seq(seq).map(|()| None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<DumpMember>, A::Error> {
+                let mut name = None;
+                let mut parameters = Box::new([]) as Box<[ParameterInfo]>;
+                let mut returns = TypeInfo::default();
+                let mut permits = Permits::default();
+                let mut display = Box::new([]) as DisplayData;
+                while let Some(key) = map.next_key::<Key>()? {
+                    match key {
+                        Key::Name => name = map.next_value::<OptText>()?.0,
+                        Key::Parameters => parameters = map.next_value::<ParamsList>()?.0,
+                        Key::Returns => returns = map.next_value::<ParsedTypeInfo>()?.0,
+                        Key::Permits => permits = map.next_value::<DumpPermits>()?.permits,
+                        Key::Display => display = map.next_value::<ParsedDisplay>()?.0,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(name.map(|name| DumpMember {
+                    name: name.into_boxed_str(),
+                    parameters,
+                    returns,
+                    permits,
+                    display,
+                }))
+            }
+        }
+        deserializer.deserialize_any(MemberVisitor).map(DumpMemberEntry)
+    }
+}
+
+#[derive(Default)]
+struct MembersList(Vec<Option<DumpMember>>);
+
+impl<'de> Deserialize<'de> for MembersList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<MembersList, D::Error> {
+        struct MembersListVisitor;
+        impl<'de> Visitor<'de> for MembersListVisitor {
+            type Value = MembersList;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            scalars_read_empty!(MembersList);
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<MembersList, A::Error> {
+                let mut items = Vec::new();
+                while let Some(entry) = seq.next_element::<DumpMemberEntry>()? {
+                    if let Some(member) = entry.0 {
+                        items.push(Some(member));
+                    }
+                }
+                Ok(MembersList(items))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<MembersList, A::Error> {
+                skip_map(map).map(|()| MembersList::default())
+            }
+        }
+        deserializer.deserialize_any(MembersListVisitor)
+    }
+}
+
 impl<'de> Deserialize<'de> for MemberClass {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<MemberClass, D::Error> {
         struct ClassVisitor;
@@ -2386,10 +2637,10 @@ impl<'de> Deserialize<'de> for MemberClass {
                 let mut class = MemberClass::default();
                 while let Some(key) = map.next_key::<Key>()? {
                     match key {
-                        Key::Name => class.name = Some(map.next_value()?),
-                        Key::Events => class.events = Some(map.next_value()?),
-                        Key::Methods => class.methods = Some(map.next_value()?),
-                        Key::Callbacks => class.callbacks = Some(map.next_value()?),
+                        Key::Name => class.name = map.next_value::<OptText>()?.0,
+                        Key::Events => class.events = map.next_value::<MembersList>()?.0,
+                        Key::Methods => class.methods = map.next_value::<MembersList>()?.0,
+                        Key::Callbacks => class.callbacks = map.next_value::<MembersList>()?.0,
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -2934,6 +3185,63 @@ mod tests {
         assert_eq!(reflection.own_events(reflection.class_id("C").unwrap())[0].origin, MemberOrigin::Dump);
         for top in [&br#"[]"#[..], br#"5"#, br#"{"classes": {}}"#, br#"{"classes": 3}"#, br#"{}"#] {
             assert_eq!(read_as_dump(top), read_as_values(top));
+        }
+    }
+
+    #[test]
+    fn streaming_members_build_matches_json_value_reference() {
+        let reflection = Reflection::load().unwrap();
+        let streamed = Members::build(&reflection, crate::data::REFLECTION);
+        // Reference decode through serde_json::Value (pre-streaming algorithm)
+        let raw: serde_json::Value = serde_json::from_slice(crate::data::REFLECTION).unwrap();
+        let entries: Vec<&serde_json::Value> = list(raw.get("classes")).iter().filter(|c| text(c.get("name")).is_some()).collect();
+        fn by_name(list_val: Option<&serde_json::Value>) -> FxHashMap<&str, &serde_json::Value> {
+            let mut found = FxHashMap::default();
+            for member in list(list_val) {
+                if let Some(name) = text(member.get("name")) {
+                    found.entry(name).or_insert(member);
+                }
+            }
+            found
+        }
+        for class in &reflection.classes {
+            let entry = if class.reflected { entries.get(class.id as usize).copied() } else { None };
+            let params_of = |m: Option<&serde_json::Value>| -> Box<[ParameterInfo]> {
+                list(m.and_then(|m| m.get("parameters"))).iter().map(ParameterInfo::from_json).collect()
+            };
+            let permits_of = |m: Option<&serde_json::Value>| Permits::from_json(m.and_then(|m| m.get("permits")));
+            let display_of = |m: Option<&serde_json::Value>| display_from_json(m.and_then(|m| m.get("display")));
+            let origin_of = |m: Option<&serde_json::Value>| if m.is_some() { MemberOrigin::Dump } else { MemberOrigin::Engine };
+
+            let (ms, me) = streamed.own[class.id as usize][METHODS];
+            let dumped = by_name(entry.and_then(|e| e.get("methods")));
+            for info in &streamed.methods[ms as usize..me as usize] {
+                let m = dumped.get(reflection.name(info.name)).copied();
+                assert_eq!(info.parameters, params_of(m), "{}.{}", class.name, reflection.name(info.name));
+                assert_eq!(info.returns, m.map(|m| TypeInfo::from_json(m.get("returns"))), "{}.{}", class.name, reflection.name(info.name));
+                assert_eq!(info.permits, permits_of(m), "{}.{}", class.name, reflection.name(info.name));
+                assert_eq!(info.display, display_of(m), "{}.{}", class.name, reflection.name(info.name));
+                assert_eq!(info.origin, origin_of(m), "{}.{}", class.name, reflection.name(info.name));
+            }
+            let (es, ee) = streamed.own[class.id as usize][EVENTS];
+            let dumped = by_name(entry.and_then(|e| e.get("events")));
+            for info in &streamed.events[es as usize..ee as usize] {
+                let m = dumped.get(reflection.name(info.name)).copied();
+                assert_eq!(info.parameters, params_of(m), "{}.{}", class.name, reflection.name(info.name));
+                assert_eq!(info.permits, permits_of(m), "{}.{}", class.name, reflection.name(info.name));
+                assert_eq!(info.display, display_of(m), "{}.{}", class.name, reflection.name(info.name));
+                assert_eq!(info.origin, origin_of(m), "{}.{}", class.name, reflection.name(info.name));
+            }
+            let (cs, ce) = streamed.own[class.id as usize][CALLBACKS];
+            let dumped = by_name(entry.and_then(|e| e.get("callbacks")));
+            for info in &streamed.callbacks[cs as usize..ce as usize] {
+                let m = dumped.get(reflection.name(info.name)).copied();
+                assert_eq!(info.parameters, params_of(m), "{}.{}", class.name, reflection.name(info.name));
+                assert_eq!(info.returns, m.map(|m| TypeInfo::from_json(m.get("returns"))), "{}.{}", class.name, reflection.name(info.name));
+                assert_eq!(info.permits, permits_of(m), "{}.{}", class.name, reflection.name(info.name));
+                assert_eq!(info.display, display_of(m), "{}.{}", class.name, reflection.name(info.name));
+                assert_eq!(info.origin, origin_of(m), "{}.{}", class.name, reflection.name(info.name));
+            }
         }
     }
 

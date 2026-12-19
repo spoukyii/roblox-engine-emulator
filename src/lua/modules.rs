@@ -2778,6 +2778,55 @@ fn error_result(lua: &Lua, message: String, level: i64) -> LuaResult<LuaMultiVal
     ]))
 }
 
+/// Zero-allocation fast path for cached `require(path)` in `builtins.rs`: walks raw bytes under one DOM borrow
+/// and returns `Some(module)` only when every traversed node is already materialized, the target is a `ModuleScript`,
+/// and it is not harness-owned. Any error, lazy node, or harness-owned module returns `None` so the slow path runs.
+#[inline]
+pub(crate) fn resolve_path_cached(engine: &Engine, path: &[u8], caller: Option<InstanceId>) -> Option<InstanceId> {
+    let sep = path.iter().position(|&b| b == b'/' || b == b'\\');
+    let first = match sep {
+        Some(idx) => &path[..idx],
+        None => path,
+    };
+    let module_script = engine.reflection.k(crate::reflection::KClass::ModuleScript)?;
+    let state = engine.state.borrow();
+    let dom = &state.dom;
+    let (mut current, rest) = if first == b"." || first == b".." {
+        sep?;
+        let start = dom.at(caller?).parent?;
+        (start, path)
+    } else {
+        let alias = first.strip_prefix(b"@")?;
+        let start = if alias.eq_ignore_ascii_case(b"self") {
+            caller?
+        } else if alias.eq_ignore_ascii_case(b"game") {
+            engine.world().game
+        } else {
+            return None;
+        };
+        (start, &path[first.len()..])
+    };
+    for comp in rest.split(|&b| b == b'/' || b == b'\\') {
+        if comp.is_empty() || comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            current = dom.at(current).parent?;
+        } else {
+            if dom.at(current).has(flags::LAZY_PENDING) {
+                return None;
+            }
+            current = dom.find_child(current, comp)?;
+        }
+    }
+    let inst = dom.at(current);
+    if inst.class == module_script && !dom.harness_owned(current) {
+        Some(current)
+    } else {
+        None
+    }
+}
+
 /// Resolves a require-by-string path from the requiring script (`caller`: the calling Luau function's environment's `script`,
 /// None when that is no Instance), as a client does (measured, a 0.747 playing client and a server:
 /// tools/parity/probes/script_env.luau). `./` starts at the script's parent and `../` there too, its own `..` then going up once
@@ -2787,32 +2836,36 @@ fn error_result(lua: &Lua, message: String, level: i64) -> LuaResult<LuaMultiVal
 /// the requiring context when there is none. Without a script the requiring context is a place of its own, with no parent and no
 /// children: `@self` ends there (None), as no module. What the path ends at must be a ModuleScript (require_begin).
 fn resolve_path(engine: &Rc<Engine>, path: &[u8], caller: Option<InstanceId>) -> Result<Option<InstanceId>, String> {
-    let text = String::from_utf8_lossy(path).into_owned();
+    let text = String::from_utf8_lossy(path);
     let fail = |reason: String| format!("error requiring \"{text}\": {reason}");
     let parent_of = |id: Option<InstanceId>| id.and_then(|id| engine.state.borrow().dom.at(id).parent);
     const NO_CONTEXT_PARENT: &str = "could not get parent of requiring context";
-    let path = text.replace('\\', "/");
-    let first = path.split('/').next().unwrap_or("");
+    let sep = text.find(['/', '\\']);
+    let first = match sep {
+        Some(idx) => &text[..idx],
+        None => &*text,
+    };
     // (where the path starts, and its components from there: a `./` or `../` path's own first component included)
     let (mut current, components) = if first == "." || first == ".." {
-        if !path.contains('/') {
+        if sep.is_none() {
             return Err(fail(PREFIX.into()));
         }
         let Some(start) = parent_of(caller) else { return Err(fail(NO_CONTEXT_PARENT.into())) };
-        (Some(start), path.as_str())
+        (Some(start), &*text)
     } else if let Some(alias) = first.strip_prefix('@') {
-        let lower = alias.to_lowercase();
-        let start = match lower.as_str() {
-            "self" => caller,
-            "game" => Some(engine.world().game),
-            _ => return Err(fail(format!("@{lower} is not a valid alias"))),
+        let start = if alias.eq_ignore_ascii_case("self") {
+            caller
+        } else if alias.eq_ignore_ascii_case("game") {
+            Some(engine.world().game)
+        } else {
+            return Err(fail(format!("@{} is not a valid alias", alias.to_lowercase())));
         };
-        (start, &path[first.len()..])
+        (start, &text[first.len()..])
     } else {
         return Err(fail(PREFIX.into()));
     };
     let mut previous: Option<&str> = None;
-    for component in components.split('/') {
+    for component in components.split(['/', '\\']) {
         if component == "." || component.is_empty() {
             continue;
         }
@@ -4204,5 +4257,69 @@ return module
         forget_engine_bytecode(SOURCE);
         drop((bc_a, bc_b, recovered_a, recovered_b, disk));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Cached `require(string)` C fast path: resolves `./`, `../`, `@self`, `@game`, case-insensitive aliases,
+    /// backslashes, redundant slashes/dots, live DOM renames, non-ModuleScript errors, and no-Luau-caller errors.
+    #[test]
+    fn cached_require_by_string_c_fast_path_and_edges() {
+        let engine = Rc::new(crate::Engine::new(crate::Options::default()).unwrap());
+        let lua = Lua::new();
+        super::super::start(&lua, &engine).unwrap();
+        let rs = crate::services::get_service(&engine, engine.world().game, "ReplicatedStorage").unwrap();
+        let folder_cls = engine.reflection.class_id("Folder").unwrap();
+        let mod_cls = engine.reflection.class_id("ModuleScript").unwrap();
+        let (root, sub, mod_a, mod_b, driver) = {
+            let mut state = engine.state.borrow_mut();
+            let root = crate::instance::create_named(&mut state, &engine.reflection, folder_cls, "ReqFast");
+            let sub = crate::instance::create_named(&mut state, &engine.reflection, folder_cls, "Sub");
+            let mod_a = crate::instance::create_named(&mut state, &engine.reflection, mod_cls, "ModA");
+            let mod_b = crate::instance::create_named(&mut state, &engine.reflection, mod_cls, "ModB");
+            let driver = crate::instance::create_named(&mut state, &engine.reflection, mod_cls, "Driver");
+            state.dom.at_mut(mod_a).set_source(Some(Rc::from(&b"return { id = 10 }"[..])));
+            state.dom.at_mut(mod_b).set_source(Some(Rc::from(&b"return { id = 20 }"[..])));
+            (root, sub, mod_a, mod_b, driver)
+        };
+        super::super::instance::set_parent(&engine, root, Some(rs)).unwrap();
+        super::super::instance::set_parent(&engine, sub, Some(root)).unwrap();
+        super::super::instance::set_parent(&engine, mod_a, Some(sub)).unwrap();
+        super::super::instance::set_parent(&engine, mod_b, Some(sub)).unwrap();
+        super::super::instance::set_parent(&engine, driver, Some(root)).unwrap();
+
+        let env = environment(&lua, &engine, driver).unwrap();
+        let chunk = lua
+            .load(
+                r#"
+                -- First require populates cache, subsequent requires hit the C string fast path
+                local a1 = require("./Sub/ModA")
+                local a2 = require("./Sub/ModA")
+                local a3 = require(".\\Sub\\ModA")
+                local a4 = require("././Sub//ModA")
+                local a5 = require("@GAME/ReplicatedStorage/ReqFast/Sub/ModA")
+                local a6 = require("@self/../Sub/ModA")
+                assert(a1 == a2 and a2 == a3 and a3 == a4 and a4 == a5 and a5 == a6 and a1.id == 10)
+                local b1 = require("./Sub/ModB")
+                assert(b1.id == 20 and b1 == require("@game/ReplicatedStorage/ReqFast/Sub/ModB"))
+
+                -- Live DOM rename is immediately visible (no stale path-to-result cache)
+                local subFolder = script.Parent.Sub
+                subFolder.ModA.Name = "ModARenamed"
+                assert(not pcall(require, "./Sub/ModA"))
+                assert(require("./Sub/ModARenamed") == a1)
+
+                -- Non-ModuleScript, invalid alias, bad prefix, and no-Luau-caller error paths
+                assert(not pcall(require, "./Sub"))
+                assert(not pcall(require, "@bogus/ModB"))
+                assert(not pcall(require, "Sub/ModB"))
+                local co = coroutine.create(require)
+                local ok = coroutine.resume(co, "./Sub/ModB")
+                assert(not ok)
+                "#,
+            )
+            .set_name("=Driver")
+            .set_environment(env)
+            .into_function()
+            .unwrap();
+        super::super::globals::call(&lua, &engine, chunk, LuaMultiValue::new()).unwrap().finish(&lua, &engine).unwrap();
     }
 }

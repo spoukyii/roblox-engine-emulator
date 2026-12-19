@@ -521,16 +521,16 @@ fn create(lua: &Lua, engine: &Rc<Engine>, tweens: &Shared, args: &super::Args) -
     }
     let info_ud = match args.get(2) {
         LuaValue::Nil => return raise_plain("Argument 2 missing or nil"),
-        LuaValue::UserData(ud) if ud.is::<LTweenInfo>() => ud.clone(),
+        LuaValue::UserData(ud) if crate::lua::types::tween_info_of(ud).is_some() => ud.clone(),
         LuaValue::String(text) if !text.as_bytes().is_empty() => {
             let time = lua.coerce_number(LuaValue::String(text.clone()))?.unwrap_or(0.0);
             let info = LTweenInfo {
-                time: LuaValue::Number(time),
+                time,
                 easing_style: engine.reflection.enum_item("EasingStyle", "Linear").unwrap_or(0),
                 easing_direction: engine.reflection.enum_item("EasingDirection", "In").unwrap_or(0),
-                repeat_count: LuaValue::Number(0.0),
+                repeat_count: 0.0,
                 reverses: false,
-                delay_time: LuaValue::Number(0.0),
+                delay_time: 0.0,
             };
             crate::lua::types::tween_info_value(lua, info)?
         }
@@ -609,7 +609,7 @@ fn create(lua: &Lua, engine: &Rc<Engine>, tweens: &Shared, args: &super::Args) -
         }
     }
     let data = {
-        let info = info_ud.borrow::<LTweenInfo>()?;
+        let info = crate::lua::types::tween_info_of(&info_ud).ok_or_else(|| LuaError::runtime("TweenInfo expected"))?;
         TweenData {
             target,
             properties,

@@ -588,13 +588,13 @@ local ScheduleWait = R.ScheduleWait
 local ScheduleLegacyWait = R.ScheduleLegacyWait
 
 local Task = {
-	spawn = EngineFunction("spawn", false, false, R.TaskSpawn),
-	defer = EngineFunction("defer", false, false, R.TaskDefer),
-	delay = EngineFunction("delay", false, false, R.TaskDelay),
-	wait = EngineFunction("wait", false, false, ScheduleWait),
+	spawn = R.TaskSpawn,
+	defer = R.TaskDefer,
+	delay = R.TaskDelay,
+	wait = ScheduleWait,
 	-- (the running thread, and one waiting on a coroutine it resumed, cannot be cancelled: Roblox raises this without a
 	-- position; measured in a playing client, Studio 0.744, tools/parity/probes/task_order.luau: R.TaskCancel)
-	cancel = EngineFunction("cancel", false, false, R.TaskCancel),
+	cancel = R.TaskCancel,
 	-- (a parallel handler's thread leaves the phase: actors.rs)
 	synchronize = EngineFunction("synchronize", false, false, R.Synchronize),
 	desynchronize = EngineFunction("desynchronize", false, false, R.Desynchronize),
