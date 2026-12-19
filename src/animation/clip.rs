@@ -331,9 +331,9 @@ impl Clip {
                     direction: tree.enumeration(pose, "EasingDirection").unwrap_or(IN),
                 };
                 if let Some(&idx) = joint_by_name.get(name.as_ref()) {
-                    if joints[idx].parent == &*parent {
+                    if joints[idx].parent == *parent {
                         joints[idx].keys.push(key);
-                    } else if let Some(joint) = joints.iter_mut().find(|joint| joint.name == name.as_ref() && joint.parent == &*parent) {
+                    } else if let Some(joint) = joints.iter_mut().find(|joint| joint.name == name.as_ref() && joint.parent == *parent) {
                         joint.keys.push(key);
                     } else {
                         joints.push(JointTrack { parent: parent.to_string(), name: name.into_owned(), keys: vec![key], rotation: true });
@@ -959,11 +959,22 @@ impl AnimPropIds {
 }
 
 #[inline]
+fn anim_prop_ids(reflection: &crate::Reflection) -> Option<&'static AnimPropIds> {
+    static CACHE: OnceLock<(u64, AnimPropIds)> = OnceLock::new();
+    let id = reflection.unique();
+    if let Some((cached_id, ids)) = CACHE.get() {
+        return (*cached_id == id).then_some(ids);
+    }
+    if crate::Reflection::shared().ok().is_none_or(|shared| shared.unique() != id) {
+        return None;
+    }
+    let (cached_id, ids) = CACHE.get_or_init(|| (id, AnimPropIds::build(reflection)));
+    (*cached_id == id).then_some(ids)
+}
+
+#[inline]
 fn anim_prop_id(reflection: &crate::Reflection, property: &str) -> Option<crate::NameId> {
-    static CACHE: OnceLock<(usize, AnimPropIds)> = OnceLock::new();
-    let ptr = reflection as *const crate::Reflection as usize;
-    let (cached_ptr, ids) = CACHE.get_or_init(|| (ptr, AnimPropIds::build(reflection)));
-    if *cached_ptr == ptr {
+    if let Some(ids) = anim_prop_ids(reflection) {
         match property {
             "Time" => return ids.time,
             "Weight" => return ids.weight,
@@ -1127,5 +1138,26 @@ impl Tree for EngineTree<'_> {
 
     fn with_bytes<R>(&self, node: Self::Node, property: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         Some(f(self.value(node, property)?.as_str()?.as_bytes()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anim_prop_cache_only_uses_shared_reflection_and_ignores_distinct_instances() {
+        let own = crate::Reflection::load().unwrap();
+        let shared = crate::Reflection::shared().unwrap();
+        assert_ne!(own.unique(), shared.unique());
+        assert!(anim_prop_ids(&own).is_none(), "private reflection must not populate or match shared cache");
+        assert_eq!(anim_prop_id(&own, "Time"), own.name_id("Time"));
+        assert!(anim_prop_ids(&shared).is_some(), "shared reflection must populate cache");
+        assert_eq!(anim_prop_id(&shared, "CFrame"), shared.name_id("CFrame"));
+        drop(own);
+        let own2 = crate::Reflection::load().unwrap();
+        assert_ne!(own2.unique(), shared.unique());
+        assert!(anim_prop_ids(&own2).is_none(), "distinct reflection must never collide with cached entry");
+        assert_eq!(anim_prop_id(&own2, "CFrame"), own2.name_id("CFrame"));
     }
 }

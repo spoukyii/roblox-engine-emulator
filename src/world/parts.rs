@@ -231,7 +231,7 @@ fn assembly_tree_walk(
             }
         }
         if children[at].len() > 1 {
-            children[at].sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            children[at].sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
         }
     }
     let mut found = Vec::with_capacity(n);
@@ -362,10 +362,16 @@ impl LooseMeta {
 }
 
 fn loose_meta(reflection: &Reflection) -> Option<&'static LooseMeta> {
-    static CACHE: OnceLock<(usize, Option<LooseMeta>)> = OnceLock::new();
-    let ptr = reflection as *const Reflection as usize;
-    let (cached_ptr, meta) = CACHE.get_or_init(|| (ptr, LooseMeta::build(reflection)));
-    if *cached_ptr == ptr { meta.as_ref() } else { None }
+    static CACHE: OnceLock<(u64, Option<LooseMeta>)> = OnceLock::new();
+    let id = reflection.unique();
+    if let Some((cached_id, meta)) = CACHE.get() {
+        return if *cached_id == id { meta.as_ref() } else { None };
+    }
+    if Reflection::shared().ok().is_none_or(|shared| shared.unique() != id) {
+        return None;
+    }
+    let (cached_id, meta) = CACHE.get_or_init(|| (id, LooseMeta::build(reflection)));
+    if *cached_id == id { meta.as_ref() } else { None }
 }
 
 /// The constraints, Rotate, RotateP and RotateV joints active at `part` (GetJoints lists them beside its joints): (one-attachment
@@ -1161,4 +1167,24 @@ fn attachment_constraints(engine: &Engine, id: InstanceId) -> Vec<InstanceId> {
         found.sort_unstable_by_key(|&held| state.dom.at(held).serial);
     }
     found
+}
+
+#[cfg(test)]
+mod loose_meta_tests {
+    use super::*;
+
+    #[test]
+    fn loose_meta_cache_only_uses_shared_reflection_and_ignores_distinct_instances() {
+        let own = Reflection::load().unwrap();
+        let shared = Reflection::shared().unwrap();
+        assert_ne!(own.unique(), shared.unique());
+        assert!(loose_meta(&own).is_none(), "private reflection must not populate or match shared cache");
+        let meta = loose_meta(&shared).expect("shared reflection must populate cache");
+        assert_eq!(meta.enabled, shared.name_id("Enabled").unwrap());
+        drop(own);
+        let own2 = Reflection::load().unwrap();
+        assert_ne!(own2.unique(), shared.unique());
+        assert!(loose_meta(&own2).is_none(), "distinct reflection must never collide with cached entry");
+        assert!(loose_meta(&shared).is_some());
+    }
 }

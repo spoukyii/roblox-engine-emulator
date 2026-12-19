@@ -398,8 +398,6 @@ fn neck(state: &mut State, reflection: &Reflection, names: &Names, id: InstanceI
         if let Some([t, h, j]) = found {
             kept.neck_ver = (struct_ver, [state.dom.at(t).version, state.dom.at(h).version, state.dom.at(j).version], is_r15);
             kept.neck_none_ver = (u64::MAX, u64::MAX);
-    kept.steady_ready = false;
-    kept.steady_requires_neck = false;
         } else {
             kept.neck_ver = (u64::MAX, [0; 3], false);
             kept.neck_none_ver = (struct_ver, write_ver);

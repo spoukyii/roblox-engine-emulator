@@ -2821,11 +2821,17 @@ struct HotNames {
 }
 
 fn hot_names(reflection: &crate::Reflection) -> Option<&'static HotNames> {
-    static CACHE: std::sync::OnceLock<(usize, HotNames)> = std::sync::OnceLock::new();
-    let ptr = reflection as *const crate::Reflection as usize;
-    let (cached_ptr, names) = CACHE.get_or_init(|| {
+    static CACHE: std::sync::OnceLock<(u64, HotNames)> = std::sync::OnceLock::new();
+    let id = reflection.unique();
+    if let Some((cached_id, names)) = CACHE.get() {
+        return (*cached_id == id).then_some(names);
+    }
+    if crate::Reflection::shared().ok().is_none_or(|shared| shared.unique() != id) {
+        return None;
+    }
+    let (cached_id, names) = CACHE.get_or_init(|| {
         (
-            ptr,
+            id,
             HotNames {
                 transparency: reflection.name_id("Transparency"),
                 local_modifier: reflection.name_id("LocalTransparencyModifier"),
@@ -2835,7 +2841,7 @@ fn hot_names(reflection: &crate::Reflection) -> Option<&'static HotNames> {
             },
         )
     });
-    (*cached_ptr == ptr).then_some(names)
+    (*cached_id == id).then_some(names)
 }
 
 #[inline]
@@ -5526,10 +5532,12 @@ fn playback(inner: &Inner) -> Playback {
     // an attachment or a bone (an Attachment) is never pinned: it goes where its part goes
     let mut carrier_state = vec![0u8; inner.records.len()];
     for (index, record) in inner.records.iter().enumerate() {
-        if record.motion.is_empty() && !record.attachment && let Some(rest) = record.rest {
-            if has_moving_carrier_cached(inner, index, &mut carrier_state) {
-                motion.push(serialize_still_motion_bytes(&encode::cframe_numbers(&rest), &record.path));
-            }
+        if record.motion.is_empty()
+            && !record.attachment
+            && let Some(rest) = record.rest
+            && has_moving_carrier_cached(inner, index, &mut carrier_state)
+        {
+            motion.push(serialize_still_motion_bytes(&encode::cframe_numbers(&rest), &record.path));
         }
     }
     // (stable: equal times keep the order they were made in)
@@ -6196,5 +6204,20 @@ mod sound_writer_tests {
             write_listener_entry(&mut got, time, cframe);
             assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(&expected));
         }
+    }
+
+    #[test]
+    fn hot_names_cache_only_uses_shared_reflection_and_ignores_distinct_instances() {
+        let own = crate::Reflection::load().unwrap();
+        let shared = crate::Reflection::shared().unwrap();
+        assert_ne!(own.unique(), shared.unique());
+        assert!(hot_names(&own).is_none(), "private reflection must not populate or match shared cache");
+        let cached = hot_names(&shared).expect("shared reflection must populate cache");
+        assert_eq!(cached.cframe, shared.name_id("CFrame"));
+        drop(own);
+        let own2 = crate::Reflection::load().unwrap();
+        assert_ne!(own2.unique(), shared.unique());
+        assert!(hot_names(&own2).is_none(), "distinct reflection must never collide with cached entry");
+        assert!(hot_names(&shared).is_some());
     }
 }

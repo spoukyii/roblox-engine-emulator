@@ -308,7 +308,7 @@ fn bump<K: std::hash::Hash + Eq>(map: &mut FxHashMap<K, u64>, key: K) {
     *map.entry(key).or_default() += 1;
 }
 
-fn sort_census_rows(rows: &mut Vec<Json>) {
+fn sort_census_rows(rows: &mut [Json]) {
     if rows.len() <= 1 {
         return;
     }

@@ -4022,7 +4022,7 @@ const ACTIVE_OP_SLOTS: usize = 96;
 #[target_feature(enable = "avx2")]
 unsafe fn any_nonzero_avx2(slice: &[u64]) -> bool {
     use std::arch::x86_64::*;
-    let mut ptr = slice.as_ptr();
+    let ptr = slice.as_ptr();
     let len = slice.len();
     let mut i = 0usize;
     let mut a0 = _mm256_setzero_si256();
@@ -4047,7 +4047,6 @@ unsafe fn any_nonzero_avx2(slice: &[u64]) -> bool {
             tail |= *ptr.add(i);
             i += 1;
         }
-        let _ = &mut ptr;
         tail != 0 || _mm256_testz_si256(acc, acc) == 0
     }
 }
@@ -4064,15 +4063,15 @@ fn any_nonzero(slice: &[u64]) -> bool {
     let mut a1 = 0u64;
     let mut a2 = 0u64;
     let mut a3 = 0u64;
-    let mut chunks = slice.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = slice.as_chunks::<4>();
+    for chunk in chunks {
         a0 |= chunk[0];
         a1 |= chunk[1];
         a2 |= chunk[2];
         a3 |= chunk[3];
     }
     let mut acc = (a0 | a1) | (a2 | a3);
-    for &v in chunks.remainder() {
+    for &v in remainder {
         acc |= v;
     }
     acc != 0
@@ -4297,6 +4296,8 @@ const EXTRA_SCALAR_PRICES: [f64; 24] = [
     0.0,
     0.0,
 ];
+
+const _: () = assert!(LUAU_REHASHED == 0.0 && VECTOR_METHOD == 0.0);
 
 #[inline(always)]
 fn extra_scalars(c: &VmCounters) -> [u64; 24] {

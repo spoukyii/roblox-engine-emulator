@@ -314,10 +314,10 @@ impl Allocations {
         }
         // (the name alone is not enough: any userdata whose metatable's __type is "Instance" gets it too, and only an
         // Instance's own userdata has a slot to read)
-        if is_unresolved {
-            if let Some((index, generation)) = instance_slot(&object, self.instance_tag) {
-                self.deferred.push(Deferred { index, generation, block: pending.block, size: pending.size, phase: pending.phase, sampled: pending.sampled });
-            }
+        if is_unresolved
+            && let Some((index, generation)) = instance_slot(&object, self.instance_tag)
+        {
+            self.deferred.push(Deferred { index, generation, block: pending.block, size: pending.size, phase: pending.phase, sampled: pending.sampled });
         }
     }
 
@@ -1071,7 +1071,9 @@ pub unsafe fn snapshot(state: *mut lua_State, label: &str, frame: u64, seconds: 
         .collect();
     let cmp_cand = |&a: &u32, &b: &u32| retained[b as usize].cmp(&retained[a as usize]).then(a.cmp(&b));
     let keep = top.min(candidates.len());
-    if keep > 0 && keep < candidates.len() {
+    if keep == 0 {
+        candidates.clear();
+    } else if keep < candidates.len() {
         candidates.select_nth_unstable_by(keep - 1, cmp_cand);
         candidates.truncate(keep);
     }
@@ -1230,5 +1232,17 @@ mod tests {
         let resolve = |index: u32, generation: u32| (index == 7 && generation == 3).then(|| "Part".to_string());
         assert_eq!(object_name(&real, tag, Some(&resolve)), "userdata: Instance Part");
         assert_eq!(object_name(&real, tag, None), UNRESOLVED_INSTANCE);
+    }
+
+    #[test]
+    fn snapshot_top_zero_returns_empty_biggest() {
+        let lua = mlua::Lua::new();
+        lua.load("local t = {}; for i = 1, 32 do t[i] = { i, string.rep('x', 32) } end; _G.Held = t").exec().unwrap();
+        let state = lua.state();
+        let non_empty = unsafe { snapshot(state, "top5", 0, 0.0, None, 5) };
+        assert!(!non_empty.biggest.is_empty(), "expected reachable non-root heap objects");
+        assert!(non_empty.biggest.len() <= 5);
+        let empty = unsafe { snapshot(state, "top0", 0, 0.0, None, 0) };
+        assert!(empty.biggest.is_empty(), "top == 0 must yield an empty biggest list");
     }
 }
