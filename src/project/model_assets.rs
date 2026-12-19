@@ -24,7 +24,7 @@ use super::*;
 use serde_json::json;
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ffi::OsString,
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdin, Command, Stdio},
@@ -113,7 +113,7 @@ pub struct ModelAssets {
     root: Option<InstanceId>,
     /// The manifest's aliases of this mount not asked for yet: each key with the path of the model it copies ([`aliases_in`],
     /// [`requested`])
-    aliases: FxHashMap<String, String>,
+    aliases: BTreeMap<String, String>,
     /// A loopback client's copies of the server's instances where bundles wait (the server's mount's, sent at the join or in a
     /// tree): its server imports them when the client looks, and the copy takes what that made (src/loopback/lazy.rs)
     remote: FxHashMap<InstanceId, Vec<String>>,
@@ -1080,12 +1080,15 @@ pub fn requested(engine: &Engine, parent: InstanceId, name: &[u8]) -> Option<Ins
             at = node.parent?;
         }
         path.reverse();
-        let wanted = path.join("/");
+        let mut wanted = path.join("/");
         match assets.aliases.remove(&wanted) {
             Some(model) => Some((wanted, model)),
             None => {
-                let below = format!("{wanted}/");
-                assets.aliases.keys().any(|key| key.starts_with(&below)).then_some(())?;
+                // All aliases below this folder are contiguous. Only the first key at or
+                // beyond the slash-terminated prefix can start such a range.
+                wanted.push('/');
+                let (key, _) = assets.aliases.range::<str, _>((std::ops::Bound::Included(wanted.as_str()), std::ops::Bound::Unbounded)).next()?;
+                key.starts_with(&wanted).then_some(())?;
                 None
             }
         }
@@ -1107,14 +1110,13 @@ pub fn requested(engine: &Engine, parent: InstanceId, name: &[u8]) -> Option<Ins
 /// A module that cannot be found or required, has no `IsUnavailable` function, or raises when asked is reported, and then no
 /// alias is made, as the installer that requires it fails. Without the setting every alias is made.
 fn withhold_by_policy(engine: &Engine) {
-    let (policy, mut aliases) = {
+    let (policy, aliases) = {
         let mut state = engine.state.borrow_mut();
         let assets = &mut state.project.model_assets;
         let Some(policy) = assets.policy.take() else { return };
         let aliases: Vec<(String, String)> = assets.aliases.iter().map(|(key, model)| (key.clone(), model.clone())).collect();
         (policy, aliases)
     };
-    crate::sort::by(&mut aliases, |a, b| a.0.cmp(&b.0));
     let withheld = match policy_verdicts(engine, &policy, &aliases) {
         Ok(withheld) => withheld,
         Err(problem) => {
@@ -2133,16 +2135,17 @@ fn number_field(table: &str, name: &str) -> Option<u64> {
             continue;
         }
         let Some(value) = table[from..].trim_start().strip_prefix('=') else { continue };
-        let digits: String = value.trim_start().chars().take_while(char::is_ascii_digit).collect();
-        if !digits.is_empty() {
-            return digits.parse().ok();
+        let value = value.trim_start();
+        let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            return value[..digits].parse().ok();
         }
     }
     None
 }
 
 /// The string in field `name = "<text>"` of a table's text (not a field whose name ends with it).
-fn string_field(table: &str, name: &str) -> Option<String> {
+fn string_field<'a>(table: &'a str, name: &str) -> Option<&'a str> {
     let mut from = 0;
     while let Some(found) = table[from..].find(name) {
         let at = from + found;
@@ -2153,7 +2156,7 @@ fn string_field(table: &str, name: &str) -> Option<String> {
         let Some(value) = table[from..].trim_start().strip_prefix('=') else { continue };
         let Some(text) = value.trim_start().strip_prefix('"') else { continue };
         let text = &text[..text.find('"')?];
-        return (!text.contains('\\')).then(|| text.to_string());
+        return (!text.contains('\\')).then_some(text);
     }
     None
 }
@@ -2161,20 +2164,25 @@ fn string_field(table: &str, name: &str) -> Option<String> {
 /// The manifest's aliases, `["<key>"] = { AliasOf = "<path>", ... },`: the model at that path, copied to the key's path
 /// as the game's installer copies it. Each key comes with the path its aliases end at: an alias of an alias is followed,
 /// and a loop stops where it closes.
-fn aliases_in(project: &Path) -> FxHashMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(project.join(MANIFEST)) else { return FxHashMap::default() };
-    let direct: FxHashMap<String, String> = text
+fn aliases_in(project: &Path) -> BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(project.join(MANIFEST)) else { return BTreeMap::new() };
+    let direct: FxHashMap<&str, &str> = text
         .lines()
+        .filter(|line| line.contains("AliasOf"))
         .filter_map(|line| {
             let (key, table) = line.trim().strip_prefix("[\"").and_then(|rest| rest.split_once("\"] = "))?;
             (!key.contains('\\')).then_some(())?;
-            Some((key.to_string(), string_field(table, "AliasOf")?))
+            Some((key, string_field(table, "AliasOf")?))
         })
         .collect();
     direct
-        .keys()
-        .map(|key| {
-            let mut at = key.as_str();
+        .iter()
+        .map(|(&key, &target)| {
+            // A direct alias needs no cycle detection.
+            if !direct.contains_key(target) {
+                return (key.to_owned(), target.to_owned());
+            }
+            let mut at = key;
             let mut seen: FxHashSet<&str> = FxHashSet::default();
             while let Some(next) = direct.get(at) {
                 if !seen.insert(at) {
@@ -2182,14 +2190,15 @@ fn aliases_in(project: &Path) -> FxHashMap<String, String> {
                 }
                 at = next;
             }
-            (key.clone(), at.to_string())
+            (key.to_owned(), at.to_owned())
         })
         .collect()
 }
 
 fn short_digest(text: &str) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(text.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
+    let digest = Sha256::digest(text.as_bytes());
+    format!("{:016x}", u64::from_be_bytes(digest[..8].try_into().unwrap()))
 }
 
 /// sha256 of JSON [project folder, key]: the names roblox-ui-renderer's asset helper gives bundle files
@@ -2709,6 +2718,8 @@ mod tests {
         env.set("Assets", lua::instance_value(&vm, &engine, root).unwrap()).unwrap();
         vm.load(r#"
             assert(#Assets.Models:GetChildren() == 2, "a listing makes no alias or alias folder")
+            assert(Assets.Models:FindFirstChild("Rac") == nil, "a partial folder name is not an alias path")
+            assert(Assets.Models:FindFirstChild("RacingZ") == nil, "a missing folder after the last alias")
             local Racing = Assets.Models:FindFirstChild("Racing")
             assert(Racing and Racing.ClassName == "Folder", "the aliases' folder, asked for")
             local Steed = Racing:FindFirstChild("Steed")
@@ -2894,6 +2905,15 @@ mod tests {
         assert_eq!(fetched, ["Machines/Called", "Machines/Read", "Machines/Written"], "a name read fetched nothing");
         engine.state.borrow_mut().project.model_assets.source = None;
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn manifest_numbers_and_digests_keep_their_exact_spelling() {
+        assert_eq!(number_field("AssetVersion = 1, Version = 00012é", "Version"), Some(12));
+        assert_eq!(number_field("Version = 18446744073709551616, Version = 2", "Version"), None);
+        assert_eq!(number_field("Version = false, Version = 7", "Version"), Some(7));
+        assert_eq!(short_digest("abc"), "ba7816bf8f01cfea");
+        assert_eq!(short_digest("hello world"), "b94d27b9934d3e08");
     }
 
     /// The asset version a manifest line pins, as the asset worker names it: fields
