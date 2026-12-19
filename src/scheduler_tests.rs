@@ -730,6 +730,47 @@ fn a_batch_pins_its_hour_for_its_own_jobs_alone() {
     assert_ne!(crate::scheduler::Scheduler::new(&options).epoch_millis, batch_hour, "after the batch, the thread's own hour again");
 }
 
+#[test]
+fn task_cancel_closes_a_waiting_thread_with_finalizers() {
+    let (lua, engine) = start();
+    run(&lua, &engine, r#"
+        local results = {}
+        local co = task.spawn(function()
+            task.wait()
+            table.insert(results, "resumed")
+        end)
+        coroutine.finally(co, function(reason) table.insert(results, reason) end)
+        task.cancel(co)
+        task.cancel(co)
+        task.wait()
+        assert(coroutine.status(co) == "dead")
+        assert(table.concat(results, ",") == "cancelled")
+    "#);
+}
+
+#[test]
+fn invalid_and_already_freed_thread_slots_do_not_corrupt_later_defers() {
+    let (lua, engine) = start();
+    let defer_slot = |slot| engine.state.borrow_mut().sched.defer(scheduler::JobTarget::ThreadSlot(slot), vec![]);
+    defer_slot(42);
+    scheduler::flush_deferred(&lua, &engine).unwrap();
+    run(&lua, &engine, "task.defer(function() end) task.delay(60, function() end)");
+    let held = || engine.lua.borrow().gauge.as_ref().unwrap().count();
+    let before = held();
+    defer_slot(1); // already freed by the first defer
+    defer_slot(0);
+    defer_slot(u32::MAX);
+    scheduler::flush_deferred(&lua, &engine).unwrap();
+    assert_eq!(held(), before); // the pending delay still counts
+    run(&lua, &engine, r#"
+        local order = ""
+        task.defer(function() order ..= "a" end)
+        task.defer(function() order ..= "b" end)
+        task.wait()
+        assert(order == "ab", order)
+    "#);
+}
+
 /// Raw C-API task.* fast paths: 0/1/2 inline args, 3+ args, string/table fallback args, slot reuse, cancel bursts,
 /// and running/normal thread cancel refusal.
 #[test]

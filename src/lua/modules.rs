@@ -2783,6 +2783,8 @@ fn error_result(lua: &Lua, message: String, level: i64) -> LuaResult<LuaMultiVal
 /// and it is not harness-owned. Any error, lazy node, or harness-owned module returns `None` so the slow path runs.
 #[inline]
 pub(crate) fn resolve_path_cached(engine: &Engine, path: &[u8], caller: Option<InstanceId>) -> Option<InstanceId> {
+    // Invalid bytes must go through resolve_path's lossy conversion, even on a cache hit.
+    std::str::from_utf8(path).ok()?;
     let sep = path.iter().position(|&b| b == b'/' || b == b'\\');
     let first = match sep {
         Some(idx) => &path[..idx],
@@ -4257,6 +4259,36 @@ return module
         forget_engine_bytecode(SOURCE);
         drop((bc_a, bc_b, recovered_a, recovered_b, disk));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn cached_require_normalizes_invalid_utf8_like_a_cold_require() {
+        let engine = Rc::new(crate::Engine::new(crate::Options::default()).unwrap());
+        let lua = Lua::new();
+        super::super::start(&lua, &engine).unwrap();
+        super::super::instance::install_test_source_access(&lua, &engine);
+        let driver = {
+            let mut state = engine.state.borrow_mut();
+            let class = engine.reflection.class_id("ModuleScript").unwrap();
+            crate::instance::create_named(&mut state, &engine.reflection, class, "Driver")
+        };
+        let env = environment(&lua, &engine, driver).unwrap();
+        let chunk = lua.load(r#"
+            local function make(name, source)
+                local m = Instance.new("ModuleScript")
+                m.Name = name
+                __setSource(m, source)
+                m.Parent = script
+                return m
+            end
+            local raw = make(string.char(255), "return 1")
+            make(utf8.char(0xfffd), "return 2")
+            local path = "@self/" .. string.char(255)
+            assert(require(path) == 2)
+            assert(require(raw) == 1)
+            assert(require(path) == 2)
+        "#).set_environment(env).into_function().unwrap();
+        super::super::globals::call(&lua, &engine, chunk, LuaMultiValue::new()).unwrap().finish(&lua, &engine).unwrap();
     }
 
     /// Cached `require(string)` C fast path: resolves `./`, `../`, `@self`, `@game`, case-insensitive aliases,

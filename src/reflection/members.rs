@@ -555,6 +555,16 @@ fn index_dump_members(reflection: &Reflection, list: &[Option<DumpMember>], map:
     }
 }
 
+/// The first occurrence moves its metadata out of the dump. Only duplicate names need a clone.
+fn repeat_member<T: Clone>(index: &mut FxHashMap<(ClassId, NameId), u32>, key: (ClassId, NameId), list: &mut Vec<T>) -> bool {
+    let first = *index.entry(key).or_insert(list.len() as u32);
+    if let Some(info) = list.get(first as usize) {
+        list.push(info.clone());
+        return true;
+    }
+    false
+}
+
 impl Members {
     /// The members of every class of `reflection`, from the dump it was read from: its own lists give each class's
     /// members and order (then the methods and properties it has only through behaviours), the dump's entry the rest (an
@@ -581,8 +591,10 @@ impl Members {
                 .filter_map(|name| reflection.name_id(name))
                 .filter(|name| !class.own_methods.contains(name));
             for name in class.own_methods.iter().copied().chain(behaviour_methods) {
+                if repeat_member(&mut members.declared[METHODS], (class.id, name), &mut members.methods) {
+                    continue;
+                }
                 let member = index_buf.get(&name).and_then(|&idx| dumped_methods[idx].take());
-                members.declared[METHODS].entry((class.id, name)).or_insert(members.methods.len() as u32);
                 let info = match member {
                     Some(m) => MethodInfo {
                         name,
@@ -611,8 +623,10 @@ impl Members {
             index_dump_members(reflection, &dumped_events, &mut index_buf);
             own[EVENTS].0 = members.events.len() as u32;
             for &name in &class.own_events {
+                if repeat_member(&mut members.declared[EVENTS], (class.id, name), &mut members.events) {
+                    continue;
+                }
                 let member = index_buf.get(&name).and_then(|&idx| dumped_events[idx].take());
-                members.declared[EVENTS].entry((class.id, name)).or_insert(members.events.len() as u32);
                 let info = match member {
                     Some(m) => EventInfo {
                         name,
@@ -639,8 +653,10 @@ impl Members {
             index_dump_members(reflection, &dumped_callbacks, &mut index_buf);
             own[CALLBACKS].0 = members.callbacks.len() as u32;
             for &name in &class.own_callbacks {
+                if repeat_member(&mut members.declared[CALLBACKS], (class.id, name), &mut members.callbacks) {
+                    continue;
+                }
                 let member = index_buf.get(&name).and_then(|&idx| dumped_callbacks[idx].take());
-                members.declared[CALLBACKS].entry((class.id, name)).or_insert(members.callbacks.len() as u32);
                 let info = match member {
                     Some(m) => CallbackInfo {
                         name,
@@ -3186,6 +3202,26 @@ mod tests {
         for top in [&br#"[]"#[..], br#"5"#, br#"{"classes": {}}"#, br#"{"classes": 3}"#, br#"{}"#] {
             assert_eq!(read_as_dump(top), read_as_values(top));
         }
+    }
+
+    #[test]
+    fn duplicate_dump_members_reuse_the_first_metadata() {
+        let reflection = Reflection::from_dump(br#"{"classes":[{
+            "name":"Duplicate",
+            "methods":[{"name":"M","parameters":[{"name":"first"}]},{"name":"M"}],
+            "events":[{"name":"E","parameters":[{"name":"first"}]},{"name":"E"}],
+            "callbacks":[{"name":"C","parameters":[{"name":"first"}]},{"name":"C"}]
+        }]}"#, None).unwrap();
+        let class = reflection.class_id("Duplicate").unwrap();
+        let methods = reflection.own_methods(class);
+        let events = reflection.own_events(class);
+        let callbacks = reflection.own_callbacks(class);
+        for params in [&methods[0].parameters, &events[0].parameters, &callbacks[0].parameters] {
+            assert_eq!(&*params[0].name, "first");
+        }
+        assert_eq!(methods[0], methods[1]);
+        assert_eq!(events[0], events[1]);
+        assert_eq!(callbacks[0], callbacks[1]);
     }
 
     #[test]

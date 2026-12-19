@@ -211,14 +211,14 @@ impl SchedThreads {
     }
 
     #[inline]
-    fn take_slot(&mut self, slot: u32) -> SlotMeta {
-        let meta = if let Some(entry) = self.slots.get_mut(slot as usize) {
-            std::mem::take(entry)
-        } else {
-            SlotMeta::default()
-        };
+    fn take_slot(&mut self, slot: u32) -> Option<SlotMeta> {
+        // Public ThreadSlot jobs can name an unknown or already released slot.
+        let entry = self.slots.get_mut(slot as usize)?;
+        if entry.ptr == 0 {
+            return None;
+        }
         self.free.push(slot);
-        meta
+        Some(std::mem::take(entry))
     }
 
     #[inline]
@@ -2933,7 +2933,7 @@ unsafe fn take_slot_thread(lua: &Lua, engine: &Engine, slot: u32) -> Option<(*mu
     let (reg_ref, meta) = {
         let mut state = engine.state.borrow_mut();
         let reg_ref = state.sched.sched_threads.reg_ref();
-        let meta = state.sched.sched_threads.take_slot(slot);
+        let meta = state.sched.sched_threads.take_slot(slot)?;
         (reg_ref, meta)
     };
     super::lua::refs::add_extra_held(engine, -1);

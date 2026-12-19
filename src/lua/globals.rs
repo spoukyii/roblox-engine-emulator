@@ -480,9 +480,6 @@ unsafe fn task_spawn_raw(state: *mut ffi::lua_State) -> c_int {
                 if ffi::lua_checkstack(co, nargs + 1) != 0 {
                     ffi::lua_pushvalue(state, 1);
                     ffi::lua_xmove(state, co, 1);
-                    for i in 2..=count {
-                        ffi::lua_xpush(state, co, i);
-                    }
                     let caller_script = super::script_of_thread(state);
                     {
                         let mut eng_state = engine.state.borrow_mut();
@@ -490,6 +487,14 @@ unsafe fn task_spawn_raw(state: *mut ffi::lua_State) -> c_int {
                         if let Some(script) = caller_script {
                             eng_state.sched.set_thread_script_ptr(co as usize, script);
                         }
+                        // A manually resumed coroutine can still carry a retired script's owner.
+                        // Return its child suspended with only the function on the stack.
+                        if !crate::scripts::may_resume_state(&eng_state, co) {
+                            return 1;
+                        }
+                    }
+                    for i in 2..=count {
+                        ffi::lua_xpush(state, co, i);
                     }
                     scheduler::resume_spawned_c(state, engine, co, nargs);
                     return 1;
@@ -624,6 +629,9 @@ unsafe fn task_wait_raw(state: *mut ffi::lua_State) -> c_int {
 }
 
 unsafe fn task_cancel_raw(state: *mut ffi::lua_State) -> c_int {
+    unsafe extern "C" {
+        fn lua_hasfinalizers(thread: *mut ffi::lua_State) -> c_int;
+    }
     // extras: 1 = engine light ud, 2 = slow
     unsafe {
         if ffi::lua_gettop(state) >= 1 && ffi::lua_type(state, 1) == ffi::LUA_TTHREAD {
@@ -631,6 +639,10 @@ unsafe fn task_cancel_raw(state: *mut ffi::lua_State) -> c_int {
             let costatus = ffi::lua_costatus(state, co);
             if costatus != ffi::LUA_CORUN && costatus != ffi::LUA_CONOR {
                 if costatus == ffi::LUA_COSUS {
+                    // Only coroutine.close runs coroutine.finally callbacks with "cancelled".
+                    if lua_hasfinalizers(co) != 0 {
+                        return delegate_task_slow(state, 2);
+                    }
                     ffi::lua_resetthread(co);
                 }
                 let engine = &*(ffi::lua_tolightuserdata(state, cfunction::extra(1)) as *const Engine);

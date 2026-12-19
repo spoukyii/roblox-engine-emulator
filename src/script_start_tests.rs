@@ -270,6 +270,26 @@ fn a_stop_takes_what_the_script_left_waiting_and_a_restart_runs_it_again() {
 }
 
 #[test]
+fn task_spawn_from_a_manually_resumed_retired_thread_stays_suspended() {
+    let (prints, errors) = run(client(), &with_helpers(r#"
+        local PG = game:GetService("Players").LocalPlayer.PlayerGui
+        task.wait()
+        local s = Make("LocalScript", "Retired", [[
+            _G.co = coroutine.create(function()
+                local child = task.spawn(function(arg) _G.L(arg) end, "ran")
+                _G.L(coroutine.status(child))
+                assert(coroutine.resume(child, "manual"))
+            end)
+        ]], PG)
+        task.wait()
+        s.Enabled = false
+        assert(coroutine.resume(_G.co))
+    "#));
+    assert!(errors.is_empty(), "{errors:?}");
+    check(&prints, &["suspended", "manual"]);
+}
+
+#[test]
 fn a_script_that_disables_itself_goes_on_and_what_it_makes_afterwards_runs() {
     let (prints, errors) = run(client(), &with_helpers(r#"
         local PG = game:GetService("Players").LocalPlayer.PlayerGui
