@@ -782,6 +782,12 @@ pub fn may_resume(state: &State, thread: &LuaThread) -> bool {
     state.scripts.retired.is_empty() || !state.scripts.retired(owner(thread))
 }
 
+/// [`may_resume`] for a raw Luau thread pointer.
+#[inline]
+pub(crate) unsafe fn may_resume_state(state: &State, co: *mut mlua::ffi::lua_State) -> bool {
+    state.scripts.retired.is_empty() || !state.scripts.retired(unsafe { lua_getthreadowner(co) })
+}
+
 /// Gives `target` the owner tag and script globals `source` has, using `state` for stack transfer when globals differ.
 ///
 /// # Safety

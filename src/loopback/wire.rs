@@ -244,21 +244,20 @@ fn held(value: &Value) -> Option<Value> {
 }
 
 fn capture_userdata(userdata: &LuaAnyUserData) -> Wire {
-    use crate::lua::types::{LDateTime, LRandom, LTweenInfo};
     if let Some(id) = crate::lua::raw::instance_of_ud(userdata) {
         return Wire::Instance(id);
     }
     if let Some(target) = crate::lua::types::instance_handle_of(&LuaValue::UserData(userdata.clone())) {
         return Wire::Handle(target);
     }
-    if let Ok(random) = userdata.borrow::<LRandom>() {
-        return Wire::Random(random.0.get());
+    if let Some(random) = crate::lua::types::random_state_of(userdata) {
+        return Wire::Random(random);
     }
-    if let Ok(info) = userdata.borrow::<LTweenInfo>() {
+    if let Some(info) = crate::lua::types::tween_info_of(userdata) {
         return Wire::TweenInfo { time: info.time(), style: info.easing_style, direction: info.easing_direction, repeats: info.repeats(), reverses: info.reverses, delay: info.delay() };
     }
-    if let Ok(time) = userdata.borrow::<LDateTime>() {
-        return Wire::DateTime(time.0);
+    if let Some(time) = crate::lua::types::date_time_millis_of(userdata) {
+        return Wire::DateTime(time);
     }
     if let Ok(user) = userdata.borrow::<crate::lua::users::LUser>() {
         return Wire::User(*user);
@@ -503,18 +502,21 @@ pub fn rebuilt(lua: &Lua, engine: &Engine, wire: &Wire, map: &dyn Fn(InstanceId)
 /// A Random, TweenInfo, DateTime, User, keypoint or prelude proxy made in the receiver's VM (a value of its own: no handler shares
 /// another's)
 fn object(lua: &Lua, engine: &Engine, wire: &Wire) -> LuaResult<LuaValue> {
-    use crate::lua::types::{LDateTime, LTweenInfo};
+    use crate::lua::types::LTweenInfo;
     Ok(match wire {
-        Wire::Random(state) => LuaValue::UserData(lua.create_any_userdata(crate::lua::types::random_with_state(engine, *state))?),
-        Wire::TweenInfo { time, style, direction, repeats, reverses, delay } => LuaValue::UserData(lua.create_any_userdata(LTweenInfo {
-            time: LuaValue::Number(*time),
-            easing_style: *style,
-            easing_direction: *direction,
-            repeat_count: LuaValue::Number(*repeats),
-            reverses: *reverses,
-            delay_time: LuaValue::Number(*delay),
-        })?),
-        Wire::DateTime(millis) => LuaValue::UserData(lua.create_any_userdata(LDateTime(*millis))?),
+        Wire::Random(state) => LuaValue::UserData(crate::lua::types::random_userdata(lua, engine, *state)?),
+        Wire::TweenInfo { time, style, direction, repeats, reverses, delay } => LuaValue::UserData(crate::lua::types::tween_info_value(
+            lua,
+            LTweenInfo {
+                time: *time,
+                easing_style: *style,
+                easing_direction: *direction,
+                repeat_count: *repeats,
+                reverses: *reverses,
+                delay_time: *delay,
+            },
+        )?),
+        Wire::DateTime(millis) => LuaValue::UserData(crate::lua::types::date_time_userdata(lua, *millis)?),
         Wire::User(user) => crate::lua::users::value(lua, *user)?,
         Wire::ColorKeypoint(keypoint) => LuaValue::UserData(lune_roblox::datatypes::create::color_sequence_keypoint(lua, *keypoint)?),
         Wire::NumberKeypoint(keypoint) => LuaValue::UserData(lune_roblox::datatypes::create::number_sequence_keypoint(lua, *keypoint)?),

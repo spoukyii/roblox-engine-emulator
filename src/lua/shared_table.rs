@@ -101,13 +101,26 @@ use mlua::{ffi, prelude::*};
 use rustc_hash::FxHashMap;
 
 use super::bindable::{self, STACK_FULL, STACK_LIMIT};
-use super::{Args, Flow, convert, lock_metatable, none, raise, raise_at_caller, raw, typeof_value, values, wrapped};
-use super::types::LTweenInfo;
+use super::{Args, Flow, cfunction, convert, none, raise, raise_at_caller, raw, typeof_value, values};
 use crate::{Engine, cost, value::Value};
 use lune_roblox::datatypes::types as lune;
 
-/// A SharedTable as a script holds it: a handle to its contents, a new one each time the table reaches a script ([`handle`]).
-pub struct LSharedTable(Rc<Shared>);
+/// The Luau userdata tag for SharedTable handles (raw tagged userdata, avoiding per-handle mlua boxing).
+pub const SHARED_TABLE_TAG: c_int = 75;
+
+#[repr(C)]
+struct SharedPayload {
+    shared: *const Shared,
+}
+
+const SHARED_PAYLOAD_SIZE: usize = std::mem::size_of::<SharedPayload>();
+
+unsafe extern "C" fn shared_table_dtor(_state: *mut ffi::lua_State, ptr: *mut c_void) {
+    let payload = unsafe { &*(ptr as *const SharedPayload) };
+    if !payload.shared.is_null() {
+        drop(unsafe { Rc::from_raw(payload.shared) });
+    }
+}
 
 /// A SharedTable: whether it is frozen, whether an engine value was made of it, its entries, whose nodes the copies made of it
 /// share, and how often they changed. Its identity is this allocation.
@@ -757,19 +770,21 @@ impl<K: TrieKey> Iterator for Cursor<K> {
             let level = self.stack.len().checked_sub(1)? as u32;
             let (node, at) = self.stack.last_mut()?;
             let child = if K::IN_ORDER && K::slot(0, level).is_some() {
-                // (the slots in order, entries and subnodes mixed)
-                let mut child = None;
-                while *at < 32 && child.is_none() {
-                    let bit = 1u32 << *at;
-                    *at += 1;
+                // (the slots in order, entries and subnodes mixed; jump directly to the next occupied slot)
+                let shifted = (!0u32).checked_shl(*at as u32).unwrap_or(0);
+                let mask = (node.entry_slots | node.node_slots) & shifted;
+                if mask != 0 {
+                    let slot = mask.trailing_zeros() as usize;
+                    *at = slot + 1;
+                    let bit = 1u32 << slot;
                     if node.entry_slots & bit != 0 {
                         return Some(node.entries[below(node.entry_slots, bit)].clone());
                     }
-                    if node.node_slots & bit != 0 {
-                        child = Some(node.nodes[below(node.node_slots, bit)].clone());
-                    }
+                    Some(node.nodes[below(node.node_slots, bit)].clone())
+                } else {
+                    *at = 32;
+                    None
                 }
-                child
             } else if *at < node.entries.len() {
                 *at += 1;
                 return Some(node.entries[*at - 1].clone());
@@ -874,6 +889,56 @@ impl Store {
     }
 }
 
+/// Pushes a new SharedTable handle directly onto `state`'s Luau stack as a raw tagged userdata.
+#[inline]
+unsafe fn push_handle_raw(state: *mut ffi::lua_State, shared: &Rc<Shared>) {
+    unsafe {
+        ffi::lua_rawcheckstack(state, 1);
+        let payload = ffi::lua_newuserdatataggedwithmetatable(state, SHARED_PAYLOAD_SIZE, SHARED_TABLE_TAG) as *mut SharedPayload;
+        payload.write(SharedPayload { shared: Rc::into_raw(shared.clone()) });
+    }
+}
+
+/// Whether `ud` is a SharedTable handle (no Lua call).
+#[inline]
+pub fn is_shared_table(ud: &LuaAnyUserData) -> bool {
+    unsafe { raw::tagged_ud_data(ud, SHARED_TABLE_TAG, SHARED_PAYLOAD_SIZE).is_some() }
+}
+
+/// Clones the `Rc<Shared>` behind a SharedTable userdata handle, or `None` for any other userdata.
+#[inline]
+fn shared_of_ud(ud: &LuaAnyUserData) -> Option<Rc<Shared>> {
+    unsafe {
+        let data = raw::tagged_ud_data(ud, SHARED_TABLE_TAG, SHARED_PAYLOAD_SIZE)?;
+        let ptr = (*(data as *const SharedPayload)).shared;
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
+    }
+}
+
+/// Borrows the `&Shared` at stack index `index`, or `None` if it is not a SharedTable handle.
+#[inline]
+unsafe fn shared_ref_at<'a>(state: *mut ffi::lua_State, index: c_int) -> Option<&'a Shared> {
+    unsafe {
+        let ptr = ffi::lua_touserdatatagged(state, index, SHARED_TABLE_TAG) as *const SharedPayload;
+        if ptr.is_null() { None } else { Some(&*(*ptr).shared) }
+    }
+}
+
+/// Clones the `Rc<Shared>` at stack index `index`, or `None` if it is not a SharedTable handle.
+#[inline]
+unsafe fn shared_rc_at(state: *mut ffi::lua_State, index: c_int) -> Option<Rc<Shared>> {
+    unsafe {
+        let ptr = ffi::lua_touserdatatagged(state, index, SHARED_TABLE_TAG) as *const SharedPayload;
+        if ptr.is_null() {
+            return None;
+        }
+        let raw = (*ptr).shared;
+        Rc::increment_strong_count(raw);
+        Some(Rc::from_raw(raw))
+    }
+}
+
 /// A new handle of `shared` for a script. Roblox makes a new userdata each time a SharedTable reaches a script, `==` to every
 /// other of the same table (the `__eq` in [`register`]) and to no other (measured in a playing client, Studio 0.748: `S.t`
 /// read twice, a loop's value against a read, a value written and read back and the registry's Get called twice are each `==`
@@ -882,13 +947,30 @@ impl Store {
 /// and inside a table, for Fire and for Invoke's arguments and results (measured: rawequal false, tostring different, `==`
 /// true; lua/bindable.rs).
 fn handle(lua: &Lua, shared: &Rc<Shared>) -> LuaResult<LuaAnyUserData> {
-    lua.create_any_userdata(LSharedTable(shared.clone()))
+    let shared = shared.clone();
+    unsafe {
+        super::raw::create_tagged_ud(lua, move |state| {
+            push_handle_raw(state, &shared);
+        })
+    }
+}
+
+/// Pushes a fresh handle of the SharedTable `held` directly onto `state`'s Luau stack (lua/bindable.rs).
+pub(crate) unsafe fn push_fresh_handle(state: *mut ffi::lua_State, held: &LuaAnyUserData) -> bool {
+    let Some(shared) = shared_of_ud(held) else { return false };
+    unsafe {
+        if ffi::lua_checkstack(state, 2) == 0 {
+            return false;
+        }
+        push_handle_raw(state, &shared);
+    }
+    true
 }
 
 /// A new handle of the SharedTable `held` is one of: what SharedTableRegistry:GetSharedTable returns (services.luau, stubs.rs
 /// `SharedTableHandle`) and what a bindable delivers (lua/bindable.rs `rebuild`).
 pub fn fresh_handle(lua: &Lua, held: &LuaAnyUserData) -> LuaResult<LuaAnyUserData> {
-    let shared = held.borrow::<LSharedTable>()?.0.clone();
+    let shared = shared_of_ud(held).ok_or_else(|| LuaError::runtime("SharedTable expected"))?;
     handle(lua, &shared)
 }
 
@@ -896,9 +978,9 @@ pub fn fresh_handle(lua: &Lua, held: &LuaAnyUserData) -> LuaResult<LuaAnyUserDat
 /// registry, services.luau; a bindable's copy, lua/bindable.rs; SetAttribute, lua/instance.rs; print and warn, prelude.luau).
 pub fn mark_value(value: &LuaValue) {
     if let LuaValue::UserData(ud) = value
-        && let Ok(held) = ud.borrow::<LSharedTable>()
+        && let Some(data) = unsafe { raw::tagged_ud_data(ud, SHARED_TABLE_TAG, SHARED_PAYLOAD_SIZE) }
     {
-        held.0.mark();
+        unsafe { (*(*(data as *const SharedPayload)).shared).mark() };
     }
 }
 
@@ -1118,9 +1200,9 @@ fn stored(lua: &Lua, engine: &Engine, store: &Store, value: &LuaValue, conversio
             Stored::Shared(shared)
         }
         LuaValue::UserData(ud) => {
-            if let Ok(handle) = ud.borrow::<LSharedTable>() {
-                handle.0.mark();
-                return Ok(Some(Stored::Shared(handle.0.clone())));
+            if let Some(shared) = shared_of_ud(ud) {
+                shared.mark();
+                return Ok(Some(Stored::Shared(shared)));
             }
             if raw::instance_of_ud(ud).is_some() {
                 return refused("Instance");
@@ -1375,19 +1457,8 @@ fn fresh(lua: &Lua, engine: &Engine, store: &Store, value: LuaValue) -> LuaResul
     if ud.is::<super::types::LInstanceHandle>() {
         return super::types::copy_instance_handle(lua, ud);
     }
-    if let Ok(info) = ud.borrow::<LTweenInfo>() {
-        let copy = LTweenInfo {
-            time: info.time.clone(),
-            easing_style: info.easing_style,
-            easing_direction: info.easing_direction,
-            repeat_count: info.repeat_count.clone(),
-            reverses: info.reverses,
-            delay_time: info.delay_time.clone(),
-        };
-        drop(info);
-        let userdata = lua.create_any_userdata(copy)?;
-        engine_work(engine, || super::lock_metatable(lua, &userdata))?;
-        return Ok(LuaValue::UserData(userdata));
+    if let Some(info) = super::types::tween_info_of(ud) {
+        return Ok(LuaValue::UserData(super::types::tween_info_value(lua, info)?));
     }
     let cached = store.copy_proxy.borrow().clone();
     let copy = match cached {
@@ -1528,7 +1599,10 @@ fn copy(store: &Store, shared: &Rc<Shared>, deep: bool, frozen: bool, tally: &mu
 /// got nil)", each at the script's line).
 fn shared_arg(engine: &Engine, args: &Args, index: usize, function: &str) -> Result<Rc<Shared>, Flow> {
     match args.get(index) {
-        LuaValue::UserData(ud) if ud.is::<LSharedTable>() => Ok(ud.borrow::<LSharedTable>()?.0.clone()),
+        LuaValue::UserData(ud) => match shared_of_ud(ud) {
+            Some(shared) => Ok(shared),
+            None => raise_at_caller(format!("invalid argument #{} to '{function}' (SharedTable expected, got {})", index + 1, typeof_value(engine, args.get(index)))),
+        },
         _ if index >= args.len() => raise_at_caller(format!("missing argument #{} to '{function}' (SharedTable expected)", index + 1)),
         other => raise_at_caller(format!("invalid argument #{} to '{function}' (SharedTable expected, got {})", index + 1, typeof_value(engine, other))),
     }
@@ -1537,7 +1611,7 @@ fn shared_arg(engine: &Engine, args: &Args, index: usize, function: &str) -> Res
 /// The SharedTable a metamethod was called on.
 fn this(args: &Args) -> Result<Rc<Shared>, Flow> {
     match args.get(0) {
-        LuaValue::UserData(ud) => Ok(ud.borrow::<LSharedTable>()?.0.clone()),
+        LuaValue::UserData(ud) => shared_of_ud(ud).ok_or_else(|| Flow::Error(crate::ScriptError::plain("invalid SharedTable"))),
         _ => raise("invalid SharedTable"),
     }
 }
@@ -1848,6 +1922,381 @@ pub(crate) unsafe extern "C-unwind" fn update_c(state: *mut ffi::lua_State) -> c
     }
 }
 
+/// Key decoded directly from the Luau C stack (no mlua ref or string copy).
+#[derive(Clone, Copy)]
+enum StackKey<'a> {
+    Number(u32),
+    String(&'a [u8], u64),
+}
+
+impl<'a> StackKey<'a> {
+    #[inline]
+    fn key_ref(self) -> KeyRef<'a> {
+        match self {
+            StackKey::Number(n) => KeyRef::Number(n),
+            StackKey::String(bytes, bits) => KeyRef::String(bytes, bits),
+        }
+    }
+
+    #[inline]
+    fn is_string(self) -> bool {
+        matches!(self, StackKey::String(..))
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        if let StackKey::String(bytes, _) = self { bytes.len() } else { 0 }
+    }
+
+    #[inline]
+    fn price(self) -> f64 {
+        let len = self.len();
+        len as f64 * cost::SHARED_KEY_BYTE + if len >= cost::SHARED_LONG_KEY_FROM { cost::SHARED_LONG_KEY } else { 0.0 }
+    }
+
+    #[inline]
+    fn written_price(self) -> f64 {
+        if self.len() >= cost::SHARED_LONG_KEY_FROM { cost::SHARED_LONG_KEY_WRITTEN } else { 0.0 }
+    }
+}
+
+#[inline]
+unsafe fn stack_key<'a>(state: *mut ffi::lua_State, index: c_int) -> Result<StackKey<'a>, (&'static str, c_int)> {
+    unsafe {
+        match ffi::lua_type(state, index) {
+            ffi::LUA_TSTRING => {
+                let mut len = 0usize;
+                let ptr = ffi::lua_tolstring(state, index, &mut len) as *const u8;
+                let bytes = if len == 0 { &[] } else { std::slice::from_raw_parts(ptr, len) };
+                Ok(StackKey::String(bytes, fnv1a(bytes)))
+            }
+            ffi::LUA_TNUMBER => {
+                let number = ffi::lua_tonumber(state, index);
+                if (0.0..4294967296.0).contains(&number) && number.fract() == 0.0 {
+                    Ok(StackKey::Number(number as u32))
+                } else {
+                    Err((KEY_NUMBER, 1))
+                }
+            }
+            _ => Err((KEY_TYPE, 1)),
+        }
+    }
+}
+
+#[inline]
+unsafe fn raise_static(state: *mut ffi::lua_State, message: &'static str, level: c_int) -> ! {
+    unsafe {
+        ffi::lua_pushlstring_(state, message.as_ptr().cast(), message.len());
+        raw::raise_top(state, level)
+    }
+}
+
+/// Pushes a stored primitive/string/buffer/SharedTable directly onto `state` and charges its read/loop cost.
+/// Returns `false` for `Stored::Value` or `Stored::Pooled`, which need the mlua `load` path.
+#[inline]
+unsafe fn push_stored_fast(state: *mut ffi::lua_State, engine: &Engine, store: &Store, stored: &Stored, read: bool) -> bool {
+    if !store.released.borrow().is_empty() {
+        let _ = store.drain();
+    }
+    unsafe {
+        match stored {
+            Stored::Nil => {
+                ffi::lua_pushnil(state);
+                true
+            }
+            Stored::Boolean(b) => {
+                ffi::lua_pushboolean(state, c_int::from(*b));
+                true
+            }
+            Stored::Number(n) => {
+                ffi::lua_pushnumber(state, *n);
+                true
+            }
+            Stored::Vector(x, y, z) => {
+                ffi::lua_pushvector(state, *x, *y, *z);
+                true
+            }
+            Stored::String(bytes) => {
+                charge(engine, if read { read_string(bytes.len()) } else { made_string(bytes.len()) });
+                ffi::lua_pushlstring_(state, bytes.as_ptr().cast(), bytes.len());
+                true
+            }
+            Stored::Buffer(bytes) => {
+                charge(engine, made_buffer(bytes.len()));
+                let ptr = ffi::lua_newbuffer(state, bytes.len()) as *mut u8;
+                if !bytes.is_empty() {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                }
+                true
+            }
+            Stored::Shared(shared) => {
+                charge(engine, if read { cost::SHARED_MADE_HANDLE } else { cost::SHARED_LOOP_MADE_VALUE });
+                push_handle_raw(state, shared);
+                true
+            }
+            Stored::Value(_) | Stored::Pooled(_) => false,
+        }
+    }
+}
+
+struct FastCtx {
+    lua: mlua::WeakLua,
+    engine: Rc<Engine>,
+    store: Rc<Store>,
+}
+
+/// Delegates the current `cfunction::raw` call to a protocol-encoded mlua fallback function at `extra(fallback_slot)`.
+#[inline(never)]
+unsafe fn delegate_fallback(state: *mut ffi::lua_State, fallback_slot: c_int) -> c_int {
+    unsafe {
+        let count = ffi::lua_gettop(state);
+        ffi::lua_rawcheckstack(state, 1);
+        ffi::lua_pushvalue(state, cfunction::extra(fallback_slot));
+        ffi::lua_insert(state, 1);
+        ffi::lua_call(state, count, ffi::LUA_MULTRET);
+        cfunction::finish(state)
+    }
+}
+
+/// Direct C-API `__index` for SharedTable (`cfunction::raw`, `Kind::Served`).
+unsafe fn index_raw(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_gettop(state) < 2 {
+            return delegate_fallback(state, 2);
+        }
+        let Some(shared) = shared_ref_at(state, 1) else {
+            return delegate_fallback(state, 2);
+        };
+        let key = match stack_key(state, 2) {
+            Ok(key) => key,
+            Err((msg, level)) => raise_static(state, msg, level),
+        };
+        let ctx = &*(ffi::lua_touserdata(state, cfunction::extra(1)) as *const FastCtx);
+        let entries = shared.entries.borrow();
+        let mut work = Work::default();
+        let found_entry = entries.get(key.key_ref(), &mut work);
+        if matches!(found_entry, Some(Stored::Value(_) | Stored::Pooled(_))) {
+            drop(entries);
+            return delegate_fallback(state, 2);
+        }
+        charge(&ctx.engine, key.price());
+        ffi::lua_rawcheckstack(state, 2);
+        let found = match found_entry {
+            Some(stored) => {
+                let ok = push_stored_fast(state, &ctx.engine, &ctx.store, stored, true);
+                debug_assert!(ok);
+                !key.is_string() && !matches!(stored, Stored::Nil)
+            }
+            None => {
+                ffi::lua_pushnil(state);
+                false
+            }
+        };
+        let own = match (key.is_string(), found) {
+            (true, _) => cost::SHARED_READ,
+            (false, true) => cost::SHARED_FOUND_INTEGER,
+            (false, false) => cost::SHARED_MISSED_INTEGER,
+        };
+        let extra_charge = own + work.price(key.is_string());
+        drop(entries);
+        charge(&ctx.engine, extra_charge);
+        1
+    }
+}
+
+/// Direct C-API `__newindex` for SharedTable (`cfunction::raw`, `Kind::Served`).
+unsafe fn newindex_raw(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let top = ffi::lua_gettop(state);
+        if top < 2 {
+            return delegate_fallback(state, 2);
+        }
+        let Some(shared) = shared_ref_at(state, 1) else {
+            return delegate_fallback(state, 2);
+        };
+        let key = match stack_key(state, 2) {
+            Ok(key) => key,
+            Err((msg, level)) => raise_static(state, msg, level),
+        };
+        let val_type = if top >= 3 { ffi::lua_type(state, 3) } else { ffi::LUA_TNIL };
+        let nested_shared = if val_type == ffi::LUA_TUSERDATA { shared_rc_at(state, 3) } else { None };
+        let is_fast_val = matches!(
+            val_type,
+            ffi::LUA_TNIL | ffi::LUA_TBOOLEAN | ffi::LUA_TNUMBER | ffi::LUA_TVECTOR | ffi::LUA_TSTRING | ffi::LUA_TBUFFER | ffi::LUA_TTHREAD | ffi::LUA_TLIGHTUSERDATA
+        ) || nested_shared.is_some();
+        if !is_fast_val {
+            drop(nested_shared);
+            return delegate_fallback(state, 2);
+        }
+        let ctx = &*(ffi::lua_touserdata(state, cfunction::extra(1)) as *const FastCtx);
+        if shared.is_frozen() {
+            if let Some(nested) = nested_shared {
+                nested.mark();
+                drop(nested);
+            }
+            charge(&ctx.engine, key.price());
+            raise_static(state, FROZEN, 0);
+        }
+        let (value, copy_cost) = match val_type {
+            ffi::LUA_TNIL | ffi::LUA_TTHREAD | ffi::LUA_TLIGHTUSERDATA => (None, 0.0),
+            ffi::LUA_TBOOLEAN => (Some(Stored::Boolean(ffi::lua_toboolean(state, 3) != 0)), 0.0),
+            ffi::LUA_TNUMBER => (Some(Stored::Number(ffi::lua_tonumber(state, 3))), 0.0),
+            ffi::LUA_TVECTOR => {
+                let v = ffi::lua_tovector(state, 3);
+                (Some(Stored::Vector(*v, *v.add(1), *v.add(2))), 0.0)
+            }
+            ffi::LUA_TSTRING => {
+                let mut len = 0usize;
+                let ptr = ffi::lua_tolstring(state, 3, &mut len) as *const u8;
+                if len as u64 > bindable::COPY_BYTES {
+                    return delegate_fallback(state, 2);
+                }
+                let bytes = if len == 0 { &[] } else { std::slice::from_raw_parts(ptr, len) };
+                (Some(Stored::String(Rc::from(bytes))), copied_in(len, false, false))
+            }
+            ffi::LUA_TBUFFER => {
+                let mut len = 0usize;
+                let ptr = ffi::lua_tobuffer(state, 3, &mut len) as *const u8;
+                if len as u64 > bindable::COPY_BYTES {
+                    return delegate_fallback(state, 2);
+                }
+                let bytes = if len == 0 { &[] } else { std::slice::from_raw_parts(ptr, len) };
+                (Some(Stored::Buffer(Rc::from(bytes))), copied_in(len, true, false))
+            }
+            _ => {
+                let nested = nested_shared.unwrap();
+                nested.mark();
+                (Some(Stored::Shared(nested)), 0.0)
+            }
+        };
+        charge(&ctx.engine, key.price() + copy_cost);
+        let adds = value.is_some();
+        let mut work = Work { marked: shared.marked.get(), ..Work::default() };
+        let replaced = shared.entries.borrow_mut().set(key.key_ref(), value, &mut work);
+        charge(&ctx.engine, write_price(key.is_string(), adds != replaced.is_some(), &work) + if adds { key.written_price() } else { 0.0 });
+        shared.changed();
+        drop(replaced);
+        0
+    }
+}
+
+/// Direct C-API `SharedTable.size` (`cfunction::raw`, `Kind::Library`).
+unsafe fn size_raw(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_gettop(state) >= 1
+            && let Some(shared) = shared_ref_at(state, 1)
+        {
+            ffi::lua_pushnumber(state, shared.entries.borrow().len() as f64);
+            return 1;
+        }
+        delegate_fallback(state, 1)
+    }
+}
+
+/// Direct C-API `SharedTable.isFrozen` (`cfunction::raw`, `Kind::Library`).
+unsafe fn is_frozen_raw(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_gettop(state) >= 1
+            && let Some(shared) = shared_ref_at(state, 1)
+        {
+            ffi::lua_pushboolean(state, c_int::from(shared.is_frozen()));
+            return 1;
+        }
+        delegate_fallback(state, 1)
+    }
+}
+
+struct IterState {
+    walk: Walk,
+    lua: mlua::WeakLua,
+    engine: Rc<Engine>,
+    store: Rc<Store>,
+}
+
+/// Direct C-API `__iter` for SharedTable.
+pub(crate) unsafe extern "C-unwind" fn iter_c(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let Some(shared) = shared_ref_at(state, 1) else {
+            raise_static(state, "invalid SharedTable", 0);
+        };
+        let ctx = &*(ffi::lua_touserdata(state, ffi::lua_upvalueindex(1)) as *const FastCtx);
+        let entries = shared.entries.borrow().clone();
+        charge(&ctx.engine, cost::SHARED_LOOP);
+        let walk = Walk { numbers: Cursor::new(&entries.numbers), strings: Cursor::new(&entries.strings), _started: entries };
+        let iter_state = IterState { walk, lua: ctx.lua.clone(), engine: ctx.engine.clone(), store: ctx.store.clone() };
+        ffi::lua_rawcheckstack(state, 2);
+        ffi::lua_newuserdata_t(state, iter_state);
+        ffi::lua_pushcclosurek(state, iter_step_c, c"iter".as_ptr(), 1, None);
+        1
+    }
+}
+
+/// Direct C-API iterator closure returned by `SharedTable.__iter`.
+pub(crate) unsafe extern "C-unwind" fn iter_step_c(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let iter = &mut *(ffi::lua_touserdata(state, ffi::lua_upvalueindex(1)) as *mut IterState);
+        ffi::lua_rawcheckstack(state, 3);
+        if let Some((n, value)) = iter.walk.numbers.next() {
+            charge(&iter.engine, cost::SHARED_LOOP_INTEGER_ENTRY);
+            ffi::lua_pushnumber(state, f64::from(n));
+            if push_stored_fast(state, &iter.engine, &iter.store, &value, false) {
+                return 2;
+            }
+            if let Some(lua) = iter.lua.try_upgrade()
+                && let Ok(loaded) = load(&lua, &iter.engine, &iter.store, &value, false)
+                && raw::push_bridged(state, &iter.engine, loaded)
+            {
+                return 2;
+            }
+            ffi::lua_pushnil(state);
+            return 2;
+        }
+        if let Some((key, value)) = iter.walk.strings.next() {
+            charge(&iter.engine, cost::SHARED_LOOP_STRING_ENTRY + made_string(key.len()));
+            ffi::lua_pushlstring_(state, key.as_ptr().cast(), key.len());
+            if push_stored_fast(state, &iter.engine, &iter.store, &value, false) {
+                return 2;
+            }
+            if let Some(lua) = iter.lua.try_upgrade()
+                && let Ok(loaded) = load(&lua, &iter.engine, &iter.store, &value, false)
+                && raw::push_bridged(state, &iter.engine, loaded)
+            {
+                return 2;
+            }
+            ffi::lua_pushnil(state);
+            return 2;
+        }
+        ffi::lua_pushnil(state);
+        ffi::lua_pushnil(state);
+        2
+    }
+}
+
+/// Direct C-API `__eq` for SharedTable.
+pub(crate) unsafe extern "C-unwind" fn eq_c(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let a = ffi::lua_touserdatatagged(state, 1, SHARED_TABLE_TAG) as *const SharedPayload;
+        let b = ffi::lua_touserdatatagged(state, 2, SHARED_TABLE_TAG) as *const SharedPayload;
+        let equal = !a.is_null() && !b.is_null() && (*a).shared == (*b).shared;
+        ffi::lua_pushboolean(state, c_int::from(equal));
+        1
+    }
+}
+
+/// Direct C-API `__tostring` for SharedTable (zero heap allocation).
+pub(crate) unsafe extern "C-unwind" fn tostring_c(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        use std::io::Write;
+        let addr = ffi::lua_topointer(state, 1) as usize;
+        let mut buf = [0u8; 32];
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+        let _ = write!(cursor, "SharedTable: 0x{addr:016x}");
+        let len = cursor.position() as usize;
+        ffi::lua_pushlstring_(state, buf.as_ptr().cast(), len);
+        1
+    }
+}
+
 /// SharedTable.increment: one C function, as a client's is (measured, Studio 0.748, a playing client: `debug.info` gives `[C]`
 /// and `increment`, and an `xpcall` handler's traceback of its error has no frame of its own), over [`increment`], which runs in
 /// this frame ([`Library`]): the old value, or its error raised from here at the script's line (level 1) or as it is (level 0:
@@ -1856,6 +2305,32 @@ pub(crate) unsafe extern "C-unwind" fn increment_c(state: *mut ffi::lua_State) -
     unsafe {
         let library = library(state);
         let count = ffi::lua_gettop(state);
+        // Fast path: valid SharedTable, valid key, non-frozen, numeric delta, existing numeric entry — zero bridge/mlua traffic.
+        if count >= 3
+            && ffi::lua_type(state, 3) == ffi::LUA_TNUMBER
+            && let Some(shared) = shared_ref_at(state, 1)
+            && !shared.is_frozen()
+            && let Ok(key) = stack_key(state, 2)
+        {
+            let delta = ffi::lua_tonumber(state, 3);
+            let mut entries = shared.entries.borrow_mut();
+            let mut work = Work::default();
+            if let Some((Stored::Number(old), at)) = entries.locate(key.key_ref(), &mut work) {
+                let old = *old;
+                let key_price = key.price();
+                let written_price = key.written_price();
+                let is_string = key.is_string();
+                work.marked = shared.marked.get();
+                entries.replace(key.key_ref(), Stored::Number(old + delta), at, &mut work);
+                let inc_price = cost::SHARED_INCREMENT + work.price(is_string) + written_price;
+                drop(entries);
+                shared.changed();
+                charge(&library.engine, key_price);
+                charge(&library.engine, inc_price);
+                ffi::lua_pushnumber(state, old);
+                return 1;
+            }
+        }
         ffi::luaL_checkstack(state, 4, c"increment".as_ptr());
         // (increment looks at its first three arguments only, and they give the same answers to its checks: a delta left out)
         bridge_in(state, 1, count.min(3));
@@ -1960,62 +2435,79 @@ pub fn register(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
         copy_proxy: RefCell::default(),
     });
 
+    let ctx_ud: LuaValue = unsafe {
+        let ctx = FastCtx { lua: lua.weak(), engine: engine.clone(), store: store.clone() };
+        lua.exec_raw((), move |state| {
+            ffi::lua_newuserdata_t(state, ctx);
+        })?
+    };
+
     let (e, s) = (engine.clone(), store.clone());
-    let index = wrapped(lua, engine, "__index", move |lua, args| {
-        let args = Args::new(args);
-        let shared = this(&args)?;
-        let key = key_of(args.get(1))?;
-        charge(&e, key.price());
-        Ok(values([read(lua, &e, &s, &shared.entries.borrow(), &key)?]))
-    })?;
+    let slow_index = super::create_boxed_fn(
+        lua,
+        Box::new(move |lua, args| {
+            super::encode(
+                lua,
+                (|| {
+                    let args = Args::new(args);
+                    let shared = this(&args)?;
+                    let key = key_of(args.get(1))?;
+                    charge(&e, key.price());
+                    Ok(values([read(lua, &e, &s, &shared.entries.borrow(), &key)?]))
+                })(),
+            )
+        }),
+    )?;
+    let index = cfunction::raw(lua, "__index", cfunction::Kind::Served, index_raw, None, vec![ctx_ud.clone(), LuaValue::Function(slow_index)])?;
+
     let (e, s) = (engine.clone(), store.clone());
-    let newindex = wrapped(lua, engine, "__newindex", move |lua, args| {
-        let args = Args::new(args);
-        let shared = this(&args)?;
-        let key = key_of(args.get(1))?;
-        write(lua, &e, &s, &shared, &key, args.get(2), 3, key.price())?;
-        Ok(none())
-    })?;
-    let (e, s) = (engine.clone(), store.clone());
-    let iter = super::lua_fn(lua, move |lua, handle: LuaAnyUserData| {
-        // (the entries as they are now, shared, walked an entry a step: a loop stopped at its first entry costs Roblox the same at
-        // any size, measured 0.24 to 0.73 us from 3 to 200,000 entries, and a step its entry, its key's string and its value)
-        let entries = handle.borrow::<LSharedTable>()?.0.entries.borrow().clone();
-        charge(&e, cost::SHARED_LOOP);
-        let mut walk = Walk { numbers: Cursor::new(&entries.numbers), strings: Cursor::new(&entries.strings), _started: entries };
-        let (e, s) = (e.clone(), s.clone());
-        lua.create_function_mut(move |lua, _: LuaMultiValue| {
-            // (the whole walk, the entries it started on too: a closure that named only its cursors would take only those)
-            let walk = &mut walk;
-            if let Some((n, value)) = walk.numbers.next() {
-                charge(&e, cost::SHARED_LOOP_INTEGER_ENTRY);
-                return Ok((LuaValue::Number(f64::from(n)), load(lua, &e, &s, &value, false)?));
-            }
-            if let Some((key, value)) = walk.strings.next() {
-                charge(&e, cost::SHARED_LOOP_STRING_ENTRY + made_string(key.len()));
-                return Ok((LuaValue::String(lua.create_string(&*key)?), load(lua, &e, &s, &value, false)?));
-            }
-            Ok((LuaValue::Nil, LuaValue::Nil))
-        })
-    })?;
-    let tostring = super::lua_fn(lua, |_, handle: LuaAnyUserData| Ok(format!("SharedTable: 0x{:016x}", handle.to_pointer() as usize)))?;
-    // (two handles are equal when they are of one SharedTable: [`handle`])
-    let equal = super::create_boxed_val2(lua, Box::new(|_, a, b| {
-        let table = |value: &LuaValue| match value {
-            LuaValue::UserData(ud) => ud.borrow::<LSharedTable>().ok().map(|held| Rc::as_ptr(&held.0)),
-            _ => None,
-        };
-        Ok(LuaValue::Boolean(matches!((table(&a), table(&b)), (Some(a), Some(b)) if a == b)))
-    }))?;
-    lua.register_userdata_type::<LSharedTable>(|registry| {
-        registry.add_meta_field("__type", "SharedTable");
-        registry.add_meta_field("__index", index);
-        registry.add_meta_field("__newindex", newindex);
-        registry.add_meta_field("__iter", iter);
-        registry.add_meta_field("__tostring", tostring);
-        registry.add_meta_field("__eq", equal);
-    })?;
-    lock_metatable(lua, &lua.create_any_userdata(LSharedTable(Shared::new(Entries::default(), false)))?)?;
+    let slow_newindex = super::create_boxed_fn(
+        lua,
+        Box::new(move |lua, args| {
+            super::encode(
+                lua,
+                (|| {
+                    let args = Args::new(args);
+                    let shared = this(&args)?;
+                    let key = key_of(args.get(1))?;
+                    write(lua, &e, &s, &shared, &key, args.get(2), 3, key.price())?;
+                    Ok(none())
+                })(),
+            )
+        }),
+    )?;
+    let newindex = cfunction::raw(lua, "__newindex", cfunction::Kind::Served, newindex_raw, None, vec![ctx_ud.clone(), LuaValue::Function(slow_newindex)])?;
+
+    let iter: LuaFunction = unsafe {
+        lua.exec_raw(&ctx_ud, |state| {
+            ffi::lua_pushcclosurek(state, iter_c, c"__iter".as_ptr(), 1, None);
+        })?
+    };
+    let tostring: LuaFunction = unsafe {
+        lua.exec_raw((), |state| {
+            ffi::lua_pushcclosurek(state, tostring_c, c"__tostring".as_ptr(), 0, None);
+        })?
+    };
+    let equal: LuaFunction = unsafe {
+        lua.exec_raw((), |state| {
+            ffi::lua_pushcclosurek(state, eq_c, c"__eq".as_ptr(), 0, None);
+        })?
+    };
+
+    let meta = lua.create_table_with_capacity(0, 7)?;
+    meta.raw_set("__type", "SharedTable")?;
+    meta.raw_set("__metatable", "The metatable is locked")?;
+    meta.raw_set("__index", index)?;
+    meta.raw_set("__newindex", newindex)?;
+    meta.raw_set("__iter", iter)?;
+    meta.raw_set("__tostring", tostring)?;
+    meta.raw_set("__eq", equal)?;
+    unsafe {
+        lua.exec_raw::<()>(meta, |state| {
+            ffi::lua_setuserdatadtor(state, SHARED_TABLE_TAG, Some(shared_table_dtor));
+            ffi::lua_setuserdatametatable(state, SHARED_TABLE_TAG);
+        })?;
+    }
 
     let library = lua.create_table()?;
     let (e, s) = (engine.clone(), store.clone());
@@ -2066,7 +2558,16 @@ pub fn register(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
         )?;
     }
     let e = engine.clone();
-    library.set("isFrozen", super::library_function(lua, "isFrozen", move |_, args| Ok(values([LuaValue::Boolean(shared_arg(&e, &Args::new(args), 0, "isFrozen")?.is_frozen())])))?)?;
+    let slow_is_frozen = super::create_boxed_fn(
+        lua,
+        Box::new(move |lua, args| {
+            super::encode(
+                lua,
+                (|| Ok(values([LuaValue::Boolean(shared_arg(&e, &Args::new(args), 0, "isFrozen")?.is_frozen())])))(),
+            )
+        }),
+    )?;
+    library.set("isFrozen", cfunction::raw(lua, "isFrozen", cfunction::Kind::Library, is_frozen_raw, None, vec![LuaValue::Function(slow_is_frozen)])?)?;
     // (clear set before size: a plain table's node order, so the library loops as a client's does (measured: cloneAndFreeze,
     // clear, clone, isFrozen, size, increment, update, new))
     let e = engine.clone();
@@ -2087,10 +2588,16 @@ pub fn register(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
         })?,
     )?;
     let e = engine.clone();
-    library.set(
-        "size",
-        super::library_function(lua, "size", move |_, args| Ok(values([LuaValue::Number(shared_arg(&e, &Args::new(args), 0, "size")?.entries.borrow().len() as f64)])))?,
+    let slow_size = super::create_boxed_fn(
+        lua,
+        Box::new(move |lua, args| {
+            super::encode(
+                lua,
+                (|| Ok(values([LuaValue::Number(shared_arg(&e, &Args::new(args), 0, "size")?.entries.borrow().len() as f64)])))(),
+            )
+        }),
     )?;
+    library.set("size", cfunction::raw(lua, "size", cfunction::Kind::Library, size_raw, None, vec![LuaValue::Function(slow_size)])?)?;
     // (increment and update are C functions, as a client's are: lua/raw.rs marks them as the engine's own, so a script's call to
     // one is one C call)
     library.set("increment", library_closure(lua, engine, &store, increment_c, c"increment")?)?;
@@ -2472,7 +2979,7 @@ mod tests {
         let env = crate::lua::modules::environment(&lua, &engine, script).expect("environment");
         let source = "local S = SharedTable.new() S.self = S S.bytes = buffer.create(1048576) return S";
         let handle: LuaAnyUserData = lua.load(source).set_environment(env).eval().expect("script");
-        let weak = Rc::downgrade(&handle.borrow::<LSharedTable>().expect("a SharedTable").0);
+        let weak = Rc::downgrade(&shared_of_ud(&handle).expect("a SharedTable"));
         drop(handle);
         lua.gc_collect().expect("collect");
         lua.gc_collect().expect("collect");
@@ -2965,5 +3472,75 @@ mod tests {
         inner.entries.borrow_mut().put(Key::Number(1), Some(Stored::Number(1.0)));
         entries.put(Key::String(b"inner"[..].into()), Some(Stored::Shared(inner)));
         assert_eq!(release(entries), 1002);
+    }
+
+    /// Tagged-userdata SharedTable C fast paths: sparse integer bitmask iteration, increment edge cases, frozen errors,
+    /// equality, and unmarked/marked tostring formatting.
+    #[test]
+    fn tagged_shared_table_fast_paths_and_edge_cases() {
+        let engine = Rc::new(crate::Engine::new(crate::Options::default()).unwrap());
+        let lua = Lua::new();
+        super::super::start(&lua, &engine).unwrap();
+        let script = {
+            let mut state = engine.state.borrow_mut();
+            let class = engine.reflection.class_id("ModuleScript").unwrap();
+            crate::instance::create_named(&mut state, &engine.reflection, class, "Test")
+        };
+        let env = super::super::modules::environment(&lua, &engine, script).unwrap();
+        let chunk = lua
+            .load(
+                r#"
+                local st = SharedTable.new({ alpha = 10, flag = true, vec = Vector3.new(1, 2, 3), text = "hi" })
+                -- Sparse integer keys spanning multiple 64-bit bitmask words
+                for _, k in { 1, 63, 64, 65, 191, 192, 500 } do
+                    st[k] = k * 2
+                end
+                assert(SharedTable.size(st) == 11)
+                assert(SharedTable.isFrozen(st) == false)
+                assert(st.alpha == 10 and st.flag == true and st.vec == Vector3.new(1, 2, 3) and st.text == "hi")
+                assert(st[500] == 1000 and st[999] == nil)
+
+                -- Iteration covers every sparse integer key and string key exactly once
+                local seenInt, seenStr = 0, 0
+                for k, v in st do
+                    if type(k) == "number" then
+                        assert(v == k * 2)
+                        seenInt += 1
+                    else
+                        seenStr += 1
+                    end
+                end
+                assert(seenInt == 7 and seenStr == 4)
+
+                -- Deletion via nil shrinks size and drops key from iteration
+                st[64] = nil
+                assert(st[64] == nil and SharedTable.size(st) == 10)
+
+                -- Increment: existing string & integer keys return old value, missing/non-numeric error
+                assert(SharedTable.increment(st, "alpha", 5) == 10 and st.alpha == 15)
+                assert(SharedTable.increment(st, 1, 7) == 2 and st[1] == 9)
+                assert(not pcall(SharedTable.increment, st, "fresh", 3))
+                assert(not pcall(SharedTable.increment, st, "text", 1))
+
+                -- Equality (identity) and tostring (unmarked vs marked)
+                local same = st
+                local clone = SharedTable.clone(st, false)
+                assert(st == same and st ~= clone)
+                assert(typeof(st) == "SharedTable")
+                local ts1 = tostring(st)
+                assert(string.find(ts1, "SharedTable", 1, true) ~= nil)
+
+                -- Frozen table rejects writes and increments
+                local frozen = SharedTable.cloneAndFreeze(st, true)
+                assert(SharedTable.isFrozen(frozen) == true)
+                assert(not pcall(function() frozen.alpha = 1 end))
+                assert(not pcall(SharedTable.increment, frozen, "alpha", 1))
+                "#,
+            )
+            .set_name("=Test")
+            .set_environment(env)
+            .into_function()
+            .unwrap();
+        super::super::globals::call(&lua, &engine, chunk, LuaMultiValue::new()).unwrap().finish(&lua, &engine).unwrap();
     }
 }

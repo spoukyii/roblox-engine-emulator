@@ -5,14 +5,15 @@
 
 use std::{
     cell::{Cell, RefCell},
+    ffi::{CStr, c_int, c_void},
     rc::{Rc, Weak},
 };
 
-use mlua::prelude::*;
+use mlua::{ffi, prelude::*};
 
 use super::{
-    Args, Flow, Ret, enum_item_value, enum_value, lock_metatable, none, raise, raise_at_caller, raise_plain,
-    named, refs::{self, Hold}, signal_value, typeof_value, values, wrapped,
+    Args, Flow, Ret, cfunction, enum_item_value, enum_value, lock_metatable, none, raise, raise_at_caller, raise_plain,
+    named, raw, refs::{self, Hold}, signal_value, typeof_value, values, wrapped,
     cfunction::Kind::Library,
 };
 use crate::{
@@ -23,13 +24,225 @@ use crate::{
     value::{ContentValue, FontValue, Str},
 };
 
+pub const RANDOM_TAG: c_int = 76;
+pub const DATETIME_TAG: c_int = 77;
+pub const CONNECTION_TAG: c_int = 78;
+pub const TWEEN_INFO_TAG: c_int = 79;
+
+#[repr(C)]
+struct RandomPayload {
+    cell: *const Cell<RandomState>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DateTimePayload {
+    millis: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ConnectionPayload {
+    id: ConnectionId,
+}
+
+const RANDOM_PAYLOAD_SIZE: usize = std::mem::size_of::<RandomPayload>();
+const DATETIME_PAYLOAD_SIZE: usize = std::mem::size_of::<DateTimePayload>();
+const CONNECTION_PAYLOAD_SIZE: usize = std::mem::size_of::<ConnectionPayload>();
+const TWEEN_INFO_PAYLOAD_SIZE: usize = std::mem::size_of::<LTweenInfo>();
+
+unsafe extern "C" fn random_dtor(_state: *mut ffi::lua_State, ptr: *mut c_void) {
+    let payload = unsafe { &*(ptr as *const RandomPayload) };
+    if !payload.cell.is_null() {
+        drop(unsafe { Rc::from_raw(payload.cell) });
+    }
+}
+
+#[inline]
+fn engine_light(engine: &Rc<Engine>) -> LuaValue {
+    LuaValue::LightUserData(mlua::LightUserData(Rc::as_ptr(engine) as *mut c_void))
+}
+
+#[inline]
+unsafe fn engine_from_light<'a>(state: *mut ffi::lua_State, index: c_int) -> &'a Engine {
+    unsafe { &*(ffi::lua_tolightuserdata(state, index) as *const Engine) }
+}
+
+/// Delegates a `cfunction::raw` call to a protocol-encoded mlua fallback at `cfunction::extra(slot)`.
+#[inline(never)]
+unsafe fn delegate_fallback(state: *mut ffi::lua_State, slot: c_int) -> c_int {
+    unsafe {
+        let count = ffi::lua_gettop(state);
+        ffi::lua_rawcheckstack(state, 1);
+        ffi::lua_pushvalue(state, cfunction::extra(slot));
+        ffi::lua_insert(state, 1);
+        ffi::lua_call(state, count, ffi::LUA_MULTRET);
+        cfunction::finish(state)
+    }
+}
+
+/// Installs a custom `__namecall` on `meta` with upvalues `(methods, type_name, properties)` plus optional extra `extra_upvalue`.
+fn install_namecall(
+    lua: &Lua,
+    meta: &LuaTable,
+    func: ffi::lua_CFunction,
+    methods: LuaTable,
+    type_name: &str,
+    properties: LuaTable,
+    extra_upvalue: Option<LuaValue>,
+) -> LuaResult<()> {
+    unsafe {
+        let has_extra = extra_upvalue.is_some();
+        let extra = extra_upvalue.unwrap_or(LuaValue::Nil);
+        lua.exec_raw::<()>((meta, methods, type_name, properties, extra), move |state| {
+            // stack: 1=meta, 2=methods, 3=type_name, 4=properties, 5=extra
+            ffi::lua_pushvalue(state, 2);
+            ffi::lua_pushvalue(state, 3);
+            ffi::lua_pushvalue(state, 4);
+            let nup = if has_extra {
+                ffi::lua_pushvalue(state, 5);
+                4
+            } else {
+                3
+            };
+            ffi::lua_pushcclosurek(state, func, c"__namecall".as_ptr(), nup, None);
+            ffi::lua_setfield(state, 1, c"__namecall".as_ptr());
+        })
+    }
+}
+
+#[inline]
+unsafe fn stack_str<'a>(state: *mut ffi::lua_State, index: c_int) -> Option<&'a [u8]> {
+    unsafe {
+        if ffi::lua_type(state, index) != ffi::LUA_TSTRING {
+            return None;
+        }
+        let mut len = 0usize;
+        let ptr = ffi::lua_tolstring(state, index, &mut len) as *const u8;
+        Some(if len == 0 { &[] } else { std::slice::from_raw_parts(ptr, len) })
+    }
+}
+
+#[inline]
+unsafe fn push_connection_raw(state: *mut ffi::lua_State, id: ConnectionId) {
+    unsafe {
+        ffi::lua_rawcheckstack(state, 1);
+        let payload = ffi::lua_newuserdatataggedwithmetatable(state, CONNECTION_PAYLOAD_SIZE, CONNECTION_TAG) as *mut ConnectionPayload;
+        payload.write(ConnectionPayload { id });
+    }
+}
+
+/// Creates a raw tagged `RBXScriptConnection` userdata (actors.rs, services/mod.rs, types.rs).
+pub fn connection_userdata(lua: &Lua, connection: ConnectionId) -> LuaResult<LuaAnyUserData> {
+    unsafe {
+        raw::create_tagged_ud(lua, move |state| {
+            push_connection_raw(state, connection);
+        })
+    }
+}
+
+#[inline]
+fn connection_of_ud(ud: &LuaAnyUserData) -> Option<ConnectionId> {
+    unsafe {
+        let data = raw::tagged_ud_data(ud, CONNECTION_TAG, CONNECTION_PAYLOAD_SIZE)?;
+        Some((*(data as *const ConnectionPayload)).id)
+    }
+}
+
+#[inline]
+unsafe fn push_tween_info_raw(state: *mut ffi::lua_State, info: LTweenInfo) {
+    unsafe {
+        ffi::lua_rawcheckstack(state, 1);
+        let payload = ffi::lua_newuserdatataggedwithmetatable(state, TWEEN_INFO_PAYLOAD_SIZE, TWEEN_INFO_TAG) as *mut LTweenInfo;
+        payload.write(info);
+    }
+}
+
+/// Reads an `LTweenInfo` from a userdata handle (rules.rs, tween.rs, wire.rs, shared_table.rs).
+#[inline]
+pub fn tween_info_of(ud: &LuaAnyUserData) -> Option<LTweenInfo> {
+    unsafe {
+        let data = raw::tagged_ud_data(ud, TWEEN_INFO_TAG, TWEEN_INFO_PAYLOAD_SIZE)?;
+        Some(*(data as *const LTweenInfo))
+    }
+}
+
+#[inline]
+unsafe fn push_date_time_raw(state: *mut ffi::lua_State, millis: f64) {
+    unsafe {
+        ffi::lua_rawcheckstack(state, 1);
+        let payload = ffi::lua_newuserdatataggedwithmetatable(state, DATETIME_PAYLOAD_SIZE, DATETIME_TAG) as *mut DateTimePayload;
+        payload.write(DateTimePayload { millis: millis.floor() + 0.0 });
+    }
+}
+
+/// Creates a raw tagged `DateTime` userdata (loopback/wire.rs).
+pub fn date_time_userdata(lua: &Lua, millis: f64) -> LuaResult<LuaAnyUserData> {
+    unsafe {
+        raw::create_tagged_ud(lua, move |state| {
+            push_date_time_raw(state, millis);
+        })
+    }
+}
+
+/// Reads the Unix milliseconds of a `DateTime` userdata (loopback/wire.rs).
+#[inline]
+pub fn date_time_millis_of(ud: &LuaAnyUserData) -> Option<f64> {
+    unsafe {
+        let data = raw::tagged_ud_data(ud, DATETIME_TAG, DATETIME_PAYLOAD_SIZE)?;
+        Some((*(data as *const DateTimePayload)).millis)
+    }
+}
+
+#[inline]
+unsafe fn push_random_raw(state: *mut ffi::lua_State, engine: &Engine, random_state: RandomState) {
+    let cell = Rc::new(Cell::new(random_state));
+    engine.state.borrow_mut().sched.randoms.add(&cell);
+    unsafe {
+        ffi::lua_rawcheckstack(state, 1);
+        let payload = ffi::lua_newuserdatataggedwithmetatable(state, RANDOM_PAYLOAD_SIZE, RANDOM_TAG) as *mut RandomPayload;
+        payload.write(RandomPayload { cell: Rc::into_raw(cell) });
+    }
+}
+
+/// Creates a raw tagged `Random` userdata registered in `engine` (loopback/wire.rs).
+pub fn random_userdata(lua: &Lua, engine: &Engine, random_state: RandomState) -> LuaResult<LuaAnyUserData> {
+    let cell = Rc::new(Cell::new(random_state));
+    engine.state.borrow_mut().sched.randoms.add(&cell);
+    unsafe {
+        raw::create_tagged_ud(lua, move |state| {
+            ffi::lua_rawcheckstack(state, 1);
+            let payload = ffi::lua_newuserdatataggedwithmetatable(state, RANDOM_PAYLOAD_SIZE, RANDOM_TAG) as *mut RandomPayload;
+            payload.write(RandomPayload { cell: Rc::into_raw(cell) });
+        })
+    }
+}
+
+/// Reads the current `RandomState` of a `Random` userdata (loopback/wire.rs).
+#[inline]
+pub fn random_state_of(ud: &LuaAnyUserData) -> Option<RandomState> {
+    unsafe {
+        let data = raw::tagged_ud_data(ud, RANDOM_TAG, RANDOM_PAYLOAD_SIZE)?;
+        Some((*(*(data as *const RandomPayload)).cell).get())
+    }
+}
+
+#[inline]
+fn random_cell_of_ud(ud: &LuaAnyUserData) -> Option<Rc<Cell<RandomState>>> {
+    unsafe {
+        let data = raw::tagged_ud_data(ud, RANDOM_TAG, RANDOM_PAYLOAD_SIZE)?;
+        let ptr = (*(data as *const RandomPayload)).cell;
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
+    }
+}
+
 pub struct LEnumItem(pub EnumItemId);
 pub struct LEnum(pub EnumId);
 pub struct LEnums;
 /// A script's RBXScriptSignal: the signal's slot and the slot's generation when the value was made
 /// (a freed instance's signal slots are reused: `raw_signal_of`)
 pub struct LSignal(pub SignalId, pub u32);
-pub struct LConnection(pub ConnectionId);
 pub struct LFont(pub RefCell<FontValue>);
 /// A script's Content. One that holds an Object keeps it alive while the value lives, as Roblox's does (measured in a
 /// 0.747 client: an EditableImage only a Content holds stays usable after the collector ran; the Luau wrapper of the
@@ -114,31 +327,38 @@ pub fn apply_pending_pins(engine: &Engine) {
 
 /// A TweenInfo as a script value, its metatable locked as TweenInfo.new's are.
 pub(crate) fn tween_info_value(lua: &Lua, info: LTweenInfo) -> LuaResult<LuaAnyUserData> {
-    let userdata = lua.create_any_userdata(info)?;
-    lock_metatable(lua, &userdata)?;
-    Ok(userdata)
+    unsafe {
+        raw::create_tagged_ud(lua, move |state| {
+            push_tween_info_raw(state, info);
+        })
+    }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct LTweenInfo {
-    pub time: LuaValue,
+    pub time: f64,
     pub easing_style: EnumItemId,
     pub easing_direction: EnumItemId,
-    pub repeat_count: LuaValue,
+    pub repeat_count: f64,
     pub reverses: bool,
-    pub delay_time: LuaValue,
+    pub delay_time: f64,
 }
 
 impl LTweenInfo {
+    #[inline]
     pub fn time(&self) -> f64 {
-        number_of(&self.time)
+        self.time
     }
 
+    #[inline]
     pub fn delay(&self) -> f64 {
-        number_of(&self.delay_time)
+        self.delay_time
     }
 
+    #[inline]
     pub fn repeats(&self) -> f64 {
-        number_of(&self.repeat_count)
+        self.repeat_count
     }
 }
 
@@ -150,14 +370,10 @@ fn number_of(value: &LuaValue) -> f64 {
     }
 }
 
-pub struct LDateTime(pub f64);
-
 #[derive(Clone, Copy, Debug)]
 pub struct RandomState {
     state: u64,
 }
-
-pub struct LRandom(pub Rc<Cell<RandomState>>);
 
 /// Every Random a run made, in the order made, while it lives: Context.ReseedRandoms restarts each from
 /// the run's seed and its place in that order (a Random made before a checkpoint is every run's).
@@ -197,17 +413,6 @@ fn mix_seed(base: u64, ordinal: u64) -> f64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
     (z >> 12) as f64
-}
-
-/// A Random that continues from `state`, registered in `engine` (a loopback run's remote argument: loopback/wire.rs)
-pub(crate) fn random_with_state(engine: &Engine, state: RandomState) -> LRandom {
-    new_random(engine, state)
-}
-
-fn new_random(engine: &Engine, state: RandomState) -> LRandom {
-    let cell = Rc::new(Cell::new(state));
-    engine.state.borrow_mut().sched.randoms.add(&cell);
-    LRandom(cell)
 }
 
 fn key_text(key: &LuaValue) -> String {
@@ -452,8 +657,133 @@ fn enum_item_of(value: &LuaValue) -> Option<EnumItemId> {
     }
 }
 
+/// Builds a locked metatable for a raw tagged userdata (`__type`, `__metatable`, `__index`, `__newindex`, etc.).
+fn install_tagged_metatable(lua: &Lua, tag: c_int, meta: LuaTable) -> LuaResult<()> {
+    meta.raw_set("__metatable", "The metatable is locked")?;
+    unsafe {
+        lua.exec_raw::<()>(meta, move |state| {
+            ffi::lua_setuserdatametatable(state, tag);
+        })
+    }
+}
+
+unsafe fn enum_item_index_raw(state: *mut ffi::lua_State) -> c_int {
+    // extras: 1 = engine light ud, 2 = enum_item_ids, 3 = enum_objs, 4 = is_a, 5 = slow_index
+    unsafe {
+        if ffi::lua_gettop(state) >= 2
+            && ffi::lua_type(state, 1) == ffi::LUA_TUSERDATA
+            && let Some(key) = stack_str(state, 2)
+        {
+            ffi::lua_rawcheckstack(state, 2);
+            ffi::lua_pushvalue(state, 1);
+            if ffi::lua_rawget(state, cfunction::extra(2)) == ffi::LUA_TNUMBER {
+                let item = ffi::lua_tonumberx(state, -1, std::ptr::null_mut()) as EnumItemId;
+                ffi::lua_pop(state, 1);
+                let engine = engine_from_light(state, cfunction::extra(1));
+                let info = engine.reflection.enum_item_info(item);
+                match key {
+                    b"Name" => {
+                        let bytes = info.name.as_bytes();
+                        ffi::lua_pushlstring(state, bytes.as_ptr().cast(), bytes.len());
+                        return 1;
+                    }
+                    b"Value" => {
+                        ffi::lua_pushnumber(state, info.value);
+                        return 1;
+                    }
+                    b"EnumType" => {
+                        if ffi::lua_rawgeti_(state, cfunction::extra(3), info.enum_type as c_int + 1) == ffi::LUA_TUSERDATA {
+                            return 1;
+                        }
+                        ffi::lua_pop(state, 1);
+                    }
+                    b"IsA" => {
+                        ffi::lua_pushvalue(state, cfunction::extra(4));
+                        cfunction::replace_with_copy(state);
+                        return 1;
+                    }
+                    _ => {}
+                }
+            } else {
+                ffi::lua_pop(state, 1);
+            }
+        }
+        delegate_fallback(state, 5)
+    }
+}
+
+unsafe fn enum_index_raw(state: *mut ffi::lua_State) -> c_int {
+    // extras: 1 = engine light ud, 2 = enum_obj_ids, 3 = enum_items, 4 = members, 5 = slow_index
+    unsafe {
+        if ffi::lua_gettop(state) >= 2
+            && ffi::lua_type(state, 1) == ffi::LUA_TUSERDATA
+            && let Some(key) = stack_str(state, 2)
+        {
+            ffi::lua_rawcheckstack(state, 2);
+            ffi::lua_pushvalue(state, 1);
+            if ffi::lua_rawget(state, cfunction::extra(2)) == ffi::LUA_TNUMBER {
+                let id = ffi::lua_tonumberx(state, -1, std::ptr::null_mut()) as EnumId;
+                ffi::lua_pop(state, 1);
+                let engine = engine_from_light(state, cfunction::extra(1));
+                if let Ok(key_str) = std::str::from_utf8(key) {
+                    if let Some(&item) = engine.reflection.enums[id as usize].by_name.get(key_str) {
+                        if ffi::lua_rawgeti_(state, cfunction::extra(3), item as c_int + 1) == ffi::LUA_TUSERDATA {
+                            return 1;
+                        }
+                        ffi::lua_pop(state, 1);
+                    } else {
+                        ffi::lua_pushvalue(state, 2);
+                        if ffi::lua_rawget(state, cfunction::extra(4)) != ffi::LUA_TNIL {
+                            return 1;
+                        }
+                        ffi::lua_pop(state, 1);
+                    }
+                }
+            } else {
+                ffi::lua_pop(state, 1);
+            }
+        }
+        delegate_fallback(state, 5)
+    }
+}
+
+unsafe fn enums_global_index_raw(state: *mut ffi::lua_State) -> c_int {
+    // extras: 1 = engine light ud, 2 = enum_objs, 3 = get_enums, 4 = slow_index
+    unsafe {
+        if ffi::lua_gettop(state) >= 2
+            && let Some(key) = stack_str(state, 2)
+        {
+            if key == b"GetEnums" {
+                ffi::lua_rawcheckstack(state, 1);
+                ffi::lua_pushvalue(state, cfunction::extra(3));
+                return 1;
+            }
+            if let Ok(key_str) = std::str::from_utf8(key) {
+                let engine = engine_from_light(state, cfunction::extra(1));
+                if let Some(id) = engine.reflection.enum_id(key_str) {
+                    ffi::lua_rawcheckstack(state, 1);
+                    if ffi::lua_rawgeti_(state, cfunction::extra(2), id as c_int + 1) == ffi::LUA_TUSERDATA {
+                        return 1;
+                    }
+                    ffi::lua_pop(state, 1);
+                }
+            }
+        }
+        delegate_fallback(state, 4)
+    }
+}
+
 #[inline(never)]
 fn register_enums(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
+    let enum_objs = lua.create_table()?;
+    let enum_obj_ids = lua.create_table()?;
+    {
+        let mut refs = engine.lua.borrow_mut();
+        refs.enum_objs = Some(enum_objs.clone());
+        refs.enum_obj_ids = Some(enum_obj_ids.clone());
+    }
+    let eng_ptr = engine_light(engine);
+
     // EnumItem
     let is_a = named(lua, "IsA", Library, super::create_boxed_val2(lua, Box::new(|lua, item, name| {
         let engine = engine_of(lua);
@@ -465,26 +795,47 @@ fn register_enums(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
     }))?)?;
     engine.lua.borrow_mut().enum_item_is_a = Some(is_a.clone());
     let e = engine.clone();
-    let item_index = wrapped(lua, engine, "__index", move |lua, args| {
-        let args = Args::new(args);
-        let Some(item) = enum_item_of(args.get(0)) else { return raise("invalid EnumItem") };
-        let info = e.reflection.enum_item_info(item);
-        let key = args.get(1);
-        if let LuaValue::String(key) = key {
-            match &*key.as_bytes() {
-                b"Name" => return Ok(values([LuaValue::String(lua.create_string(&*info.name)?)])),
-                b"Value" => return Ok(values([LuaValue::Number(info.value)])),
-                b"EnumType" => return Ok(values([enum_value(lua, &e, info.enum_type)?])),
-                b"IsA" => return Ok(values([LuaValue::Function(super::cfunction::copy(lua, &is_a)?)])),
-                _ => {}
+    let is_a_slow = is_a.clone();
+    let item_index_slow = super::create_boxed_fn(lua, Box::new(move |lua, args| {
+        super::encode(lua, (|| {
+            let args = Args::new(args);
+            let Some(item) = enum_item_of(args.get(0)) else { return raise("invalid EnumItem") };
+            let info = e.reflection.enum_item_info(item);
+            let key = args.get(1);
+            if let LuaValue::String(key) = key {
+                match &*key.as_bytes() {
+                    b"Name" => return Ok(values([LuaValue::String(lua.create_string(&*info.name)?)])),
+                    b"Value" => return Ok(values([LuaValue::Number(info.value)])),
+                    b"EnumType" => return Ok(values([enum_value(lua, &e, info.enum_type)?])),
+                    b"IsA" => return Ok(values([LuaValue::Function(super::cfunction::copy(lua, &is_a_slow)?)])),
+                    _ => {}
+                }
             }
-        }
-        raise(format!(
-            "{} is not a valid member of \"{}\"",
-            key_text(key),
-            e.reflection.enum_item_path(item)
-        ))
-    })?;
+            raise(format!(
+                "{} is not a valid member of \"{}\"",
+                key_text(key),
+                e.reflection.enum_item_path(item)
+            ))
+        })())
+    }))?;
+    let item_tables = raw::enum_item_tables(engine);
+    let item_index = match &item_tables {
+        Some((_, enum_item_ids)) => cfunction::raw(
+            lua,
+            "__index",
+            cfunction::Kind::Served,
+            enum_item_index_raw,
+            None,
+            vec![
+                eng_ptr.clone(),
+                LuaValue::Table(enum_item_ids.clone()),
+                LuaValue::Table(enum_objs.clone()),
+                LuaValue::Function(is_a.clone()),
+                LuaValue::Function(item_index_slow),
+            ],
+        )?,
+        None => cfunction::over_rust(lua, "__index", cfunction::Kind::Served, item_index_slow)?,
+    };
     let item_tostring = super::lua_fn(lua, |lua, item: LuaAnyUserData| {
         let engine = engine_of(lua);
         Ok(engine.reflection.enum_item_path(item.borrow::<LEnumItem>()?.0))
@@ -546,22 +897,42 @@ fn register_enums(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
     )?;
     engine.lua.borrow_mut().enum_members = Some(members.clone());
     let e = engine.clone();
-    let enum_index = wrapped(lua, engine, "__index", move |lua, args| {
-        let args = Args::new(args);
-        let LuaValue::UserData(ud) = args.get(0) else { return raise("invalid Enum") };
-        let id = ud.borrow::<LEnum>()?.0;
-        let info = &e.reflection.enums[id as usize];
-        if let LuaValue::String(key) = args.get(1) {
-            if let Some(&item) = info.by_name.get(&*key.to_string_lossy()) {
-                return Ok(values([enum_item_value(lua, &e, item)?]));
+    let members_slow = members.clone();
+    let enum_index_slow = super::create_boxed_fn(lua, Box::new(move |lua, args| {
+        super::encode(lua, (|| {
+            let args = Args::new(args);
+            let LuaValue::UserData(ud) = args.get(0) else { return raise("invalid Enum") };
+            let id = ud.borrow::<LEnum>()?.0;
+            let info = &e.reflection.enums[id as usize];
+            if let LuaValue::String(key) = args.get(1) {
+                if let Some(&item) = info.by_name.get(&*key.to_string_lossy()) {
+                    return Ok(values([enum_item_value(lua, &e, item)?]));
+                }
+                let member: LuaValue = members_slow.raw_get(key.clone())?;
+                if !member.is_nil() {
+                    return Ok(values([member]));
+                }
             }
-            let member: LuaValue = members.raw_get(key.clone())?;
-            if !member.is_nil() {
-                return Ok(values([member]));
-            }
-        }
-        raise(format!("{} is not a valid member of \"Enum.{}\"", key_text(args.get(1)), info.name))
-    })?;
+            raise(format!("{} is not a valid member of \"Enum.{}\"", key_text(args.get(1)), info.name))
+        })())
+    }))?;
+    let enum_index = match &item_tables {
+        Some((enum_items, _)) => cfunction::raw(
+            lua,
+            "__index",
+            cfunction::Kind::Served,
+            enum_index_raw,
+            None,
+            vec![
+                eng_ptr.clone(),
+                LuaValue::Table(enum_obj_ids),
+                LuaValue::Table(enum_items.clone()),
+                LuaValue::Table(members),
+                LuaValue::Function(enum_index_slow),
+            ],
+        )?,
+        None => cfunction::over_rust(lua, "__index", cfunction::Kind::Served, enum_index_slow)?,
+    };
     let enum_tostring = super::lua_fn(lua, |lua, this: LuaAnyUserData| {
         let engine = engine_of(lua);
         Ok(engine.reflection.enums[this.borrow::<LEnum>()?.0 as usize].name.to_string())
@@ -583,18 +954,34 @@ fn register_enums(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
         Ok(table)
     })?)?;
     let e = engine.clone();
-    let global_index = wrapped(lua, engine, "__index", move |lua, args| {
-        let args = Args::new(args);
-        if let LuaValue::String(key) = args.get(1) {
-            if &*key.as_bytes() == b"GetEnums" {
-                return Ok(values([LuaValue::Function(get_enums.clone())]));
+    let get_enums_slow = get_enums.clone();
+    let global_index_slow = super::create_boxed_fn(lua, Box::new(move |lua, args| {
+        super::encode(lua, (|| {
+            let args = Args::new(args);
+            if let LuaValue::String(key) = args.get(1) {
+                if &*key.as_bytes() == b"GetEnums" {
+                    return Ok(values([LuaValue::Function(get_enums_slow.clone())]));
+                }
+                if let Some(id) = e.reflection.enum_id(&key.to_string_lossy()) {
+                    return Ok(values([enum_value(lua, &e, id)?]));
+                }
             }
-            if let Some(id) = e.reflection.enum_id(&key.to_string_lossy()) {
-                return Ok(values([enum_value(lua, &e, id)?]));
-            }
-        }
-        raise(format!("{} is not a valid member of \"Enum\"", key_text(args.get(1))))
-    })?;
+            raise(format!("{} is not a valid member of \"Enum\"", key_text(args.get(1))))
+        })())
+    }))?;
+    let global_index = cfunction::raw(
+        lua,
+        "__index",
+        cfunction::Kind::Served,
+        enums_global_index_raw,
+        None,
+        vec![
+            eng_ptr,
+            LuaValue::Table(enum_objs),
+            LuaValue::Function(get_enums),
+            LuaValue::Function(global_index_slow),
+        ],
+    )?;
     let global_tostring = super::create_boxed_unit(lua, Box::new(|lua| Ok(LuaValue::String(lua.create_string("Enums")?))))?;
     lua.register_userdata_type::<LEnums>(|registry| {
         registry.add_meta_field("__type", "Enums");
@@ -747,7 +1134,7 @@ fn connect_as(lua: &Lua, engine: &Rc<Engine>, args: LuaMultiValue, once: bool, p
         let trace = engine.options.edit_mode().then(|| super::script_traceback(lua));
         engine.output("error", "Attempt to connect failed: Passed value is not a function", trace);
         super::cfunction::charge_error_work(engine, crate::cost::CONNECT_FAILED_LOGGED);
-        let userdata = lua.create_any_userdata(LConnection(ConnectionId::DISCONNECTED))?;
+        let userdata = connection_userdata(lua, ConnectionId::DISCONNECTED)?;
         return Ok(values([LuaValue::UserData(userdata)]));
     };
     let callback = callback.clone();
@@ -808,8 +1195,94 @@ fn connect_as(lua: &Lua, engine: &Rc<Engine>, args: LuaMultiValue, once: bool, p
     if let Some(label) = attr_label {
         crate::profiler::attribution::connected(connection.slot(), &label);
     }
-    let userdata = lua.create_any_userdata(LConnection(connection))?;
+    let userdata = connection_userdata(lua, connection)?;
     Ok(values([LuaValue::UserData(userdata)]))
+}
+
+#[inline]
+fn disconnect_connection(state: *mut ffi::lua_State, engine: &Engine, connection: ConnectionId) {
+    let mut eng_state = engine.state.borrow_mut();
+    eng_state.sched.charge(crate::cost::DISCONNECT);
+    if crate::boundary::active() && !eng_state.sched.is_muted() {
+        crate::boundary::enter(state);
+        crate::boundary::record_named(crate::boundary::Kind::Event, "RBXScriptConnection", "Disconnect", crate::cost::DISCONNECT);
+    }
+    let touch = engine
+        .options
+        .physics
+        .then(|| eng_state.signals.connection(connection).map(|c| c.signal))
+        .flatten()
+        .filter(|&signal| eng_state.signals.flags(signal) & crate::signal::FLAG_TOUCH != 0);
+    eng_state.signals.disconnect(connection);
+    if let Some(signal) = touch {
+        crate::world::physics::events::disconnected(engine, &mut eng_state, signal);
+    }
+}
+
+unsafe fn connection_disconnect_raw(state: *mut ffi::lua_State) -> c_int {
+    // extras: 1 = engine light ud
+    unsafe {
+        if ffi::lua_gettop(state) >= 1 {
+            let ptr = ffi::lua_touserdatatagged(state, 1, CONNECTION_TAG) as *const ConnectionPayload;
+            if !ptr.is_null() {
+                let engine = engine_from_light(state, cfunction::extra(1));
+                disconnect_connection(state, engine, (*ptr).id);
+            }
+        }
+        0
+    }
+}
+
+unsafe fn connection_index_raw(state: *mut ffi::lua_State) -> c_int {
+    // extras: 1 = engine light ud, 2 = disconnect_fn, 3 = slow_index
+    unsafe {
+        if ffi::lua_gettop(state) >= 2 {
+            let ptr = ffi::lua_touserdatatagged(state, 1, CONNECTION_TAG) as *const ConnectionPayload;
+            if !ptr.is_null()
+                && let Some(key) = stack_str(state, 2)
+            {
+                match key {
+                    b"Connected" | b"connected" => {
+                        let engine = engine_from_light(state, cfunction::extra(1));
+                        let connected = engine.state.borrow().signals.is_connected((*ptr).id);
+                        ffi::lua_pushboolean(state, connected as c_int);
+                        return 1;
+                    }
+                    b"Disconnect" | b"disconnect" => {
+                        ffi::lua_rawcheckstack(state, 1);
+                        ffi::lua_pushvalue(state, cfunction::extra(2));
+                        cfunction::replace_with_copy(state);
+                        return 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        delegate_fallback(state, 3)
+    }
+}
+
+pub(super) unsafe extern "C-unwind" fn connection_namecall_c(state: *mut ffi::lua_State) -> c_int {
+    // upvalues: 1 = methods, 2 = type_name, 3 = properties, 4 = engine light ud
+    unsafe {
+        let key = ffi::lua_namecallatom(state, std::ptr::null_mut());
+        if !key.is_null() && matches!(CStr::from_ptr(key).to_bytes(), b"Disconnect" | b"disconnect") {
+            let ptr = ffi::lua_touserdatatagged(state, 1, CONNECTION_TAG) as *const ConnectionPayload;
+            if !ptr.is_null() {
+                let engine = engine_from_light(state, ffi::lua_upvalueindex(4));
+                disconnect_connection(state, engine, (*ptr).id);
+                return 0;
+            }
+        }
+        raw::dispatch_table_namecall(state, ffi::lua_upvalueindex(1), ffi::lua_upvalueindex(2), ffi::lua_upvalueindex(3))
+    }
+}
+
+pub(super) unsafe extern "C-unwind" fn connection_tostring_c(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        ffi::lua_pushlstring(state, c"Connection".as_ptr(), 10);
+        1
+    }
 }
 
 #[inline(never)]
@@ -863,54 +1336,68 @@ fn register_signals(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
         registry.add_meta_field("__tostring", tostring);
     })?;
 
+    let eng_ptr = engine_light(engine);
     let connection_members = lua.create_table()?;
-    let disconnect = named(lua, "Disconnect", Library, super::create_boxed_void_val(lua, Box::new(|lua, this| {
-        let engine = engine_of(lua);
-        if let LuaValue::UserData(ud) = this {
-            if let Ok(connection) = ud.borrow::<LConnection>() {
-                let mut state = engine.state.borrow_mut();
-                state.sched.charge(crate::cost::DISCONNECT);
-                if crate::boundary::active() && !state.sched.is_muted() {
-                    crate::boundary::enter(lua.state());
-                    crate::boundary::record_named(crate::boundary::Kind::Event, "RBXScriptConnection", "Disconnect", crate::cost::DISCONNECT);
-                }
-                let touch = engine.options.physics.then(|| state.signals.connection(connection.0).map(|c| c.signal))
-                    .flatten().filter(|&signal| state.signals.flags(signal) & crate::signal::FLAG_TOUCH != 0);
-                state.signals.disconnect(connection.0);
-                if let Some(signal) = touch { crate::world::physics::events::disconnected(&engine, &mut state, signal); }
-            }
-        }
-        Ok(())
-    }))?)?;
+    let disconnect = cfunction::raw(
+        lua,
+        "Disconnect",
+        cfunction::Kind::Library,
+        connection_disconnect_raw,
+        None,
+        vec![eng_ptr.clone()],
+    )?;
     connection_members.set("Disconnect", disconnect.clone())?;
-    connection_members.set("disconnect", disconnect)?;
+    connection_members.set("disconnect", disconnect.clone())?;
     engine.lua.borrow_mut().connection_members = Some(connection_members.clone());
     let e = engine.clone();
-    let connection_index = wrapped(lua, engine, "__index", move |lua, args| {
-        let args = Args::new(args);
-        let LuaValue::UserData(ud) = args.get(0) else { return raise("invalid connection") };
-        let connection = ud.borrow::<LConnection>()?.0;
-        if let LuaValue::String(key) = args.get(1) {
-            // (and the lowercase `connected` a client answers: tools/parity/probes/camelcase.luau)
-            if matches!(&*key.as_bytes(), b"Connected" | b"connected") {
-                let connected = e.state.borrow().signals.is_connected(connection);
-                return Ok(values([LuaValue::Boolean(connected)]));
+    let conn_members_slow = connection_members.clone();
+    let connection_index_slow = super::create_boxed_fn(lua, Box::new(move |lua, args| {
+        super::encode(lua, (|| {
+            let args = Args::new(args);
+            let LuaValue::UserData(ud) = args.get(0) else { return raise("invalid connection") };
+            let Some(connection) = connection_of_ud(ud) else { return raise("invalid connection") };
+            if let LuaValue::String(key) = args.get(1) {
+                // (and the lowercase `connected` a client answers: tools/parity/probes/camelcase.luau)
+                if matches!(&*key.as_bytes(), b"Connected" | b"connected") {
+                    let connected = e.state.borrow().signals.is_connected(connection);
+                    return Ok(values([LuaValue::Boolean(connected)]));
+                }
+                if let LuaValue::Function(method) = conn_members_slow.raw_get::<LuaValue>(key.clone())? {
+                    return Ok(values([LuaValue::Function(super::cfunction::copy(lua, &method)?)]));
+                }
             }
-            if let LuaValue::Function(method) = connection_members.raw_get::<LuaValue>(key.clone())? {
-                return Ok(values([LuaValue::Function(super::cfunction::copy(lua, &method)?)]));
-            }
-        }
-        raise(format!("{} is not a valid member of RBXScriptConnection", key_text(args.get(1))))
-    })?;
-    let connection_tostring = super::create_boxed_unit(lua, Box::new(|lua| Ok(LuaValue::String(lua.create_string("Connection")?))))?;
-    lua.register_userdata_type::<LConnection>(|registry| {
-        registry.add_meta_field("__type", "RBXScriptConnection");
-        registry.add_meta_field("__index", connection_index);
-        registry.add_meta_field("__newindex", newindex);
-        registry.add_meta_field("__tostring", connection_tostring);
-    })?;
-    // Method calls (`signal:Connect(f)`, `connection:Disconnect()`) dispatch in C to the unwrapped
-    // functions (lua/raw.rs table_namecall); indexing keeps the wrapped ones.
+            raise(format!("{} is not a valid member of RBXScriptConnection", key_text(args.get(1))))
+        })())
+    }))?;
+    let connection_index = cfunction::raw(
+        lua,
+        "__index",
+        cfunction::Kind::Served,
+        connection_index_raw,
+        None,
+        vec![eng_ptr.clone(), LuaValue::Function(disconnect.clone()), LuaValue::Function(connection_index_slow)],
+    )?;
+    let connection_tostring: LuaFunction = unsafe {
+        lua.exec_raw((), |state| {
+            ffi::lua_pushcclosurek(state, connection_tostring_c, c"__tostring".as_ptr(), 0, None);
+        })?
+    };
+    let connection_calls = lua.create_table()?;
+    connection_calls.raw_set("Disconnect", disconnect.clone())?;
+    connection_calls.raw_set("disconnect", disconnect)?;
+    let connection_properties = lua.create_table()?;
+    connection_properties.raw_set("Connected", "boolean")?;
+    connection_properties.raw_set("connected", "boolean")?;
+
+    let connection_meta = lua.create_table()?;
+    connection_meta.raw_set("__type", "RBXScriptConnection")?;
+    connection_meta.raw_set("__index", connection_index)?;
+    connection_meta.raw_set("__newindex", newindex)?;
+    connection_meta.raw_set("__tostring", connection_tostring)?;
+    install_namecall(lua, &connection_meta, connection_namecall_c, connection_calls, "RBXScriptConnection", connection_properties, Some(eng_ptr))?;
+    install_tagged_metatable(lua, CONNECTION_TAG, connection_meta)?;
+
+    // Method calls (`signal:Connect(f)`) dispatch in C to the unwrapped functions (lua/raw.rs table_namecall).
     let signal_calls = lua.create_table()?;
     let e = engine.clone();
     let raw_connect = super::create_boxed_fn(lua, Box::new(move |lua, args| super::encode(lua, connect(lua, &e, args, false))))?;
@@ -931,26 +1418,13 @@ fn register_signals(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
     ] {
         signal_calls.raw_set(name, function.clone())?;
     }
-    let connection_calls = lua.create_table()?;
-    let members = engine.lua.borrow().connection_members.clone().expect("connection members");
-    connection_calls.raw_set("Disconnect", members.raw_get::<LuaValue>("Disconnect")?)?;
-    connection_calls.raw_set("disconnect", members.raw_get::<LuaValue>("disconnect")?)?;
-    let connection_properties = lua.create_table()?;
-    connection_properties.raw_set("Connected", "boolean")?;
-    connection_properties.raw_set("connected", "boolean")?;
 
-    // Lock both metatables
+    // Lock signal metatable and wire namecall
     let signal = engine.state.borrow_mut().signals.create(Str::from("Probe"));
     if let LuaValue::UserData(sample) = signal_value(lua, engine, signal)? {
         lock_metatable(lua, &sample)?;
         super::raw::set_table_namecall(lua, &sample, signal_calls, "RBXScriptSignal", lua.create_table()?)?;
     }
-    let probe = super::create_boxed_void(lua, Box::new(|_| Ok(())))?;
-    let connection = engine.state.borrow_mut().signals.connect(signal, probe, false);
-    let sample = lua.create_any_userdata(LConnection(connection))?;
-    lock_metatable(lua, &sample)?;
-    super::raw::set_table_namecall(lua, &sample, connection_calls, "RBXScriptConnection", connection_properties)?;
-    engine.state.borrow_mut().signals.disconnect(connection);
     Ok(())
 }
 
@@ -1348,68 +1822,245 @@ fn register_content(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
 
 // TweenInfo
 
-#[inline(never)]
-fn register_tween_info(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
-    let e = engine.clone();
-    let index = wrapped(lua, engine, "__index", move |lua, args| {
-        let args = Args::new(args);
-        let LuaValue::UserData(ud) = args.get(0) else { return raise("invalid TweenInfo") };
-        let info = ud.borrow::<LTweenInfo>()?;
-        if let LuaValue::String(key) = args.get(1) {
-            match &*key.as_bytes() {
-                b"Time" => return Ok(values([info.time.clone()])),
-                b"EasingStyle" => return Ok(values([enum_item_value(lua, &e, info.easing_style)?])),
-                b"EasingDirection" => return Ok(values([enum_item_value(lua, &e, info.easing_direction)?])),
-                b"RepeatCount" => return Ok(values([info.repeat_count.clone()])),
-                b"Reverses" => return Ok(values([LuaValue::Boolean(info.reverses)])),
-                b"DelayTime" => return Ok(values([info.delay_time.clone()])),
-                _ => {}
+struct TweenCtx {
+    engine: Rc<Engine>,
+    style_enum: Option<EnumId>,
+    dir_enum: Option<EnumId>,
+    default_style: EnumItemId,
+    default_dir: EnumItemId,
+    spring_item: Option<EnumItemId>,
+    bezier_item: Option<EnumItemId>,
+}
+
+unsafe fn tween_info_index_raw(state: *mut ffi::lua_State) -> c_int {
+    // extras: 1 = enum_items, 2 = slow_index
+    unsafe {
+        if ffi::lua_gettop(state) >= 2 {
+            let ptr = ffi::lua_touserdatatagged(state, 1, TWEEN_INFO_TAG) as *const LTweenInfo;
+            if !ptr.is_null()
+                && let Some(key) = stack_str(state, 2)
+            {
+                let info = *ptr;
+                match key {
+                    b"Time" => {
+                        ffi::lua_pushnumber(state, info.time);
+                        return 1;
+                    }
+                    b"DelayTime" => {
+                        ffi::lua_pushnumber(state, info.delay_time);
+                        return 1;
+                    }
+                    b"RepeatCount" => {
+                        ffi::lua_pushnumber(state, info.repeat_count);
+                        return 1;
+                    }
+                    b"Reverses" => {
+                        ffi::lua_pushboolean(state, info.reverses as c_int);
+                        return 1;
+                    }
+                    b"EasingStyle" => {
+                        ffi::lua_rawcheckstack(state, 1);
+                        if ffi::lua_rawgeti_(state, cfunction::extra(1), info.easing_style as c_int + 1) == ffi::LUA_TUSERDATA {
+                            return 1;
+                        }
+                        ffi::lua_pop(state, 1);
+                    }
+                    b"EasingDirection" => {
+                        ffi::lua_rawcheckstack(state, 1);
+                        if ffi::lua_rawgeti_(state, cfunction::extra(1), info.easing_direction as c_int + 1) == ffi::LUA_TUSERDATA {
+                            return 1;
+                        }
+                        ffi::lua_pop(state, 1);
+                    }
+                    _ => {}
+                }
             }
         }
-        unknown_member(&e, args.get(1), "TweenInfo", true)
-    })?;
-    // "Time:0.1 DelayTime:0.333333 RepeatCount:-1 Reverses:True ..." (Studio 0.744): the times with 6 significant digits,
-    // the flag capitalized, a time that is not a number as MSVC's printf writes it (0/0 "-nan(ind)", -(0/0) "nan": measured,
-    // Studio 0.747, tools/parity/probes/tween_args.luau)
-    let tostring = super::lua_fn(lua, |lua, this: LuaAnyUserData| {
-        let engine = engine_of(lua);
-        let info = this.borrow::<LTweenInfo>()?;
-        let time = |value: &LuaValue| match value {
-            LuaValue::Number(n) if n.is_nan() => Ok(msvc_nan(*n).to_string()),
-            LuaValue::Number(n) => Ok(lune_roblox::datatypes::types::format_g(*n, 6)),
-            LuaValue::Integer(n) => Ok(lune_roblox::datatypes::types::format_g(*n as f64, 6)),
-            other => string_of(lua, other),
-        };
-        Ok(format!(
-            "Time:{} DelayTime:{} RepeatCount:{} Reverses:{} EasingDirection:{} EasingStyle:{}",
-            time(&info.time)?,
-            time(&info.delay_time)?,
-            string_of(lua, &info.repeat_count)?,
-            if info.reverses { "True" } else { "False" },
-            engine.reflection.enum_item_info(info.easing_direction).name,
-            engine.reflection.enum_item_info(info.easing_style).name,
-        ))
-    })?;
-    let eq = super::create_boxed_val2(lua, Box::new(|_, a, b| {
-        let (LuaValue::UserData(a), LuaValue::UserData(b)) = (a, b) else { return Ok(LuaValue::Boolean(false)) };
-        let (Ok(a), Ok(b)) = (a.borrow::<LTweenInfo>(), b.borrow::<LTweenInfo>()) else { return Ok(LuaValue::Boolean(false)) };
-        Ok(LuaValue::Boolean(
+        delegate_fallback(state, 2)
+    }
+}
+
+pub(super) unsafe extern "C-unwind" fn tween_info_eq_c(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let a = ffi::lua_touserdatatagged(state, 1, TWEEN_INFO_TAG) as *const LTweenInfo;
+        let b = ffi::lua_touserdatatagged(state, 2, TWEEN_INFO_TAG) as *const LTweenInfo;
+        let equal = if !a.is_null() && !b.is_null() {
+            let (a, b) = (*a, *b);
             a.time == b.time
                 && a.easing_style == b.easing_style
                 && a.easing_direction == b.easing_direction
                 && a.repeat_count == b.repeat_count
                 && a.reverses == b.reverses
-                && a.delay_time == b.delay_time,
-        ))
+                && a.delay_time == b.delay_time
+        } else {
+            false
+        };
+        ffi::lua_pushboolean(state, equal as c_int);
+        1
+    }
+}
+
+#[inline]
+unsafe fn tween_enum_arg(
+    state: *mut ffi::lua_State,
+    ctx: &TweenCtx,
+    index: c_int,
+    enum_id: Option<EnumId>,
+    ids_slot: c_int,
+) -> Option<EnumItemId> {
+    let id = enum_id?;
+    unsafe {
+        match ffi::lua_type(state, index) {
+            ffi::LUA_TUSERDATA => {
+                ffi::lua_rawcheckstack(state, 1);
+                ffi::lua_pushvalue(state, index);
+                let ok = ffi::lua_rawget(state, cfunction::extra(ids_slot)) == ffi::LUA_TNUMBER;
+                let item = if ok { ffi::lua_tonumberx(state, -1, std::ptr::null_mut()) as EnumItemId } else { 0 };
+                ffi::lua_pop(state, 1);
+                if ok && ctx.engine.reflection.enum_item_info(item).enum_type == id {
+                    Some(item)
+                } else {
+                    None
+                }
+            }
+            ffi::LUA_TNUMBER => {
+                let n = ffi::lua_tonumberx(state, index, std::ptr::null_mut());
+                n.is_finite()
+                    .then(|| ctx.engine.reflection.enums[id as usize].by_value.get(&(n.trunc() as i64)).copied())
+                    .flatten()
+            }
+            _ => None,
+        }
+    }
+}
+
+unsafe fn tween_info_new_raw(state: *mut ffi::lua_State) -> c_int {
+    // extras: 1 = TweenCtx light ud, 2 = enum_item_ids, 3 = slow_new, 4 = anchor AnyUserData
+    unsafe {
+        let count = ffi::lua_gettop(state);
+        let ctx = &*(ffi::lua_tolightuserdata(state, cfunction::extra(1)) as *const TweenCtx);
+        let time = if count == 0 {
+            1.0
+        } else if ffi::lua_type(state, 1) == ffi::LUA_TNUMBER {
+            ffi::lua_tonumberx(state, 1, std::ptr::null_mut())
+        } else {
+            return delegate_fallback(state, 3);
+        };
+        let easing_style = if count > 1 {
+            let Some(style) = tween_enum_arg(state, ctx, 2, ctx.style_enum, 2) else {
+                return delegate_fallback(state, 3);
+            };
+            if Some(style) == ctx.spring_item || Some(style) == ctx.bezier_item {
+                return delegate_fallback(state, 3);
+            }
+            style
+        } else {
+            ctx.default_style
+        };
+        let easing_direction = if count > 2 {
+            let Some(dir) = tween_enum_arg(state, ctx, 3, ctx.dir_enum, 2) else {
+                return delegate_fallback(state, 3);
+            };
+            dir
+        } else {
+            ctx.default_dir
+        };
+        let repeat_count = if count > 3 {
+            if ffi::lua_type(state, 4) != ffi::LUA_TNUMBER {
+                return delegate_fallback(state, 3);
+            }
+            repeat_count(ffi::lua_tonumberx(state, 4, std::ptr::null_mut()))
+        } else {
+            0.0
+        };
+        let reverses = if count > 4 {
+            if ffi::lua_type(state, 5) != ffi::LUA_TBOOLEAN {
+                return delegate_fallback(state, 3);
+            }
+            ffi::lua_toboolean(state, 5) != 0
+        } else {
+            false
+        };
+        let delay_time = if count > 5 {
+            if ffi::lua_type(state, 6) != ffi::LUA_TNUMBER {
+                return delegate_fallback(state, 3);
+            }
+            ffi::lua_tonumberx(state, 6, std::ptr::null_mut())
+        } else {
+            0.0
+        };
+        push_tween_info_raw(state, LTweenInfo { time, easing_style, easing_direction, repeat_count, reverses, delay_time });
+        1
+    }
+}
+
+#[inline(never)]
+fn register_tween_info(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
+    let e = engine.clone();
+    let index_slow = super::create_boxed_fn(lua, Box::new(move |lua, args| {
+        super::encode(lua, (|| {
+            let args = Args::new(args);
+            let LuaValue::UserData(ud) = args.get(0) else { return raise("invalid TweenInfo") };
+            let Some(info) = tween_info_of(ud) else { return raise("invalid TweenInfo") };
+            if let LuaValue::String(key) = args.get(1) {
+                match &*key.as_bytes() {
+                    b"Time" => return Ok(values([LuaValue::Number(info.time)])),
+                    b"EasingStyle" => return Ok(values([enum_item_value(lua, &e, info.easing_style)?])),
+                    b"EasingDirection" => return Ok(values([enum_item_value(lua, &e, info.easing_direction)?])),
+                    b"RepeatCount" => return Ok(values([LuaValue::Number(info.repeat_count)])),
+                    b"Reverses" => return Ok(values([LuaValue::Boolean(info.reverses)])),
+                    b"DelayTime" => return Ok(values([LuaValue::Number(info.delay_time)])),
+                    _ => {}
+                }
+            }
+            unknown_member(&e, args.get(1), "TweenInfo", true)
+        })())
     }))?;
-    let newindex = read_only_members(lua, engine, "TweenInfo", &["Time", "EasingStyle", "EasingDirection", "RepeatCount", "Reverses", "DelayTime"])?;
-    lua.register_userdata_type::<LTweenInfo>(|registry| {
-        registry.add_meta_field("__type", "TweenInfo");
-        registry.add_meta_field("__index", index);
-        registry.add_meta_field("__newindex", newindex);
-        registry.add_meta_field("__tostring", tostring);
-        registry.add_meta_field("__eq", eq);
+    let item_tables = raw::enum_item_tables(engine);
+    let index = match &item_tables {
+        Some((enum_items, _)) => cfunction::raw(
+            lua,
+            "__index",
+            cfunction::Kind::Served,
+            tween_info_index_raw,
+            None,
+            vec![LuaValue::Table(enum_items.clone()), LuaValue::Function(index_slow)],
+        )?,
+        None => cfunction::over_rust(lua, "__index", cfunction::Kind::Served, index_slow)?,
+    };
+    // "Time:0.1 DelayTime:0.333333 RepeatCount:-1 Reverses:True ..." (Studio 0.744): the times with 6 significant digits,
+    // the flag capitalized, a time that is not a number as MSVC's printf writes it (0/0 "-nan(ind)", -(0/0) "nan": measured,
+    // Studio 0.747, tools/parity/probes/tween_args.luau)
+    let tostring = super::lua_fn(lua, |lua, this: LuaAnyUserData| {
+        let engine = engine_of(lua);
+        let Some(info) = tween_info_of(&this) else { return Err(LuaError::runtime("invalid TweenInfo")) };
+        let time = |n: f64| {
+            if n.is_nan() { msvc_nan(n).to_string() } else { lune_roblox::datatypes::types::format_g(n, 6) }
+        };
+        Ok(format!(
+            "Time:{} DelayTime:{} RepeatCount:{} Reverses:{} EasingDirection:{} EasingStyle:{}",
+            time(info.time),
+            time(info.delay_time),
+            string_of(lua, &LuaValue::Number(info.repeat_count))?,
+            if info.reverses { "True" } else { "False" },
+            engine.reflection.enum_item_info(info.easing_direction).name,
+            engine.reflection.enum_item_info(info.easing_style).name,
+        ))
     })?;
+    let eq: LuaFunction = unsafe {
+        lua.exec_raw((), |state| {
+            ffi::lua_pushcclosurek(state, tween_info_eq_c, c"__eq".as_ptr(), 0, None);
+        })?
+    };
+    let newindex = read_only_members(lua, engine, "TweenInfo", &["Time", "EasingStyle", "EasingDirection", "RepeatCount", "Reverses", "DelayTime"])?;
+    let tween_meta = lua.create_table()?;
+    tween_meta.raw_set("__type", "TweenInfo")?;
+    tween_meta.raw_set("__index", index)?;
+    tween_meta.raw_set("__newindex", newindex)?;
+    tween_meta.raw_set("__tostring", tostring)?;
+    tween_meta.raw_set("__eq", eq)?;
+    install_tagged_metatable(lua, TWEEN_INFO_TAG, tween_meta)?;
+
     let library = lua.create_table()?;
     let e = engine.clone();
     // TweenInfo.new(time, easingStyle, easingDirection, repeatCount, reverses, delayTime), measured in Studio 0.747: an
@@ -1418,9 +2069,8 @@ fn register_tween_info(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
     // boolean); a style or a direction is an item of its enum or a number, cut to a whole one, that is an item's value (2.5
     // is Back, 13 and -1 are refused); RepeatCount is cut to a whole number (2.7 reads 2). Spring and Bezier are refused
     // once the style is known, before the direction is looked at. A seventh argument is ignored.
-    library.set(
-        "new",
-        wrapped(lua, engine, "new", move |lua, args| {
+    let new_slow = super::create_boxed_fn(lua, Box::new(move |lua, args| {
+        super::encode(lua, (|| {
             let args = Args::new(args);
             let count = args.len();
             let number = |index: usize| match args.get(index) {
@@ -1477,19 +2127,36 @@ fn register_tween_info(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
                 None if count <= 5 => 0.0,
                 None => return raise_plain("TweenInfo.new sixth arg should be a number for DelayTime."),
             };
-            let info = LTweenInfo {
-                time: LuaValue::Number(time),
-                easing_style,
-                easing_direction,
-                repeat_count: LuaValue::Number(repeat_count),
-                reverses,
-                delay_time: LuaValue::Number(delay_time),
-            };
-            let userdata = lua.create_any_userdata(info)?;
-            lock_metatable(lua, &userdata)?;
+            let info = LTweenInfo { time, easing_style, easing_direction, repeat_count, reverses, delay_time };
+            let userdata = tween_info_value(lua, info)?;
             Ok(values([LuaValue::UserData(userdata)]))
-        })?,
-    )?;
+        })())
+    }))?;
+    let new_fn = match &item_tables {
+        Some((_, enum_item_ids)) => {
+            let tween_ctx = Rc::new(TweenCtx {
+                engine: engine.clone(),
+                style_enum: engine.reflection.enum_id("EasingStyle"),
+                dir_enum: engine.reflection.enum_id("EasingDirection"),
+                default_style: engine.reflection.enum_item("EasingStyle", "Quad").unwrap_or(0),
+                default_dir: engine.reflection.enum_item("EasingDirection", "Out").unwrap_or(0),
+                spring_item: engine.reflection.enum_item("EasingStyle", "Spring"),
+                bezier_item: engine.reflection.enum_item("EasingStyle", "Bezier"),
+            });
+            let tween_ptr = LuaValue::LightUserData(mlua::LightUserData(Rc::as_ptr(&tween_ctx) as *mut c_void));
+            let tween_anchor = lua.create_any_userdata(tween_ctx)?;
+            cfunction::raw(
+                lua,
+                "new",
+                cfunction::Kind::Served,
+                tween_info_new_raw,
+                None,
+                vec![tween_ptr, LuaValue::Table(enum_item_ids.clone()), LuaValue::Function(new_slow), LuaValue::UserData(tween_anchor)],
+            )?
+        }
+        None => cfunction::over_rust(lua, "new", cfunction::Kind::Served, new_slow)?,
+    };
+    library.set("new", new_fn)?;
     engine.lua.borrow_mut().libraries.insert("TweenInfo", library);
     Ok(())
 }
@@ -1662,9 +2329,9 @@ impl RandomCall {
     /// Self (`invalid argument #1 to 'Clone' (Random expected, got number)`; a `:` call's self always is a Random).
     fn this(self, engine: &Engine, args: &Args) -> Result<Rc<Cell<RandomState>>, Flow> {
         if let LuaValue::UserData(ud) = args.get(0)
-            && let Ok(random) = ud.borrow::<LRandom>()
+            && let Some(random) = random_cell_of_ud(ud)
         {
-            return Ok(random.0.clone());
+            return Ok(random);
         }
         self.bad(engine, args, 0, "Random")
     }
@@ -1762,7 +2429,7 @@ fn register_random(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
     })?;
     random_method(lua, engine, tables, "Clone", |lua, engine, args, call| {
         let random = call.this(engine, args)?;
-        let copy = lua.create_any_userdata(new_random(engine, random.get()))?;
+        let copy = random_userdata(lua, engine, random.get())?;
         Ok(values([LuaValue::UserData(copy)]))
     })?;
     let e = engine.clone();
@@ -1780,33 +2447,182 @@ fn register_random(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
         }
     })?;
     let newindex = read_only_members(lua, engine, "Random", &[])?;
-    let tostring = super::create_boxed_unit(lua, Box::new(|lua| Ok(LuaValue::String(lua.create_string("Random")?))))?;
-    // (two Randoms are == when they would generate the same, as in a client: Random.new(1) == Random.new(1), not
-    // Random.new(2); Studio 0.747, tools/parity/probes/datatype_errors.luau)
-    let eq = super::create_boxed_val2(lua, Box::new(|_, a, b| {
-        Ok(LuaValue::Boolean(match (a, b) {
-            (LuaValue::UserData(a), LuaValue::UserData(b)) => match (a.borrow::<LRandom>(), b.borrow::<LRandom>()) {
-                (Ok(a), Ok(b)) => a.0.get().state == b.0.get().state,
-                _ => false,
-            },
-            _ => false,
-        }))
-    }))?;
-    lua.register_userdata_type::<LRandom>(|registry| {
-        registry.add_meta_field("__type", "Random");
-        registry.add_meta_field("__index", index);
-        registry.add_meta_field("__newindex", newindex);
-        registry.add_meta_field("__tostring", tostring);
-        registry.add_meta_field("__eq", eq);
-    })?;
-    let sample = lua.create_any_userdata(LRandom(Rc::new(Cell::new(seed_random(0.0)))))?;
-    lock_metatable(lua, &sample)?;
-    super::raw::set_table_namecall(lua, &sample, calls, "Random", lua.create_table()?)?;
+    let tostring: LuaFunction = unsafe {
+        lua.exec_raw((), |state| {
+            ffi::lua_pushcclosurek(state, random_tostring_c, c"__tostring".as_ptr(), 0, None);
+        })?
+    };
+    let eq: LuaFunction = unsafe {
+        lua.exec_raw((), |state| {
+            ffi::lua_pushcclosurek(state, random_eq_c, c"__eq".as_ptr(), 0, None);
+        })?
+    };
+    let random_meta = lua.create_table()?;
+    random_meta.raw_set("__type", "Random")?;
+    random_meta.raw_set("__index", index)?;
+    random_meta.raw_set("__newindex", newindex)?;
+    random_meta.raw_set("__tostring", tostring)?;
+    random_meta.raw_set("__eq", eq)?;
+    install_namecall(lua, &random_meta, random_namecall_c, calls, "Random", lua.create_table()?, Some(engine_light(engine)))?;
+    unsafe {
+        lua.exec_raw::<()>((), |state| {
+            ffi::lua_setuserdatadtor(state, RANDOM_TAG, Some(random_dtor));
+        })?;
+    }
+    install_tagged_metatable(lua, RANDOM_TAG, random_meta)?;
 
     let library = lua.create_table()?;
     library.set("new", random_constructor(lua, engine, false)?)?;
     engine.lua.borrow_mut().libraries.insert("Random", library);
     Ok(())
+}
+
+pub(super) unsafe extern "C-unwind" fn random_tostring_c(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        ffi::lua_pushlstring(state, c"Random".as_ptr(), 6);
+        1
+    }
+}
+
+pub(super) unsafe extern "C-unwind" fn random_eq_c(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let a = ffi::lua_touserdatatagged(state, 1, RANDOM_TAG) as *const RandomPayload;
+        let b = ffi::lua_touserdatatagged(state, 2, RANDOM_TAG) as *const RandomPayload;
+        let equal = if !a.is_null() && !b.is_null() {
+            (*(*a).cell).get().state == (*(*b).cell).get().state
+        } else {
+            false
+        };
+        ffi::lua_pushboolean(state, equal as c_int);
+        1
+    }
+}
+
+pub(super) unsafe extern "C-unwind" fn random_namecall_c(state: *mut ffi::lua_State) -> c_int {
+    // upvalues: 1 = methods, 2 = type_name, 3 = properties, 4 = engine light ud
+    unsafe {
+        let ptr = ffi::lua_touserdatatagged(state, 1, RANDOM_TAG) as *const RandomPayload;
+        let key = ffi::lua_namecallatom(state, std::ptr::null_mut());
+        if !ptr.is_null() && !key.is_null() {
+            let cell = &*(*ptr).cell;
+            let count = ffi::lua_gettop(state);
+            match CStr::from_ptr(key).to_bytes() {
+                b"NextNumber" => {
+                    if count == 1 {
+                        let mut rs = cell.get();
+                        let value = rs.next_number(0.0, 1.0);
+                        cell.set(rs);
+                        ffi::lua_pushnumber(state, value);
+                        return 1;
+                    }
+                    if count >= 3
+                        && ffi::lua_type(state, 2) == ffi::LUA_TNUMBER
+                        && ffi::lua_type(state, 3) == ffi::LUA_TNUMBER
+                    {
+                        let min = ffi::lua_tonumberx(state, 2, std::ptr::null_mut());
+                        let max = ffi::lua_tonumberx(state, 3, std::ptr::null_mut());
+                        let mut rs = cell.get();
+                        let value = rs.next_number(min, max);
+                        cell.set(rs);
+                        ffi::lua_pushnumber(state, value);
+                        return 1;
+                    }
+                }
+                b"NextInteger" => {
+                    if count >= 3
+                        && ffi::lua_type(state, 2) == ffi::LUA_TNUMBER
+                        && ffi::lua_type(state, 3) == ffi::LUA_TNUMBER
+                    {
+                        let min = ffi::lua_tonumberx(state, 2, std::ptr::null_mut());
+                        let max = ffi::lua_tonumberx(state, 3, std::ptr::null_mut());
+                        let mut rs = cell.get();
+                        let value = rs.next_integer(min, max);
+                        cell.set(rs);
+                        ffi::lua_pushnumber(state, value);
+                        return 1;
+                    }
+                }
+                b"NextUnitVector" => {
+                    let mut rs = cell.get();
+                    let (first, second) = (rs.next_u32(), rs.next_u32());
+                    cell.set(rs);
+                    let (u, v) = ((first as f64 / TWO32) as f32, (second as f64 / TWO32) as f32);
+                    let angle = std::f32::consts::TAU * u;
+                    let z = 2.0f32 * v - 1.0;
+                    let radius = (1.0f32 - z * z).max(0.0).sqrt();
+                    let (x, y) = (radius * ((angle as f64).cos() as f32), radius * ((angle as f64).sin() as f32));
+                    ffi::lua_pushvector(state, x, y, z);
+                    return 1;
+                }
+                b"Shuffle" => {
+                    if count >= 2 && ffi::lua_type(state, 2) == ffi::LUA_TTABLE && ffi::lua_getreadonly(state, 2) == 0 {
+                        if ffi::lua_getmetatable(state, 2) == 0 {
+                            let length = ffi::lua_objlen(state, 2) as c_int;
+                            ffi::lua_rawcheckstack(state, 2);
+                            let mut has_nil = false;
+                            for index in 1..=length {
+                                let kind = ffi::lua_rawgeti_(state, 2, index);
+                                ffi::lua_pop(state, 1);
+                                if kind == ffi::LUA_TNIL {
+                                    has_nil = true;
+                                    break;
+                                }
+                            }
+                            if !has_nil {
+                                let mut rs = cell.get();
+                                let mut index = length;
+                                while index >= 2 {
+                                    let other = rs.next_integer(1.0, index as f64) as c_int;
+                                    if other != index {
+                                        ffi::lua_rawgeti_(state, 2, index);
+                                        ffi::lua_rawgeti_(state, 2, other);
+                                        ffi::lua_rawseti_(state, 2, index);
+                                        ffi::lua_rawseti_(state, 2, other);
+                                    }
+                                    index -= 1;
+                                }
+                                cell.set(rs);
+                                return 0;
+                            }
+                        } else {
+                            ffi::lua_pop(state, 1);
+                        }
+                    }
+                }
+                b"Clone" => {
+                    let engine = engine_from_light(state, ffi::lua_upvalueindex(4));
+                    push_random_raw(state, engine, cell.get());
+                    return 1;
+                }
+                _ => {}
+            }
+        }
+        raw::dispatch_table_namecall(state, ffi::lua_upvalueindex(1), ffi::lua_upvalueindex(2), ffi::lua_upvalueindex(3))
+    }
+}
+
+unsafe fn random_new_raw(state: *mut ffi::lua_State) -> c_int {
+    // extras: 1 = engine light ud, 2 = studio bool, 3 = slow_new
+    unsafe {
+        let count = ffi::lua_gettop(state);
+        let engine = engine_from_light(state, cfunction::extra(1));
+        let studio = ffi::lua_toboolean(state, cfunction::extra(2)) != 0;
+        let seed = if count == 0 || ffi::lua_type(state, 1) == ffi::LUA_TNIL {
+            let mut eng_state = engine.state.borrow_mut();
+            let run = eng_state.sched.random_seed;
+            let sequence = if studio { &mut eng_state.sched.studio_unseeded_random } else { &mut eng_state.sched.unseeded_random };
+            let start = sequence.unwrap_or_else(|| luau_u32(0x9E3779B9u32 as f64 + (run - 1.0) * 2654435761.0) as f64);
+            let next = luau_u32(start * 1103515245.0 + 12345.0) as f64;
+            *sequence = Some(next);
+            next
+        } else if ffi::lua_type(state, 1) == ffi::LUA_TNUMBER {
+            ffi::lua_tonumberx(state, 1, std::ptr::null_mut())
+        } else {
+            return delegate_fallback(state, 3);
+        };
+        push_random_raw(state, engine, seed_random(seed));
+        1
+    }
 }
 
 /// Random.new: a seed's object, or without one the next of the run's unseeded sequence. Studio seeds from entropy; offline runs
@@ -1815,28 +2631,38 @@ fn register_random(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
 /// its own, which starts as the game VM's does: its draws leave the game's sequence as it was.
 pub(crate) fn random_constructor(lua: &Lua, engine: &Rc<Engine>, studio: bool) -> LuaResult<LuaFunction> {
     let seeded = engine.clone();
-    wrapped(lua, engine, "new", move |lua, args| {
-        let args = Args::new(args);
-        let seed = match args.get(0) {
-            LuaValue::Nil => {
-                let mut state = seeded.state.borrow_mut();
-                let run = state.sched.random_seed;
-                let sequence = if studio { &mut state.sched.studio_unseeded_random } else { &mut state.sched.unseeded_random };
-                let start = sequence.unwrap_or_else(|| luau_u32(0x9E3779B9u32 as f64 + (run - 1.0) * 2654435761.0) as f64);
-                let next = start * 1103515245.0 + 12345.0;
-                let next = luau_u32(next) as f64;
-                *sequence = Some(next);
-                next
-            }
-            // (measured likewise, Random-new-arguments: raised at the calling line, a vector named Vector3)
-            other => match random_number(lua, other)? {
-                Some(n) => n,
-                None => return raise_at_caller(format!("invalid argument #1 to 'new' (number expected, got {})", typeof_value(&seeded, other))),
-            },
-        };
-        let userdata = lua.create_any_userdata(new_random(&seeded, seed_random(seed)))?;
-        Ok(values([LuaValue::UserData(userdata)]))
-    })
+    let slow = super::create_boxed_fn(lua, Box::new(move |lua, args| {
+        super::encode(lua, (|| {
+            let args = Args::new(args);
+            let seed = match args.get(0) {
+                LuaValue::Nil => {
+                    let mut state = seeded.state.borrow_mut();
+                    let run = state.sched.random_seed;
+                    let sequence = if studio { &mut state.sched.studio_unseeded_random } else { &mut state.sched.unseeded_random };
+                    let start = sequence.unwrap_or_else(|| luau_u32(0x9E3779B9u32 as f64 + (run - 1.0) * 2654435761.0) as f64);
+                    let next = start * 1103515245.0 + 12345.0;
+                    let next = luau_u32(next) as f64;
+                    *sequence = Some(next);
+                    next
+                }
+                // (measured likewise, Random-new-arguments: raised at the calling line, a vector named Vector3)
+                other => match random_number(lua, other)? {
+                    Some(n) => n,
+                    None => return raise_at_caller(format!("invalid argument #1 to 'new' (number expected, got {})", typeof_value(&seeded, other))),
+                },
+            };
+            let userdata = random_userdata(lua, &seeded, seed_random(seed))?;
+            Ok(values([LuaValue::UserData(userdata)]))
+        })())
+    }))?;
+    cfunction::raw(
+        lua,
+        "new",
+        cfunction::Kind::Served,
+        random_new_raw,
+        None,
+        vec![engine_light(engine), LuaValue::Boolean(studio), LuaValue::Function(slow)],
+    )
 }
 
 // DateTime (UTC calendar maths; the clock itself comes from the virtual scheduler)
@@ -2067,6 +2893,226 @@ fn date_locale(locale: &str) -> &'static DateLocale {
     }
 }
 
+#[inline]
+fn push_2d(out: &mut String, n: i64) {
+    if (0..100).contains(&n) {
+        let v = n as u8;
+        out.push((b'0' + v / 10) as char);
+        out.push((b'0' + v % 10) as char);
+    } else {
+        use std::fmt::Write;
+        let _ = write!(out, "{n:02}");
+    }
+}
+
+#[inline]
+fn push_3d(out: &mut String, n: i64) {
+    if (0..1000).contains(&n) {
+        let v = n as u16;
+        out.push((b'0' + (v / 100) as u8) as char);
+        out.push((b'0' + ((v / 10) % 10) as u8) as char);
+        out.push((b'0' + (v % 10) as u8) as char);
+    } else {
+        use std::fmt::Write;
+        let _ = write!(out, "{n:03}");
+    }
+}
+
+#[inline]
+fn push_4d(out: &mut String, n: i64) {
+    if (0..10000).contains(&n) {
+        let v = n as u16;
+        out.push((b'0' + (v / 1000) as u8) as char);
+        out.push((b'0' + ((v / 100) % 10) as u8) as char);
+        out.push((b'0' + ((v / 10) % 10) as u8) as char);
+        out.push((b'0' + (v % 10) as u8) as char);
+    } else {
+        use std::fmt::Write;
+        let _ = write!(out, "{n:04}");
+    }
+}
+
+#[inline]
+fn push_int(out: &mut String, n: i64) {
+    if (0..10).contains(&n) {
+        out.push((b'0' + n as u8) as char);
+    } else if (10..100).contains(&n) {
+        let v = n as u8;
+        out.push((b'0' + v / 10) as char);
+        out.push((b'0' + v % 10) as char);
+    } else if (100..1000).contains(&n) {
+        let v = n as u16;
+        out.push((b'0' + (v / 100) as u8) as char);
+        out.push((b'0' + ((v / 10) % 10) as u8) as char);
+        out.push((b'0' + (v % 10) as u8) as char);
+    } else {
+        use std::fmt::Write;
+        let _ = write!(out, "{n}");
+    }
+}
+
+#[inline]
+fn count_run(bytes: &[u8], byte: u8, max: usize) -> usize {
+    let limit = bytes.len().min(max);
+    let mut n = 1;
+    while n < limit && bytes[n] == byte {
+        n += 1;
+    }
+    n
+}
+
+fn format_parts_into(t: &Parts, format: &str, locale: &str, out: &mut String) {
+    let loc = date_locale(locale);
+    let days = days_from_civil(t.year, t.month, t.day);
+    let weekday_index = luau_mod(days + 4.0, 7.0) as usize; // 1970-01-01 was a Thursday; 0 is Sunday
+    let day_of_year = (days - days_from_civil(t.year, 1.0, 1.0) + 1.0) as i64;
+    let hour_mod = luau_mod(t.hour, 12.0);
+    let hour12 = if hour_mod == 0.0 { 12 } else { hour_mod as i64 };
+    let month_index = (t.month as usize).clamp(1, 12) - 1;
+    let year = t.year as i64;
+    let month = t.month as i64;
+    let day = t.day as i64;
+    let hour = t.hour as i64;
+    let minute = t.minute as i64;
+    let second = t.second as i64;
+    let millis = t.millisecond as i64;
+
+    let emit_token = |rest: &str, output: &mut String| -> usize {
+        let bytes = rest.as_bytes();
+        match bytes[0] {
+            b'Y' => {
+                if bytes.starts_with(b"YYYY") {
+                    push_4d(output, year);
+                    4
+                } else if bytes.starts_with(b"YY") {
+                    push_2d(output, year.rem_euclid(100));
+                    2
+                } else {
+                    output.push('Y');
+                    1
+                }
+            }
+            b'M' => {
+                let n = count_run(bytes, b'M', 4);
+                match n {
+                    4 => output.push_str(loc.months[month_index]),
+                    3 => output.push_str(loc.months_short[month_index]),
+                    2 => push_2d(output, month),
+                    _ => push_int(output, month),
+                }
+                n
+            }
+            b'D' => {
+                let n = count_run(bytes, b'D', 4);
+                match n {
+                    4 => push_3d(output, day_of_year),
+                    3 => push_int(output, day_of_year),
+                    2 => push_2d(output, day),
+                    _ => push_int(output, day),
+                }
+                n
+            }
+            b'd' => {
+                let n = count_run(bytes, b'd', 4);
+                match n {
+                    4 => output.push_str(loc.days[weekday_index]),
+                    3 => output.push_str(loc.days_short[weekday_index]),
+                    2 => output.push_str(loc.days_min[weekday_index]),
+                    _ => push_int(output, weekday_index as i64),
+                }
+                n
+            }
+            b'H' => {
+                if bytes.len() >= 2 && bytes[1] == b'H' {
+                    push_2d(output, hour);
+                    2
+                } else {
+                    push_int(output, hour);
+                    1
+                }
+            }
+            b'h' => {
+                if bytes.len() >= 2 && bytes[1] == b'h' {
+                    push_2d(output, hour12);
+                    2
+                } else {
+                    push_int(output, hour12);
+                    1
+                }
+            }
+            b'm' => {
+                if bytes.len() >= 2 && bytes[1] == b'm' {
+                    push_2d(output, minute);
+                    2
+                } else {
+                    push_int(output, minute);
+                    1
+                }
+            }
+            b's' => {
+                if bytes.len() >= 2 && bytes[1] == b's' {
+                    push_2d(output, second);
+                    2
+                } else {
+                    push_int(output, second);
+                    1
+                }
+            }
+            b'S' => {
+                let n = count_run(bytes, b'S', 3);
+                match n {
+                    3 => push_3d(output, millis),
+                    2 => push_2d(output, millis / 10),
+                    _ => push_int(output, millis / 100),
+                }
+                n
+            }
+            b'A' => {
+                output.push_str(if t.hour < 12.0 { loc.am.0 } else { loc.pm.0 });
+                1
+            }
+            b'a' => {
+                output.push_str(if t.hour < 12.0 { loc.am.1 } else { loc.pm.1 });
+                1
+            }
+            b if b < 0x80 => {
+                output.push(b as char);
+                1
+            }
+            _ => {
+                let ch = rest.chars().next().expect("a character");
+                output.push(ch);
+                ch.len_utf8()
+            }
+        }
+    };
+
+    let mut rest = format;
+    while !rest.is_empty() {
+        let first = rest.as_bytes()[0];
+        if first == b'[' {
+            let escaped = &rest[1..];
+            if let Some(end) = escaped.find(']') {
+                out.push_str(&escaped[..end]);
+                rest = &escaped[end + 1..];
+                continue;
+            }
+        } else if (first == b'L' || first == b'l')
+            && let Some((token, expansion)) = loc.formats.iter().find(|(token, _)| rest.starts_with(*token))
+        {
+            let mut sub = *expansion;
+            while !sub.is_empty() {
+                let step = emit_token(sub, out);
+                sub = &sub[step..];
+            }
+            rest = &rest[token.len()..];
+            continue;
+        }
+        let step = emit_token(rest, out);
+        rest = &rest[step..];
+    }
+}
+
 /// FormatUniversalTime / FormatLocalTime as a playing client formats (Studio 0.744 / 0.747,
 /// tools/parity/probes/datetime.luau, buffer_vector_time.luau): the longest token at each place, `[...]` copied
 /// without its brackets, any other character as it is. There are no ordinal tokens (`Do` is the day and a literal o,
@@ -2075,85 +3121,8 @@ fn date_locale(locale: &str) -> &'static DateLocale {
 /// milliseconds (`SSSS` is `SSS` then `S`). Measured locales: en-us, en-gb, fr-fr, de-de, ja-jp (other or unknown
 /// locales fall back to en-us).
 fn format_parts(t: &Parts, format: &str, locale: &str) -> String {
-    const TOKENS: [&str; 27] = [
-        "YYYY", "MMMM", "DDDD", "dddd", "MMM", "DDD", "ddd", "SSS", "YY", "MM", "DD", "dd", "HH", "hh", "mm", "ss", "SS", "M",
-        "D", "d", "H", "h", "m", "s", "S", "A", "a",
-    ];
-    let loc = date_locale(locale);
-    let days = days_from_civil(t.year, t.month, t.day);
-    let weekday_index = luau_mod(days + 4.0, 7.0) as usize; // 1970-01-01 was a Thursday; 0 is Sunday
-    let day_of_year = days - days_from_civil(t.year, 1.0, 1.0) + 1.0;
-    let hour12 = if luau_mod(t.hour, 12.0) == 0.0 { 12.0 } else { luau_mod(t.hour, 12.0) };
-    let month_index = (t.month as usize).clamp(1, 12) - 1;
-    let value = |token: &str| -> String {
-        match token {
-            "YYYY" => format!("{:04}", t.year as i64),
-            "YY" => format!("{:02}", (t.year as i64).rem_euclid(100)),
-            "MMMM" => loc.months[month_index].to_string(),
-            "MMM" => loc.months_short[month_index].to_string(),
-            "MM" => format!("{:02}", t.month as i64),
-            "M" => format!("{}", t.month as i64),
-            "DDDD" => format!("{:03}", day_of_year as i64),
-            "DDD" => format!("{}", day_of_year as i64),
-            "DD" => format!("{:02}", t.day as i64),
-            "D" => format!("{}", t.day as i64),
-            "dddd" => loc.days[weekday_index].to_string(),
-            "ddd" => loc.days_short[weekday_index].to_string(),
-            "dd" => loc.days_min[weekday_index].to_string(),
-            "d" => format!("{}", weekday_index),
-            "HH" => format!("{:02}", t.hour as i64),
-            "H" => format!("{}", t.hour as i64),
-            "hh" => format!("{:02}", hour12 as i64),
-            "h" => format!("{}", hour12 as i64),
-            "mm" => format!("{:02}", t.minute as i64),
-            "m" => format!("{}", t.minute as i64),
-            "ss" => format!("{:02}", t.second as i64),
-            "s" => format!("{}", t.second as i64),
-            "SSS" => format!("{:03}", t.millisecond as i64),
-            "SS" => format!("{:02}", (t.millisecond as i64) / 10),
-            "S" => format!("{}", (t.millisecond as i64) / 100),
-            "A" => if t.hour < 12.0 { loc.am.0 } else { loc.pm.0 }.to_string(),
-            "a" => if t.hour < 12.0 { loc.am.1 } else { loc.pm.1 }.to_string(),
-            _ => String::new(),
-        }
-    };
-    let simple = |format: &str, output: &mut String| {
-        let mut rest = format;
-        while !rest.is_empty() {
-            if let Some(token) = TOKENS.iter().find(|token| rest.starts_with(**token)) {
-                output.push_str(&value(token));
-                rest = &rest[token.len()..];
-            } else {
-                let character = rest.chars().next().expect("a character");
-                output.push(character);
-                rest = &rest[character.len_utf8()..];
-            }
-        }
-    };
-    let mut output = String::new();
-    let mut rest = format;
-    while !rest.is_empty() {
-        if let Some(escaped) = rest.strip_prefix('[') {
-            if let Some(end) = escaped.find(']') {
-                output.push_str(&escaped[..end]);
-                rest = &escaped[end + 1..];
-                continue;
-            }
-        }
-        if let Some((token, expansion)) = loc.formats.iter().find(|(token, _)| rest.starts_with(*token)) {
-            simple(expansion, &mut output);
-            rest = &rest[token.len()..];
-            continue;
-        }
-        if let Some(token) = TOKENS.iter().find(|token| rest.starts_with(**token)) {
-            output.push_str(&value(token));
-            rest = &rest[token.len()..];
-            continue;
-        }
-        let character = rest.chars().next().expect("a character");
-        output.push(character);
-        rest = &rest[character.len_utf8()..];
-    }
+    let mut output = String::with_capacity(format.len() + 16);
+    format_parts_into(t, format, locale, &mut output);
     output
 }
 
@@ -2179,7 +3148,7 @@ fn iso_date(millis: f64) -> String {
 
 fn date_time_of(value: &LuaValue) -> Option<f64> {
     match value {
-        LuaValue::UserData(ud) => ud.borrow::<LDateTime>().ok().map(|d| d.0),
+        LuaValue::UserData(ud) => date_time_millis_of(ud),
         _ => None,
     }
 }
@@ -2510,7 +3479,230 @@ fn parse_iso_date(text: &str) -> Option<f64> {
 
 /// A DateTime at whole milliseconds (-0 is 0: `fromUnixTimestampMillis(-0.5)` prints 0).
 fn make_date_time(lua: &Lua, millis: f64) -> LuaResult<LuaValue> {
-    Ok(LuaValue::UserData(lua.create_any_userdata(LDateTime(millis.floor() + 0.0))?))
+    Ok(LuaValue::UserData(date_time_userdata(lua, millis)?))
+}
+
+thread_local! {
+    static FORMAT_BUF: RefCell<String> = RefCell::new(String::with_capacity(64));
+}
+
+unsafe fn push_parts_table_raw(state: *mut ffi::lua_State, t: &Parts) {
+    unsafe {
+        ffi::lua_rawcheckstack(state, 2);
+        ffi::lua_createtable(state, 0, 7);
+        ffi::lua_pushnumber(state, t.year);
+        ffi::lua_setfield(state, -2, c"Year".as_ptr());
+        ffi::lua_pushnumber(state, t.month);
+        ffi::lua_setfield(state, -2, c"Month".as_ptr());
+        ffi::lua_pushnumber(state, t.day);
+        ffi::lua_setfield(state, -2, c"Day".as_ptr());
+        ffi::lua_pushnumber(state, t.hour);
+        ffi::lua_setfield(state, -2, c"Hour".as_ptr());
+        ffi::lua_pushnumber(state, t.minute);
+        ffi::lua_setfield(state, -2, c"Minute".as_ptr());
+        ffi::lua_pushnumber(state, t.second);
+        ffi::lua_setfield(state, -2, c"Second".as_ptr());
+        ffi::lua_pushnumber(state, t.millisecond);
+        ffi::lua_setfield(state, -2, c"Millisecond".as_ptr());
+    }
+}
+
+unsafe fn datetime_index_raw(state: *mut ffi::lua_State) -> c_int {
+    // extras: 1 = methods, 2 = slow_index
+    unsafe {
+        if ffi::lua_gettop(state) >= 2 {
+            let ptr = ffi::lua_touserdatatagged(state, 1, DATETIME_TAG) as *const DateTimePayload;
+            if !ptr.is_null()
+                && let Some(key) = stack_str(state, 2)
+            {
+                let millis = (*ptr).millis;
+                match key {
+                    b"UnixTimestampMillis" => {
+                        ffi::lua_pushnumber(state, millis);
+                        return 1;
+                    }
+                    b"UnixTimestamp" => {
+                        ffi::lua_pushnumber(state, (millis / 1000.0).trunc() + 0.0);
+                        return 1;
+                    }
+                    _ => {
+                        ffi::lua_rawcheckstack(state, 1);
+                        ffi::lua_pushvalue(state, 2);
+                        if ffi::lua_rawget(state, cfunction::extra(1)) != ffi::LUA_TNIL {
+                            return 1;
+                        }
+                        ffi::lua_pop(state, 1);
+                    }
+                }
+            }
+        }
+        delegate_fallback(state, 2)
+    }
+}
+
+pub(super) unsafe extern "C-unwind" fn datetime_eq_c(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let a = ffi::lua_touserdatatagged(state, 1, DATETIME_TAG) as *const DateTimePayload;
+        let b = ffi::lua_touserdatatagged(state, 2, DATETIME_TAG) as *const DateTimePayload;
+        let equal = if !a.is_null() && !b.is_null() { (*a).millis == (*b).millis } else { false };
+        ffi::lua_pushboolean(state, equal as c_int);
+        1
+    }
+}
+
+pub(super) unsafe extern "C-unwind" fn datetime_tostring_c(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let ptr = ffi::lua_touserdatatagged(state, 1, DATETIME_TAG) as *const DateTimePayload;
+        let value = if !ptr.is_null() { (*ptr).millis as i64 } else { 0 };
+        let mut buf = [0u8; 24];
+        let mut pos = buf.len();
+        let neg = value < 0;
+        let mut n = value.unsigned_abs();
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        if neg {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        let slice = &buf[pos..];
+        ffi::lua_pushlstring(state, slice.as_ptr().cast(), slice.len());
+        1
+    }
+}
+
+pub(super) unsafe extern "C-unwind" fn datetime_namecall_c(state: *mut ffi::lua_State) -> c_int {
+    // upvalues: 1 = methods, 2 = type_name, 3 = properties
+    unsafe {
+        let ptr = ffi::lua_touserdatatagged(state, 1, DATETIME_TAG) as *const DateTimePayload;
+        let key = ffi::lua_namecallatom(state, std::ptr::null_mut());
+        if !ptr.is_null() && !key.is_null() {
+            let millis = (*ptr).millis;
+            let count = ffi::lua_gettop(state);
+            match CStr::from_ptr(key).to_bytes() {
+                b"FormatUniversalTime" | b"FormatLocalTime" => {
+                    if count >= 3
+                        && ffi::lua_type(state, 2) == ffi::LUA_TSTRING
+                        && ffi::lua_type(state, 3) == ffi::LUA_TSTRING
+                        && let (Some(fmt_b), Some(loc_b)) = (stack_str(state, 2), stack_str(state, 3))
+                        && let (Ok(fmt), Ok(loc)) = (std::str::from_utf8(fmt_b), std::str::from_utf8(loc_b))
+                    {
+                        let parts = if CStr::from_ptr(key).to_bytes()[6] == b'U' {
+                            universal_parts(millis)
+                        } else {
+                            local_parts(millis)
+                        };
+                        FORMAT_BUF.with(|buf| {
+                            let mut out = buf.borrow_mut();
+                            out.clear();
+                            format_parts_into(&parts, fmt, loc, &mut out);
+                            ffi::lua_pushlstring(state, out.as_ptr().cast(), out.len());
+                        });
+                        return 1;
+                    }
+                }
+                b"ToIsoDate" => {
+                    let t = universal_parts(millis);
+                    let year = t.year as i64;
+                    if (0..10000).contains(&year) {
+                        let y = year as u16;
+                        let mo = t.month as u8;
+                        let d = t.day as u8;
+                        let h = t.hour as u8;
+                        let mi = t.minute as u8;
+                        let s = t.second as u8;
+                        let buf = [
+                            b'0' + (y / 1000) as u8,
+                            b'0' + ((y / 100) % 10) as u8,
+                            b'0' + ((y / 10) % 10) as u8,
+                            b'0' + (y % 10) as u8,
+                            b'-',
+                            b'0' + mo / 10,
+                            b'0' + mo % 10,
+                            b'-',
+                            b'0' + d / 10,
+                            b'0' + d % 10,
+                            b'T',
+                            b'0' + h / 10,
+                            b'0' + h % 10,
+                            b':',
+                            b'0' + mi / 10,
+                            b'0' + mi % 10,
+                            b':',
+                            b'0' + s / 10,
+                            b'0' + s % 10,
+                            b'Z',
+                        ];
+                        ffi::lua_pushlstring(state, buf.as_ptr().cast(), buf.len());
+                        return 1;
+                    }
+                }
+                b"ToUniversalTime" => {
+                    push_parts_table_raw(state, &universal_parts(millis));
+                    return 1;
+                }
+                b"ToLocalTime" => {
+                    push_parts_table_raw(state, &local_parts(millis));
+                    return 1;
+                }
+                _ => {}
+            }
+        }
+        raw::dispatch_table_namecall(state, ffi::lua_upvalueindex(1), ffi::lua_upvalueindex(2), ffi::lua_upvalueindex(3))
+    }
+}
+
+unsafe fn datetime_now_raw(state: *mut ffi::lua_State) -> c_int {
+    // extras: 1 = engine light ud
+    unsafe {
+        let engine = engine_from_light(state, cfunction::extra(1));
+        let millis = engine.state.borrow_mut().sched.unix_millis();
+        push_date_time_raw(state, millis);
+        1
+    }
+}
+
+unsafe fn datetime_from_unix_raw(state: *mut ffi::lua_State) -> c_int {
+    // extras: 1 = slow
+    unsafe {
+        let count = ffi::lua_gettop(state);
+        if count == 0 {
+            push_date_time_raw(state, 0.0);
+            return 1;
+        }
+        if ffi::lua_type(state, 1) == ffi::LUA_TNUMBER {
+            let millis = ffi::lua_tonumberx(state, 1, std::ptr::null_mut()).trunc() * 1000.0;
+            if (DATE_TIME_MIN_MILLIS..=DATE_TIME_MAX_MILLIS).contains(&millis) {
+                push_date_time_raw(state, millis);
+                return 1;
+            }
+        }
+        delegate_fallback(state, 1)
+    }
+}
+
+unsafe fn datetime_from_millis_raw(state: *mut ffi::lua_State) -> c_int {
+    // extras: 1 = slow
+    unsafe {
+        let count = ffi::lua_gettop(state);
+        if count == 0 {
+            push_date_time_raw(state, 0.0);
+            return 1;
+        }
+        if ffi::lua_type(state, 1) == ffi::LUA_TNUMBER {
+            let millis = ffi::lua_tonumberx(state, 1, std::ptr::null_mut()).trunc();
+            if (DATE_TIME_MIN_MILLIS..=DATE_TIME_MAX_MILLIS).contains(&millis) {
+                push_date_time_raw(state, millis);
+                return 1;
+            }
+        }
+        delegate_fallback(state, 1)
+    }
 }
 
 #[inline(never)]
@@ -2561,74 +3753,91 @@ fn register_date_time(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
         calls.raw_set(name, super::create_boxed_fn(lua, Box::new(move |lua, args: LuaMultiValue| super::encode(lua, call(lua, args))))?)?;
     }
     let e = engine.clone();
-    let index = wrapped(lua, engine, "__index", move |_, args| {
-        let args = Args::new(args);
-        let millis = date_time_of(args.get(0)).unwrap_or(0.0);
-        if let LuaValue::String(key) = args.get(1) {
-            match &*key.as_bytes() {
-                b"UnixTimestampMillis" => return Ok(values([LuaValue::Number(millis)])),
-                // truncated toward zero: -1 ms is 0 (Studio 0.744, tools/parity/probes/datetime.luau)
-                b"UnixTimestamp" => return Ok(values([LuaValue::Number((millis / 1000.0).trunc() + 0.0)])),
-                _ => {
-                    let member: LuaValue = methods.raw_get(key.clone())?;
-                    if !member.is_nil() {
-                        return Ok(values([member]));
+    let methods_slow = methods.clone();
+    let index_slow = super::create_boxed_fn(lua, Box::new(move |lua, args| {
+        super::encode(lua, (|| {
+            let args = Args::new(args);
+            let millis = date_time_of(args.get(0)).unwrap_or(0.0);
+            if let LuaValue::String(key) = args.get(1) {
+                match &*key.as_bytes() {
+                    b"UnixTimestampMillis" => return Ok(values([LuaValue::Number(millis)])),
+                    // truncated toward zero: -1 ms is 0 (Studio 0.744, tools/parity/probes/datetime.luau)
+                    b"UnixTimestamp" => return Ok(values([LuaValue::Number((millis / 1000.0).trunc() + 0.0)])),
+                    _ => {
+                        let member: LuaValue = methods_slow.raw_get(key.clone())?;
+                        if !member.is_nil() {
+                            return Ok(values([member]));
+                        }
                     }
                 }
             }
-        }
-        unknown_member(&e, args.get(1), "DateTime", false)
-    })?;
+            unknown_member(&e, args.get(1), "DateTime", false)
+        })())
+    }))?;
+    let index = cfunction::raw(
+        lua,
+        "__index",
+        cfunction::Kind::Served,
+        datetime_index_raw,
+        None,
+        vec![LuaValue::Table(methods), LuaValue::Function(index_slow)],
+    )?;
     let newindex = read_only_members(lua, engine, "DateTime", &["UnixTimestamp", "UnixTimestampMillis"])?;
-    let eq = super::create_boxed_val2(lua, Box::new(|_, a, b| {
-        Ok(LuaValue::Boolean(matches!((date_time_of(&a), date_time_of(&b)), (Some(a), Some(b)) if a == b)))
-    }))?;
-    // tostring is the instant's UnixTimestampMillis ("1700000000123", "-1500"; Studio 0.744)
-    let tostring = super::create_boxed_val(lua, Box::new(|lua, this| {
-        Ok(LuaValue::String(lua.create_string(format!("{}", date_time_of(&this).unwrap_or(0.0) as i64))?))
-    }))?;
-    lua.register_userdata_type::<LDateTime>(|registry| {
-        registry.add_meta_field("__type", "DateTime");
-        registry.add_meta_field("__index", index);
-        registry.add_meta_field("__newindex", newindex);
-        registry.add_meta_field("__tostring", tostring);
-        // (== only: a client's DateTime has no < or <=, the VM's 'attempt to compare DateTime < DateTime'; Studio 0.747,
-        // tools/parity/probes/datatype_errors.luau)
-        registry.add_meta_field("__eq", eq);
-    })?;
-    if let LuaValue::UserData(sample) = make_date_time(lua, 0.0)? {
-        lock_metatable(lua, &sample)?;
-        super::raw::set_table_namecall(lua, &sample, calls, "DateTime", lua.create_table()?)?;
-    }
+    let eq: LuaFunction = unsafe {
+        lua.exec_raw((), |state| {
+            ffi::lua_pushcclosurek(state, datetime_eq_c, c"__eq".as_ptr(), 0, None);
+        })?
+    };
+    let tostring: LuaFunction = unsafe {
+        lua.exec_raw((), |state| {
+            ffi::lua_pushcclosurek(state, datetime_tostring_c, c"__tostring".as_ptr(), 0, None);
+        })?
+    };
+    let dt_meta = lua.create_table()?;
+    dt_meta.raw_set("__type", "DateTime")?;
+    dt_meta.raw_set("__index", index)?;
+    dt_meta.raw_set("__newindex", newindex)?;
+    dt_meta.raw_set("__tostring", tostring)?;
+    // (== only: a client's DateTime has no < or <=, the VM's 'attempt to compare DateTime < DateTime'; Studio 0.747,
+    // tools/parity/probes/datatype_errors.luau)
+    dt_meta.raw_set("__eq", eq)?;
+    install_namecall(lua, &dt_meta, datetime_namecall_c, calls, "DateTime", lua.create_table()?, None)?;
+    install_tagged_metatable(lua, DATETIME_TAG, dt_meta)?;
 
     let standard_offset_millis = scheduler::standard_offset_min_seconds() * 1000.0;
     let library = lua.create_table()?;
-    let e = engine.clone();
     library.set(
         "now",
-        named(lua, "now", Library, super::create_boxed_unit(lua, Box::new(move |lua| {
-            let millis = e.state.borrow_mut().sched.unix_millis();
-            make_date_time(lua, millis)
-        }))?)?,
+        cfunction::raw(lua, "now", cfunction::Kind::Library, datetime_now_raw, None, vec![engine_light(engine)])?,
     )?;
     // fromUnixTimestamp truncates its seconds toward zero before scaling (0.5 and -0.5 are 0, 1.999 is 1000 ms, -1.5
     // -1000 ms) and raises TIMESTAMP_OUT_OF_RANGE for a second outside the range, NaN and the infinities included;
     // fromUnixTimestampMillis truncates its milliseconds (1.5 is 1, -1.5 -1, -0.5 0) and raises
     // TIMESTAMP_MILLIS_OUT_OF_RANGE (Studio 0.744, tools/parity/probes/datetime.luau; 0.747, datatype_edges.luau
     // `millis-range`).
-    let timestamp = |name: &'static str, scale: f64, out_of_range: &'static str, engine: Rc<Engine>| {
-        move |lua: &Lua, args: LuaMultiValue| -> Ret {
-            let args = Args::new(args);
-            let value = date_time_number(lua, &engine, &args, 0, name)?.unwrap_or(0.0).trunc();
-            let millis = value * scale;
-            if !(DATE_TIME_MIN_MILLIS..=DATE_TIME_MAX_MILLIS).contains(&millis) {
-                return raise_plain(out_of_range);
-            }
-            Ok(values([make_date_time(lua, millis)?]))
-        }
+    let timestamp_slow = |name: &'static str, scale: f64, out_of_range: &'static str, engine: Rc<Engine>| -> LuaResult<LuaFunction> {
+        super::create_boxed_fn(lua, Box::new(move |lua, args| {
+            super::encode(lua, (|| {
+                let args = Args::new(args);
+                let value = date_time_number(lua, &engine, &args, 0, name)?.unwrap_or(0.0).trunc();
+                let millis = value * scale;
+                if !(DATE_TIME_MIN_MILLIS..=DATE_TIME_MAX_MILLIS).contains(&millis) {
+                    return raise_plain(out_of_range);
+                }
+                Ok(values([make_date_time(lua, millis)?]))
+            })())
+        }))
     };
-    library.set("fromUnixTimestamp", wrapped(lua, engine, "fromUnixTimestamp", timestamp("fromUnixTimestamp", 1000.0, TIMESTAMP_OUT_OF_RANGE, engine.clone()))?)?;
-    library.set("fromUnixTimestampMillis", wrapped(lua, engine, "fromUnixTimestampMillis", timestamp("fromUnixTimestampMillis", 1.0, TIMESTAMP_MILLIS_OUT_OF_RANGE, engine.clone()))?)?;
+    let from_unix_slow = timestamp_slow("fromUnixTimestamp", 1000.0, TIMESTAMP_OUT_OF_RANGE, engine.clone())?;
+    let from_millis_slow = timestamp_slow("fromUnixTimestampMillis", 1.0, TIMESTAMP_MILLIS_OUT_OF_RANGE, engine.clone())?;
+    library.set(
+        "fromUnixTimestamp",
+        cfunction::raw(lua, "fromUnixTimestamp", cfunction::Kind::Served, datetime_from_unix_raw, None, vec![LuaValue::Function(from_unix_slow)])?,
+    )?;
+    library.set(
+        "fromUnixTimestampMillis",
+        cfunction::raw(lua, "fromUnixTimestampMillis", cfunction::Kind::Served, datetime_from_millis_raw, None, vec![LuaValue::Function(from_millis_slow)])?,
+    )?;
     // (the units are checked from the last one passed to the first, as a client does: fromUniversalTime(Vector3.one, "x")
     // raises for argument #2; Studio 0.747, datatype_errors.luau)
     let from_units = |name: &'static str, offset_millis: f64, engine: Rc<Engine>| {
@@ -2759,5 +3968,97 @@ mod tests {
         assert_eq!(iso_date(1767225600000.0), "2026-01-01T00:00:00Z");
         let parts = universal_parts(1767225600000.0 + 13.0 * 3600000.0 + 5.0 * 60000.0);
         assert_eq!(format_parts(&parts, "LLLL", "en-us"), "Thursday, January 1, 2026 1:05 PM");
+    }
+
+    #[test]
+    fn format_parts_all_tokens_escapes_and_locales() {
+        // 2023-11-14 22:13:20.456 UTC (Tuesday, day 318 of year)
+        let parts = universal_parts(1_700_000_000_456.0);
+        assert_eq!(
+            format_parts(&parts, "YYYY YY MMMM MMM MM M DDDD DDD DD D dddd ddd dd d HH H hh h mm m ss s SSS SS S A a [YYYY literal] Y", "en-us"),
+            "2023 23 November Nov 11 11 318 318 14 14 Tuesday Tue Tu 2 22 22 10 10 13 13 20 20 456 45 4 PM pm YYYY literal Y"
+        );
+        assert_eq!(format_parts(&parts, "L LL LLL LLLL LT LTS", "en-gb"), "14/11/2023 14 November 2023 14 November 2023 22:13 Tuesday, 14 November 2023 22:13 22:13 22:13:20");
+        assert_eq!(format_parts(&parts, "dddd MMMM", "fr-fr"), "mardi novembre");
+        assert_eq!(format_parts(&parts, "dddd MMMM", "de-de"), "Dienstag November");
+        assert_eq!(format_parts(&parts, "LL ddd", "ja-jp"), "2023年11月14日 火");
+        // SSSS parses as SSS + S
+        assert_eq!(format_parts(&parts, "SSSS", "en-us"), "4564");
+        // Unclosed escape bracket stays literal
+        assert_eq!(format_parts(&parts, "[YYYY", "en-us"), "[2023");
+    }
+
+    #[test]
+    fn tagged_datatypes_c_fast_paths_and_fallbacks() {
+        let engine = Rc::new(crate::Engine::new(crate::Options::default()).unwrap());
+        let lua = Lua::new();
+        super::super::start(&lua, &engine).unwrap();
+        let script = {
+            let mut state = engine.state.borrow_mut();
+            let class = engine.reflection.class_id("ModuleScript").unwrap();
+            crate::instance::create_named(&mut state, &engine.reflection, class, "Test")
+        };
+        let env = super::super::modules::environment(&lua, &engine, script).unwrap();
+        let chunk = lua
+            .load(
+                r#"
+                -- Random C fast paths + Shuffle with metatable/frozen fallback
+                local r1 = Random.new(42)
+                local r2 = Random.new(42)
+                assert(r1 == r2 and tostring(r1) == "Random" and typeof(r1) == "Random")
+                local a = r1:NextNumber()
+                assert(r1 ~= r2 and r2:NextNumber() == a)
+                assert(r1:NextNumber(5, 10) == r2:NextNumber(5, 10))
+                assert(r1:NextInteger(1, 50) == r2:NextInteger(1, 50))
+                assert(r1:NextUnitVector() == r2:NextUnitVector())
+                local t = { 1, 2, 3, 4, 5, 6 }
+                r1:Shuffle(t)
+                assert(#t == 6)
+                -- Frozen table falls back and errors cleanly
+                assert(not pcall(function() r1:Shuffle(table.freeze({ 1, 2, 3 })) end))
+
+                -- DateTime C fast paths + properties + eq + tostring + fallback
+                local dt = DateTime.fromUnixTimestampMillis(1700000000456)
+                local dt2 = DateTime.fromUnixTimestampMillis(1700000000456)
+                assert(dt == dt2 and tostring(dt) == "1700000000456" and typeof(dt) == "DateTime")
+                assert(dt.UnixTimestamp == 1700000000 and dt.UnixTimestampMillis == 1700000000456)
+                assert(dt:ToIsoDate() == "2023-11-14T22:13:20Z")
+                local u = dt:ToUniversalTime()
+                assert(u.Year == 2023 and u.Month == 11 and u.Day == 14 and u.Millisecond == 456)
+                assert(dt:FormatUniversalTime("YYYY-MM-DD", "en-us") == "2023-11-14")
+                assert(DateTime.fromUnixTimestamp(0).UnixTimestampMillis == 0)
+                assert(not pcall(DateTime.fromUnixTimestamp, 1e20))
+
+                -- TweenInfo C fast paths + NaN eq + Spring/Bezier fallback
+                local ti = TweenInfo.new(0.5, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut, 2.9, true, 0.25)
+                local ti2 = TweenInfo.new(0.5, Enum.EasingStyle.Quad.Value, Enum.EasingDirection.InOut.Value, 2, true, 0.25)
+                assert(ti == ti2 and ti.Time == 0.5 and ti.RepeatCount == 2 and ti.Reverses == true and ti.DelayTime == 0.25)
+                assert(ti.EasingStyle == Enum.EasingStyle.Quad and ti.EasingDirection == Enum.EasingDirection.InOut)
+                local tiNan = TweenInfo.new(0/0)
+                assert(tiNan ~= tiNan)
+                assert(not pcall(TweenInfo.new, 1, Enum.EasingStyle.Spring))
+                assert(not pcall(TweenInfo.new, 1, Enum.EasingStyle.Bezier))
+
+                -- Connection C fast paths + fresh .Disconnect copy + error fallback
+                local ev = Instance.new("BindableEvent")
+                local conn = ev.Event:Connect(function() end)
+                assert(conn.Connected == true and conn.connected == true and tostring(conn) == "Connection")
+                assert(conn.Disconnect ~= conn.Disconnect)
+                assert(not pcall(function() (conn :: any):Connected() end))
+                conn:Disconnect()
+                assert(conn.Connected == false)
+
+                -- Enum / EnumItem C fast paths + fresh .IsA copy
+                local mat = Enum.Material
+                local wood = mat.Wood
+                assert(wood.Name == "Wood" and wood.EnumType == mat and wood:IsA("Material") and not wood:IsA("PartType"))
+                assert(wood.IsA ~= wood.IsA)
+                "#,
+            )
+            .set_name("=Test")
+            .set_environment(env)
+            .into_function()
+            .unwrap();
+        super::super::globals::call(&lua, &engine, chunk, LuaMultiValue::new()).unwrap().finish(&lua, &engine).unwrap();
     }
 }

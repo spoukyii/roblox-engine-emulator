@@ -918,6 +918,7 @@ const CALLBACK_SUPPLEMENT: &[(&str, &[&str])] = &[
 ];
 
 /// The dump as written by the Studio plugin: empty tables may be `[]` or `{}` anywhere.
+#[cfg(test)]
 fn list(value: Option<&serde_json::Value>) -> &[serde_json::Value] {
     match value {
         Some(serde_json::Value::Array(items)) => items,

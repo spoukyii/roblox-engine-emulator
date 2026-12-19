@@ -68,19 +68,52 @@ const REGISTRY: c_int = ffi::LUA_REGISTRYINDEX;
 const TAG_OFFSET: usize = 13;
 const LEN_OFFSET: usize = 12;
 
-/// The instance behind a userdata (no Lua call: reads the Udata header in front of the payload).
+/// Reads the payload pointer of a raw tagged Luau userdata (matching `tag` and `len`, no Lua call).
+///
+/// # Safety
+/// Caller must ensure `tag` and `len` match the payload type stored at that tag.
 #[inline]
-pub fn instance_of_ud(ud: &LuaAnyUserData) -> Option<InstanceId> {
+pub(crate) unsafe fn tagged_ud_data(ud: &LuaAnyUserData, tag: c_int, len: usize) -> Option<*const c_void> {
     let data = ud.to_pointer() as *const u8;
     if data.is_null() {
         return None;
     }
     unsafe {
-        if *data.sub(TAG_OFFSET) as c_int != INSTANCE_TAG
-            || std::ptr::read_unaligned(data.sub(LEN_OFFSET) as *const i32) as usize != PAYLOAD_SIZE
+        if *data.sub(TAG_OFFSET) as c_int != tag
+            || std::ptr::read_unaligned(data.sub(LEN_OFFSET) as *const i32) as usize != len
         {
             return None;
         }
+        Some(data as *const c_void)
+    }
+}
+
+/// Creates a raw tagged userdata on `lua` using `push_fn` without `lua.exec_raw` (zero pcall, zero
+/// temporary C-closure allocation, and zero extra `ccalls` count in VM profiling). Falls back to
+/// `lua.exec_raw` only if called before `raw::install` registers the bridge table.
+///
+/// # Safety
+/// `push_fn` must push exactly one Luau userdata onto the given `state` stack.
+#[inline]
+pub(crate) unsafe fn create_tagged_ud(lua: &Lua, push_fn: impl FnOnce(*mut ffi::lua_State)) -> LuaResult<LuaAnyUserData> {
+    if let Some(bridge) = super::globals::reuse_bridge(lua) {
+        let state = lua.current_thread().state();
+        if unsafe { ffi::lua_checkstack(state, 3) } != 0 {
+            push_fn(state);
+            return match unsafe { bridge.pop(state)? } {
+                LuaValue::UserData(ud) => Ok(ud),
+                _ => Err(LuaError::runtime("expected tagged userdata")),
+            };
+        }
+    }
+    unsafe { lua.exec_raw((), push_fn) }
+}
+
+/// The instance behind a userdata (no Lua call: reads the Udata header in front of the payload).
+#[inline]
+pub fn instance_of_ud(ud: &LuaAnyUserData) -> Option<InstanceId> {
+    unsafe {
+        let data = tagged_ud_data(ud, INSTANCE_TAG, PAYLOAD_SIZE)?;
         let payload = &*(data as *const Payload);
         Some(InstanceId { index: payload.index, generation: payload.generation })
     }
@@ -960,6 +993,19 @@ pub fn install(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
             super::vector_methods::vector_namecall,
             super::shared_table::update_c,
             super::shared_table::increment_c,
+            super::shared_table::iter_c,
+            super::shared_table::iter_step_c,
+            super::shared_table::eq_c,
+            super::shared_table::tostring_c,
+            super::types::random_namecall_c,
+            super::types::random_eq_c,
+            super::types::random_tostring_c,
+            super::types::datetime_namecall_c,
+            super::types::datetime_eq_c,
+            super::types::datetime_tostring_c,
+            super::types::tween_info_eq_c,
+            super::types::connection_namecall_c,
+            super::types::connection_tostring_c,
             lune_roblox::datatypes::script_error::datatype_namecall,
         ],
     )?;
@@ -1088,6 +1134,12 @@ pub fn remember_enum_item(engine: &Engine, item: u32, value: &LuaAnyUserData) ->
         api.enum_ids.raw_set(value.clone(), item)?;
     }
     Ok(())
+}
+
+/// Returns the `(enums_table, enum_ids_table)` Luau tables from the raw API for direct C enum lookups.
+pub(crate) fn enum_item_tables(engine: &Engine) -> Option<(LuaTable, LuaTable)> {
+    let api = api(engine)?;
+    Some((api.enums.clone(), api.enum_ids.clone()))
 }
 
 /// Mirrors a signal's userdata into the table C reads.
@@ -2806,17 +2858,21 @@ unsafe fn base_call(state: *mut ffi::lua_State, api: &Api, engine: &Engine, id: 
 
 // Other engine userdata: methods from a table
 
-/// `__namecall` of engine userdata whose members are methods in a table (RBXScriptSignal,
-/// RBXScriptConnection). Upvalues: 1 = methods (name -> function; protocol results are checked),
-/// 2 = the type name, 3 = properties (name -> the Luau type name of its value).
-unsafe extern "C-unwind" fn table_namecall(state: *mut ffi::lua_State) -> c_int {
+/// Dispatches a `__namecall` in the current C frame against upvalue tables `(methods_idx, type_idx, props_idx)`.
+/// Keeping dispatch in the same C frame ensures `luaL_where(L, 1)` sees the calling script line on errors.
+pub(super) unsafe fn dispatch_table_namecall(
+    state: *mut ffi::lua_State,
+    methods_idx: c_int,
+    type_idx: c_int,
+    props_idx: c_int,
+) -> c_int {
     unsafe {
         let key = ffi::lua_namecallatom(state, std::ptr::null_mut());
         if key.is_null() {
             raise(state, "invalid namecall".into(), 0)
         }
         ffi::lua_pushstring_(state, key);
-        if ffi::lua_rawget(state, ffi::lua_upvalueindex(1)) == ffi::LUA_TFUNCTION {
+        if ffi::lua_rawget(state, methods_idx) == ffi::LUA_TFUNCTION {
             ffi::lua_insert(state, 1);
             let count = ffi::lua_gettop(state) - 1;
             ffi::lua_call(state, count, ffi::LUA_MULTRET);
@@ -2828,17 +2884,24 @@ unsafe extern "C-unwind" fn table_namecall(state: *mut ffi::lua_State) -> c_int 
         ffi::lua_pop(state, 1);
         let name = std::ffi::CStr::from_ptr(key).to_string_lossy().into_owned();
         ffi::lua_pushstring_(state, key);
-        let (message, level) = if ffi::lua_rawget(state, ffi::lua_upvalueindex(3)) == ffi::LUA_TSTRING {
+        let (message, level) = if ffi::lua_rawget(state, props_idx) == ffi::LUA_TSTRING {
             (format!("attempt to call a {} value", arg_bytes(state, -1).map(String::from_utf8_lossy).unwrap_or_default()), 1)
         } else {
             // (a member error: Roblox raises it without the script's position)
-            let type_name = arg_bytes(state, ffi::lua_upvalueindex(2)).map(String::from_utf8_lossy).unwrap_or_default();
+            let type_name = arg_bytes(state, type_idx).map(String::from_utf8_lossy).unwrap_or_default();
             (format!("{name} is not a valid member of {type_name}"), 0)
         };
         drop(name);
         ffi::lua_pop(state, 1);
         raise(state, message, level)
     }
+}
+
+/// `__namecall` of engine userdata whose members are methods in a table (RBXScriptSignal,
+/// RBXScriptConnection). Upvalues: 1 = methods (name -> function; protocol results are checked),
+/// 2 = the type name, 3 = properties (name -> the Luau type name of its value).
+unsafe extern "C-unwind" fn table_namecall(state: *mut ffi::lua_State) -> c_int {
+    unsafe { dispatch_table_namecall(state, ffi::lua_upvalueindex(1), ffi::lua_upvalueindex(2), ffi::lua_upvalueindex(3)) }
 }
 
 /// Gives the metatable of `sample`'s type a table-dispatched `__namecall` (see `table_namecall`).

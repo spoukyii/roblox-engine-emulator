@@ -250,7 +250,7 @@ impl StandIn {
 /// A new RBXScriptConnection to a signal nothing fires, its handler nothing
 pub(crate) fn connection(lua: &Lua, engine: &Engine, signal: SignalId) -> LuaResult<LuaValue> {
     let connection = engine.state.borrow_mut().signals.connect_with(signal, lua.create_function(|_, ()| Ok(()))?, false, false);
-    Ok(LuaValue::UserData(lua.create_any_userdata(types::LConnection(connection))?))
+    Ok(LuaValue::UserData(types::connection_userdata(lua, connection)?))
 }
 
 /// A frame's start (scheduler.rs heartbeat_timers): the calls made since the last one resume with their answers, in their order.

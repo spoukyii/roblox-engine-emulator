@@ -438,7 +438,7 @@ fn bind(lua: &Lua, engine: &Rc<Engine>, id: InstanceId, args: &Args, member: &st
     if scripted {
         crate::scripts::connected(lua, &mut engine.state.borrow_mut(), connection);
     }
-    let userdata = lua.create_any_userdata(super::types::LConnection(connection))?;
+    let userdata = super::types::connection_userdata(lua, connection)?;
     Ok(values([LuaValue::UserData(userdata)]))
 }
 
