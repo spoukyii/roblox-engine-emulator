@@ -134,8 +134,11 @@ pub(crate) fn begin_project_with_prescan(
     let mut mounting = Mounting { started, phase_start: started, timings: std::env::var("RUR_ENGINE_TIMINGS").as_deref() == Ok("1") };
     mounting.phase(engine, "engine (reflection)");
     let place_roots = spec.place_roots();
-    // (the roots listed on other threads during Engine.Start)
+    // (the roots and Rojo $paths listed on other threads during Engine.Start)
     let mut prescan = prescan.unwrap_or_else(|| project::Prescan::start_for(&spec.roots, &place_roots, &engine.reflection));
+    if let Some(tree) = &spec.rojo {
+        prescan.start_rojo(&tree.mounts);
+    }
     engine_lua::start(lua, engine).map_err(lua_error)?;
     // Scheduler.MainThread (Engine.Start runs on the main thread)
     engine.state.borrow_mut().sched.set_main_thread(&lua.current_thread());
@@ -205,7 +208,7 @@ pub(crate) fn begin_project_with_prescan(
             engine.warn(format!("{missing}; not mounted"));
         }
         for mount in &tree.mounts {
-            if let Err(error) = project::mount_at(engine, mount) {
+            if let Err(error) = prescan.mount_at(engine, mount) {
                 project::end_root_listings(engine);
                 return Err(error);
             }

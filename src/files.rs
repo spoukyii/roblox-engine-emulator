@@ -407,55 +407,95 @@ fn listed_kind(attributes: u32, reparse_tag: u32) -> EntryKind {
 }
 
 #[cfg(windows)]
+fn decode_utf16le_name(raw: &[u8]) -> Option<String> {
+    if raw.len() % 2 != 0 {
+        return None;
+    }
+    let len = raw.len() / 2;
+    let mut ascii = true;
+    for chunk in raw.chunks_exact(2) {
+        if chunk[1] != 0 || chunk[0] >= 0x80 {
+            ascii = false;
+            break;
+        }
+    }
+    if ascii {
+        let mut bytes = Vec::with_capacity(len);
+        for chunk in raw.chunks_exact(2) {
+            bytes.push(chunk[0]);
+        }
+        return String::from_utf8(bytes).ok();
+    }
+    if len <= 260 {
+        let mut stack = [0u16; 260];
+        for (dst, chunk) in stack.iter_mut().zip(raw.chunks_exact(2)) {
+            *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+        }
+        return String::from_utf16(&stack[..len]).ok();
+    }
+    let units: Vec<u16> = raw.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+    String::from_utf16(&units).ok()
+}
+
+#[cfg(windows)]
 fn list_by_handle(path: &Path) -> Option<Vec<Listed>> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     const FILE_LIST_DIRECTORY: u32 = 0x1;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    thread_local! {
+        // Reused per-thread 64 KiB 8-byte-aligned buffer so directory scans avoid per-directory 64 KiB alloc+zeroing
+        static DIR_BLOCK: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+    }
     let directory = std::fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY | SYNCHRONIZE).share_mode(0b111).custom_flags(BACKUP_SEMANTICS).open(path).ok()?;
     let handle = directory.as_raw_handle() as windows::Handle;
     let volume = windows::query::<windows::IdInfo>(handle, windows::FILE_ID_INFO)?.volume;
-    // (u64s: the entries hold 64-bit fields at multiples of 8 bytes)
-    let mut block = vec![0u64; 64 * 1024 / 8];
-    let mut entries = Vec::new();
-    loop {
-        let done = unsafe { windows::GetFileInformationByHandleEx(handle, windows::FILE_ID_EXTD_DIRECTORY_INFO, block.as_mut_ptr().cast(), (block.len() * 8) as u32) };
-        if done == 0 {
-            // (a file system that does not list this way fails the first call with another error)
-            return (unsafe { windows::GetLastError() } == windows::ERROR_NO_MORE_FILES).then_some(entries);
+    DIR_BLOCK.with(|cell| {
+        let mut block = cell.borrow_mut();
+        if block.is_empty() {
+            // (u64s: the entries hold 64-bit fields at multiples of 8 bytes)
+            block.resize(64 * 1024 / 8, 0);
         }
-        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(block.as_ptr().cast(), block.len() * 8) };
-        let mut at = 0usize;
+        let mut entries = Vec::new();
         loop {
-            let field32 = |offset: usize| u32::from_le_bytes(bytes[at + offset..at + offset + 4].try_into().unwrap());
-            let field64 = |offset: usize| u64::from_le_bytes(bytes[at + offset..at + offset + 8].try_into().unwrap());
-            let (next, attributes, name_bytes, reparse_tag) = (field32(0) as usize, field32(56), field32(60) as usize, field32(68));
-            let name_at = at + 88;
-            if name_at + name_bytes > bytes.len() {
-                return None;
+            let done = unsafe { windows::GetFileInformationByHandleEx(handle, windows::FILE_ID_EXTD_DIRECTORY_INFO, block.as_mut_ptr().cast(), (block.len() * 8) as u32) };
+            if done == 0 {
+                // (a file system that does not list this way fails the first call with another error)
+                return (unsafe { windows::GetLastError() } == windows::ERROR_NO_MORE_FILES).then_some(entries);
             }
-            let units: Vec<u16> = bytes[name_at..name_at + name_bytes].chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
-            if units != [u16::from(b'.')] && units != [u16::from(b'.'); 2] {
-                let name = String::from_utf16(&units).ok()?;
-                let kind = listed_kind(attributes, reparse_tag);
-                let (len, modified, changed) = (field64(40), field64(24), field64(32));
-                let file = [field64(72), field64(80)];
-                let (stamp, plain) = match kind {
-                    EntryKind::Link => (None, None),
-                    EntryKind::Directory => (None, Some(Stamp { len, modified, directory: true })),
-                    EntryKind::File => (Some(FileStamp { volume, file, len, modified, changed }).filter(FileStamp::strict), Some(Stamp { len, modified, directory: false })),
-                };
-                entries.push(Listed { name, kind, stamp, plain });
-            }
-            if next == 0 {
-                break;
-            }
-            at += next;
-            if at + 88 > bytes.len() {
-                return None;
+            let bytes: &[u8] = unsafe { std::slice::from_raw_parts(block.as_ptr().cast(), block.len() * 8) };
+            let mut at = 0usize;
+            loop {
+                let field32 = |offset: usize| u32::from_le_bytes(bytes[at + offset..at + offset + 4].try_into().unwrap());
+                let field64 = |offset: usize| u64::from_le_bytes(bytes[at + offset..at + offset + 8].try_into().unwrap());
+                let (next, attributes, name_bytes, reparse_tag) = (field32(0) as usize, field32(56), field32(60) as usize, field32(68));
+                let name_at = at + 88;
+                if name_at + name_bytes > bytes.len() {
+                    return None;
+                }
+                let raw_name = &bytes[name_at..name_at + name_bytes];
+                if raw_name != [b'.', 0] && raw_name != [b'.', 0, b'.', 0] {
+                    let name = decode_utf16le_name(raw_name)?;
+                    let kind = listed_kind(attributes, reparse_tag);
+                    let (len, modified, changed) = (field64(40), field64(24), field64(32));
+                    let file = [field64(72), field64(80)];
+                    let (stamp, plain) = match kind {
+                        EntryKind::Link => (None, None),
+                        EntryKind::Directory => (None, Some(Stamp { len, modified, directory: true })),
+                        EntryKind::File => (Some(FileStamp { volume, file, len, modified, changed }).filter(FileStamp::strict), Some(Stamp { len, modified, directory: false })),
+                    };
+                    entries.push(Listed { name, kind, stamp, plain });
+                }
+                if next == 0 {
+                    break;
+                }
+                at += next;
+                if at + 88 > bytes.len() {
+                    return None;
+                }
             }
         }
-    }
+    })
 }
 
 #[cfg(windows)]

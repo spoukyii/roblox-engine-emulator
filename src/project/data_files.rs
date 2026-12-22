@@ -307,8 +307,15 @@ fn write_strict(value: &jsonc_parser::ast::Value, out: &mut String) {
 /// A JSON file of Rojo's that deserializes into `T` (a meta file, a JSON model, a project): Rojo's `from_slice` (a value
 /// read by [`read_json`], then serde_json's `from_value`: "Invalid JSON structure" when it does not fit).
 pub(crate) fn read_json_as<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    let value = read_json(bytes)?;
-    serde_json::from_value(value).map_err(|error| format!("Invalid JSON structure ({error})"))
+    crate::lua::float_mode::default_mode(|| {
+        if let Ok(value) = serde_json::from_slice::<T>(bytes) {
+            if !has_surrogate_escape(bytes) && !has_long_number(bytes) {
+                return Ok(value);
+            }
+        }
+        let value = read_json_now(bytes)?;
+        serde_json::from_value(value).map_err(|error| format!("Invalid JSON structure ({error})"))
+    })
 }
 
 /// The Luau source `rojo build` writes for a TOML file, or its reason to refuse it (toml's error)
