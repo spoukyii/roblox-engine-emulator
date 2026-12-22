@@ -711,11 +711,11 @@ pub(crate) fn emits_legacy_scripts(project: &serde_json::Value) -> Result<bool, 
 
 /// A project file's (`path`'s) `emitLegacyScripts` and compiled `globIgnorePaths`, or why Rojo refuses the project: its
 /// `globIgnorePaths`, that setting, or a node's `$properties` or `$attributes` ([`json_model::check_tree`])
-fn project_problem(project: &serde_json::Value, path: &str) -> Result<(bool, std::sync::Arc<[std::sync::Arc<ignore_paths::Glob>]>), String> {
+fn project_problem(project: &serde_json::Value, path: &str) -> Result<(bool, Vec<std::sync::Arc<ignore_paths::Glob>>), String> {
     let globs = ignore_paths::project_globs(project)?;
     let emit = emits_legacy_scripts(project)?;
     json_model::check_tree(project.get("tree").unwrap_or(&serde_json::Value::Null), path)?;
-    Ok((emit, globs.into()))
+    Ok((emit, globs))
 }
 
 /// Runs `f`, which mounts the tree of a project file whose `emitLegacyScripts` is `emit`, with that setting for its scripts
@@ -1965,7 +1965,6 @@ pub struct TemplateFiles {
     data_roots: std::sync::Mutex<FxHashMap<String, CachedDataRoot>>,
     directories: std::sync::Mutex<FxHashMap<String, Result<bool, (std::io::ErrorKind, String)>>>,
     files: std::sync::Mutex<FxHashMap<String, Result<std::sync::Arc<[u8]>, (std::io::ErrorKind, String)>>>,
-    metas: std::sync::Mutex<FxHashMap<(String, bool), Result<std::sync::Arc<CachedMeta>, String>>>,
     taken: std::sync::atomic::AtomicUsize,
     served: std::sync::atomic::AtomicUsize,
 }
@@ -2084,16 +2083,6 @@ impl TemplateFiles {
             }
         };
         kept.map(|bytes| bytes.to_vec()).map_err(|(kind, message)| std::io::Error::new(kind, message))
-    }
-
-    fn meta(&self, path: &str, directory: bool) -> Result<std::sync::Arc<CachedMeta>, String> {
-        self.answer(&self.metas, (path.to_string(), directory), |(path, directory)| {
-            let parsed = std::fs::read(path).map_err(|error| error.to_string()).and_then(|bytes| CachedMeta::parse(bytes, *directory).map(|(cached, _)| cached));
-            crate::alloc::long_lived(|| match parsed {
-                Ok(cached) => Ok(std::sync::Arc::new(cached.clone_long_lived())),
-                Err(problem) => Err(problem),
-            })
-        })
     }
 }
 
@@ -2842,35 +2831,12 @@ fn mount_directory_as(
     }
 }
 
-/// A validated nested Rojo project file (`default.project.json` or `*.project.json`): its parsed JSON, `emitLegacyScripts`,
-/// and compiled `globIgnorePaths`. Keyed by `Arc::ptr_eq(&cached.project, &project)` so edits invalidate automatically.
-#[derive(Clone)]
+/// A validated nested Rojo project file (`default.project.json`): its parsed JSON, `emitLegacyScripts`,
+/// and compiled `globIgnorePaths`.
 struct ValidatedProject {
     project: std::sync::Arc<serde_json::Value>,
     emit: bool,
-    globs: std::sync::Arc<[std::sync::Arc<ignore_paths::Glob>]>,
-}
-
-fn validate_project_cached(project: std::sync::Arc<serde_json::Value>, path: &str) -> Result<ValidatedProject, String> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<FxHashMap<String, ValidatedProject>>> = OnceLock::new();
-    let keep = crate::lua::modules::keeping_between_runs() || template_files().is_some();
-    if keep {
-        let cache = CACHE.get_or_init(|| crate::alloc::long_lived(Default::default));
-        if let Ok(map) = cache.lock() {
-            if let Some(found) = map.get(path).filter(|entry| std::sync::Arc::ptr_eq(&entry.project, &project)) {
-                return Ok(found.clone());
-            }
-        }
-        let (emit, globs) = crate::alloc::long_lived(|| project_problem(&project, path))?;
-        let validated = ValidatedProject { project, emit, globs };
-        if let Ok(mut map) = cache.lock() {
-            crate::alloc::long_lived(|| map.insert(path.to_string(), validated.clone()));
-        }
-        return Ok(validated);
-    }
-    let (emit, globs) = project_problem(&project, path)?;
-    Ok(ValidatedProject { project, emit, globs })
+    globs: Vec<std::sync::Arc<ignore_paths::Glob>>,
 }
 
 /// A directory's `default.project.json`: Rojo mounts the directory as that project "instead of anything else in the
@@ -2883,8 +2849,8 @@ fn nested_project(engine: &Engine, node: &ScanNode) -> Option<ValidatedProject> 
         engine.warn(format!("{path}: not a project ree can read (JSON with a \"tree\" object); the directory mounts as it is"));
         return None;
     };
-    match validate_project_cached(project, &path) {
-        Ok(validated) => Some(validated),
+    match project_problem(&project, &path) {
+        Ok((emit, globs)) => Some(ValidatedProject { project, emit, globs }),
         Err(problem) => {
             engine.warn(format!("{path}: not a valid Rojo project ({problem}; Rojo refuses the build); the directory mounts as it is"));
             None
@@ -3143,7 +3109,7 @@ fn mount_plain_directory_as(
     let meta = meta_file.as_deref().and_then(|file| read_meta(engine, file, true));
     // (a class the engine's reflection does not have: `rojo build` 7.6.1 builds an instance of that class name, which ree
     // cannot make; a service's class, such as Workspace, both make, as a child like any other)
-    let meta_class = meta.as_ref().and_then(LoadedMeta::class_name).and_then(|class_name| {
+    let meta_class = meta.as_ref().and_then(|m| m.class_name.as_deref()).and_then(|class_name| {
         let id = resolve_mount_class(reflection, class_name);
         if id.is_none() {
             engine.warn(format!("{}: className {class_name} is no class ree knows (Rojo builds an instance of that class name); mounted as a Folder", meta_file.as_deref().unwrap_or_default()));
@@ -3235,154 +3201,16 @@ fn adjacent_meta_file(folder: Option<&ScanNode>, directory: &str, name: &str) ->
     }
 }
 
-/// A valid parsed `.meta.json` file kept across mounts (`ree run --batch`, `ree serve`, [`TemplateFiles`]),
-/// caching its compiled `(ModelPlan, plan::Given)` per target class name so repeated mounts skip disk I/O,
-/// JSON parsing, `rbx_binary` roundtrips, and `ModelPlan` construction. Malformed or erroring meta files are
-/// never cached as plans, so their warnings still fire on every run.
-struct CachedMeta {
-    class_name: Option<String>,
-    id: Option<String>,
-    empty: bool,
-    directory: bool,
-    /// Raw file bytes kept only when `!empty`, for building plans on first target class or reporting errors
-    bytes: Option<std::sync::Arc<[u8]>>,
-    /// Compiled `(target_class_name, plan, given)` for successful applications
-    plans: std::sync::Mutex<Vec<(String, std::sync::Arc<ModelPlan>, plan::Given)>>,
-}
-
-impl CachedMeta {
-    fn parse(bytes: Vec<u8>, directory: bool) -> Result<(CachedMeta, json_model::Meta), String> {
-        let meta = json_model::Meta::read(&bytes, directory)?;
-        let empty = meta.is_empty();
-        let cached = CachedMeta {
-            class_name: meta.class_name.clone(),
-            id: meta.id.clone(),
-            empty,
-            directory,
-            bytes: (!empty).then(|| std::sync::Arc::from(bytes.into_boxed_slice())),
-            plans: std::sync::Mutex::new(Vec::new()),
-        };
-        Ok((cached, meta))
-    }
-
-    fn clone_long_lived(&self) -> CachedMeta {
-        CachedMeta {
-            class_name: self.class_name.clone(),
-            id: self.id.clone(),
-            empty: self.empty,
-            directory: self.directory,
-            bytes: self.bytes.as_ref().map(|b| std::sync::Arc::from(&**b)),
-            plans: std::sync::Mutex::new(Vec::new()),
-        }
-    }
-
-    fn cached_plan(&self, class_name: &str) -> Option<(std::sync::Arc<ModelPlan>, plan::Given)> {
-        self.plans.lock().ok()?.iter().find(|(c, _, _)| c == class_name).map(|(_, p, g)| (p.clone(), *g))
-    }
-
-    fn store_plan(&self, class_name: &str, plan: &ModelPlan, given: plan::Given) {
-        let plan = crate::alloc::long_lived(|| std::sync::Arc::new(ModelPlan::clone_compacted(plan)));
-        if let Ok(mut plans) = self.plans.lock() {
-            if !plans.iter().any(|(c, _, _)| c == class_name) {
-                crate::alloc::long_lived(|| plans.push((class_name.to_string(), plan, given)));
-            }
-        }
-    }
-}
-
-enum LoadedMeta {
-    Fresh(json_model::Meta),
-    FreshCached(json_model::Meta, std::sync::Arc<CachedMeta>),
-    Cached(std::sync::Arc<CachedMeta>),
-}
-
-impl LoadedMeta {
-    fn class_name(&self) -> Option<&str> {
-        match self {
-            LoadedMeta::Fresh(meta) | LoadedMeta::FreshCached(meta, _) => meta.class_name.as_deref(),
-            LoadedMeta::Cached(cached) => cached.class_name.as_deref(),
-        }
-    }
-}
-
 /// A meta file read as Rojo reads it (`directory`: an init.meta.json, which may name a class); None, reported, for one Rojo
 /// refuses ("File contained malformed .meta.json data")
-fn read_meta(engine: &Engine, path: &str, directory: bool) -> Option<LoadedMeta> {
-    let warn_malformed = |problem: String| {
-        let kind = if directory { "init.meta.json" } else { ".meta.json" };
-        engine.warn(format!("{path}: File contained malformed {kind} data ({problem}; Rojo refuses the build); not applied"));
-    };
-    if let Some(files) = template_files() {
-        return match files.meta(path, directory) {
-            Ok(cached) => Some(LoadedMeta::Cached(cached)),
-            Err(problem) => {
-                warn_malformed(problem);
-                None
-            }
-        };
-    }
-    let keep = crate::lua::modules::keeping_between_runs();
-    let frozen = crate::lua::modules::is_batch_frozen();
-    if keep {
-        type Entry = (Option<crate::files::Stamp>, std::sync::Arc<CachedMeta>);
-        type Cache = std::sync::RwLock<FxHashMap<(String, bool), Entry>>;
-        static KEPT: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-        let cache = KEPT.get_or_init(|| crate::alloc::long_lived(Default::default));
-        let file_path = Path::new(path);
-        let key = (path.to_string(), directory);
-        if frozen {
-            crate::files::note(file_path);
-            if let Some((_, cached)) = cache.read().ok().and_then(|map| map.get(&key).cloned()) {
-                return Some(LoadedMeta::Cached(cached));
-            }
-            match std::fs::read(path).map_err(|error| error.to_string()).and_then(|bytes| CachedMeta::parse(bytes, directory)) {
-                Ok((cached, meta)) => {
-                    let stored = crate::alloc::long_lived(|| std::sync::Arc::new(cached.clone_long_lived()));
-                    if let Ok(mut map) = cache.write() {
-                        crate::alloc::long_lived(|| map.insert(key, (None, stored.clone())));
-                    }
-                    return Some(LoadedMeta::FreshCached(meta, stored));
-                }
-                Err(problem) => {
-                    warn_malformed(problem);
-                    return None;
-                }
-            }
-        }
-        let stamp = crate::files::stamp(file_path);
-        crate::files::note_stamp(file_path, stamp);
-        if let Some((known_stamp, cached)) = cache.read().ok().and_then(|map| map.get(&key).cloned()) {
-            if known_stamp == stamp && stamp.is_some() {
-                return Some(LoadedMeta::Cached(cached));
-            }
-        }
-        match std::fs::read(path).map_err(|error| error.to_string()).and_then(|bytes| CachedMeta::parse(bytes, directory)) {
-            Ok((cached, meta)) => {
-                if let Some(stamp_before) = stamp
-                    && crate::files::stamp(file_path) == Some(stamp_before)
-                {
-                    let stored = crate::alloc::long_lived(|| std::sync::Arc::new(cached.clone_long_lived()));
-                    if let Ok(mut map) = cache.write() {
-                        crate::alloc::long_lived(|| map.insert(key, (Some(stamp_before), stored.clone())));
-                    }
-                    return Some(LoadedMeta::FreshCached(meta, stored));
-                }
-                return Some(LoadedMeta::Fresh(meta));
-            }
-            Err(problem) => {
-                if let Ok(mut map) = cache.write() {
-                    map.remove(&key);
-                }
-                warn_malformed(problem);
-                return None;
-            }
-        }
-    }
+fn read_meta(engine: &Engine, path: &str, directory: bool) -> Option<json_model::Meta> {
     crate::files::note(Path::new(path));
-    match std::fs::read(path).map_err(|error| error.to_string()).and_then(|bytes| json_model::Meta::read(&bytes, directory)) {
-        Ok(meta) => Some(LoadedMeta::Fresh(meta)),
+    let read = read_mounted(path).map_err(|error| error.to_string()).and_then(|bytes| json_model::Meta::read(&bytes, directory));
+    match read {
+        Ok(meta) => Some(meta),
         Err(problem) => {
-            warn_malformed(problem);
+            let kind = if directory { "init.meta.json" } else { ".meta.json" };
+            engine.warn(format!("{path}: File contained malformed {kind} data ({problem}; Rojo refuses the build); not applied"));
             None
         }
     }
@@ -3391,43 +3219,7 @@ fn read_meta(engine: &Engine, path: &str, directory: bool) -> Option<LoadedMeta>
 /// Gives `target`, the instance a file or directory made, the properties and attributes of its meta file `path` (Rojo's
 /// AdjacentMetadata / DirectoryMetadata apply_properties: resolved by the target's class, as `rojo build` 7.6.1 writes them).
 /// One Rojo refuses ("error applying meta file", an attribute it can't resolve) is reported and not applied.
-fn apply_meta(engine: &Engine, target: InstanceId, loaded: LoadedMeta, path: &str) {
-    let (meta, cache_slot) = match loaded {
-        LoadedMeta::Fresh(meta) => (meta, None),
-        LoadedMeta::FreshCached(meta, cached) => (meta, Some(cached)),
-        LoadedMeta::Cached(cached) => {
-            if let Some(id) = &cached.id {
-                note_rojo_id(&mut engine.state.borrow_mut(), target, id);
-            }
-            if cached.empty {
-                return;
-            }
-            let (class_name, name) = {
-                let state = engine.state.borrow();
-                let instance = state.dom.at(target);
-                (engine.reflection.class(instance.class).name.to_string(), String::from_utf8_lossy(instance.name.as_bytes()).into_owned())
-            };
-            if let Some((plan, given)) = cached.cached_plan(&class_name) {
-                merge_plan(engine, target, &plan, given);
-                return;
-            }
-            let Some(bytes) = cached.bytes.as_deref() else { return };
-            let Ok(meta) = json_model::Meta::read(bytes, cached.directory) else { return };
-            let problem = match meta.model(&class_name, &name) {
-                Ok(dom) => {
-                    let (plan, given) = plan_of_values(engine, &dom);
-                    cached.store_plan(&class_name, &plan, given);
-                    merge_plan(engine, target, &plan, given);
-                    return;
-                }
-                Err(json_model::MetaError::Property(problem)) => format!("error applying meta file ({problem}; Rojo refuses the build)"),
-                Err(json_model::MetaError::Attribute(problem)) => format!("{problem} (Rojo refuses the build)"),
-                Err(json_model::MetaError::Write(problem)) => written_where(engine, target, &name, problem),
-            };
-            engine.warn(format!("{path}: {problem}; not applied"));
-            return;
-        }
-    };
+fn apply_meta(engine: &Engine, target: InstanceId, meta: json_model::Meta, path: &str) {
     if let Some(id) = &meta.id {
         note_rojo_id(&mut engine.state.borrow_mut(), target, id);
     }
@@ -3440,14 +3232,7 @@ fn apply_meta(engine: &Engine, target: InstanceId, loaded: LoadedMeta, path: &st
         (engine.reflection.class(instance.class).name.to_string(), String::from_utf8_lossy(instance.name.as_bytes()).into_owned())
     };
     let problem = match meta.model(&class_name, &name) {
-        Ok(dom) => {
-            let (plan, given) = plan_of_values(engine, &dom);
-            if let Some(cached) = cache_slot {
-                cached.store_plan(&class_name, &plan, given);
-            }
-            merge_plan(engine, target, &plan, given);
-            return;
-        }
+        Ok(dom) => return merge_values(engine, target, &dom),
         Err(json_model::MetaError::Property(problem)) => format!("error applying meta file ({problem}; Rojo refuses the build)"),
         Err(json_model::MetaError::Attribute(problem)) => format!("{problem} (Rojo refuses the build)"),
         Err(json_model::MetaError::Write(problem)) => written_where(engine, target, &name, problem),
@@ -3462,17 +3247,15 @@ fn written_where(engine: &Engine, target: InstanceId, name: &str, problem: Strin
     problem.replace(&format!("DataModel.{name}"), &full_name)
 }
 
-fn plan_of_values(engine: &Engine, dom: &WeakDom) -> (ModelPlan, plan::Given) {
+/// Gives `target` the values of the one instance `dom`'s root holds (a meta file's or a project node's, as `rojo build` writes
+/// them): each property over the target's own, its attributes and tags, when it has some, in place of the target's
+fn merge_values(engine: &Engine, target: InstanceId, dom: &WeakDom) {
     let plan = ModelPlan::new(&engine.reflection, dom, dom.root().children());
     // (an empty Tags or Attributes given replaces what the instance had: `rojo build` 7.6.1 writes them over a meta file's)
     let given = dom.root().children().first().and_then(|&root| dom.get_by_ref(root)).map_or(plan::Given::default(), |root| plan::Given {
         attributes: root.properties.contains_key(&rbx_dom_weak::ustr("Attributes")),
         tags: root.properties.contains_key(&rbx_dom_weak::ustr("Tags")),
     });
-    (plan, given)
-}
-
-fn merge_plan(engine: &Engine, target: InstanceId, plan: &ModelPlan, given: plan::Given) {
     let mut state = engine.state.borrow_mut();
     plan.merge_root_into(&mut state, &engine.reflection, target, given);
     // (a Source given so is the module's, over the file it came from: a JSON module that has one is a script)
@@ -3480,13 +3263,6 @@ fn merge_plan(engine: &Engine, target: InstanceId, plan: &ModelPlan, given: plan
     if instance.source().is_some() {
         instance.set_flag(flags::JSON_MODULE, false);
     }
-}
-
-/// Gives `target` the values of the one instance `dom`'s root holds (a meta file's or a project node's, as `rojo build` writes
-/// them): each property over the target's own, its attributes and tags, when it has some, in place of the target's
-fn merge_values(engine: &Engine, target: InstanceId, dom: &WeakDom) {
-    let (plan, given) = plan_of_values(engine, dom);
-    merge_plan(engine, target, &plan, given);
 }
 
 /// Gives `target`, the instance a Rojo project node made, the node's `$properties` and `$attributes`, as `rojo build` 7.6.1
@@ -3746,7 +3522,7 @@ fn mount_project_file(
         mount.skipped += 1;
         return None;
     };
-    let valid = match validate_project_cached(project, path) {
+    let (emit, globs) = match project_problem(&project, path) {
         Ok(valid) => valid,
         Err(problem) => {
             engine.warn(format!("{path}: not a valid Rojo project ({problem}; Rojo refuses the build); not mounted"));
@@ -3754,9 +3530,9 @@ fn mount_project_file(
             return None;
         }
     };
-    let tree = valid.project.get("tree").and_then(serde_json::Value::as_object)?;
+    let tree = project.get("tree").and_then(serde_json::Value::as_object)?;
     let stem = &file_name[..file_name.len() - ".project.json".len()];
-    let name = name.or_else(|| valid.project.get("name")?.as_str()).unwrap_or(stem);
+    let name = name.or_else(|| project.get("name")?.as_str()).unwrap_or(stem);
     let stopped = if mount.project_depth > MAX_PROJECT_NESTING {
         Some(format!("project nesting too deep (past {MAX_PROJECT_NESTING} levels)"))
     } else if mount.projects >= MAX_PROJECTS_PER_MOUNT {
@@ -3771,7 +3547,7 @@ fn mount_project_file(
     }
     mount.projects += 1;
     mount.project_depth += 1;
-    let instance = with_project_globs(engine, &valid.globs, &folder.path, || with_legacy_scripts(mount, valid.emit, |mount| mount_project_node(engine, folder, path, tree, parent, name, mount, "", parent_index)));
+    let instance = with_project_globs(engine, &globs, &folder.path, || with_legacy_scripts(mount, emit, |mount| mount_project_node(engine, folder, path, tree, parent, name, mount, "", parent_index)));
     mount.project_depth -= 1;
     instance
 }
@@ -5021,7 +4797,7 @@ pub fn mount_place_content(engine: &Engine, hierarchy: &str) -> usize {
             continue;
         }
         let Some(meta) = read_meta(engine, &path, true) else { continue };
-        if let Some(class_name) = meta.class_name() {
+        if let Some(class_name) = &meta.class_name {
             engine.warn(format!("place content {path}: className {class_name} names no class here (the place's instance is there); its values are applied"));
         }
         apply_meta(engine, target, meta, &path);
@@ -5762,9 +5538,9 @@ mod studio_index_tests {
     }
 
     /// Rojo `$path` prescanning produces the exact same DataModel (instances, order, serials, attributes, ignored specs)
-    /// as a non-prescanned template mount, and cached `.meta.json` plans preserve warnings on malformed/invalid files.
+    /// as a non-prescanned template mount, and template mounts preserve warnings on malformed/invalid `.meta.json` files.
     #[test]
-    fn rojo_prescan_and_cached_meta_preserve_exact_parity_and_warnings() {
+    fn rojo_prescan_and_template_meta_preserve_exact_parity_and_warnings() {
         let dir = unique_dir("rojo-prescan-meta");
         std::fs::create_dir_all(dir.join("src/Shared/Sub")).unwrap();
         std::fs::write(dir.join("src/Shared/Sub/init.luau"), "return 1").unwrap();
@@ -5798,7 +5574,7 @@ mod studio_index_tests {
         let plain = Emulator::start(Engine::new(Options::default()).unwrap(), &spec).unwrap();
         let (plain_dom, plain_warns) = dump_and_warnings(&plain);
         assert!(plain_warns.iter().any(|w| w.contains("NoSuchProperty")), "expected warning on invalid meta: {plain_warns:?}");
-        plain
+        let plain_call = plain
             .run(
                 "Verify",
                 r#"
@@ -5809,12 +5585,13 @@ mod studio_index_tests {
                 "#,
             )
             .unwrap();
+        assert!(plain_call.is_finished().unwrap(), "plain verify failed");
 
         let first_tpl = Emulator::from_template(Engine::new(Options::default()).unwrap(), &template).unwrap();
         let second_tpl = Emulator::from_template(Engine::new(Options::default()).unwrap(), &template).unwrap();
         assert_eq!(dump_and_warnings(&first_tpl), (plain_dom.clone(), plain_warns.clone()));
         assert_eq!(dump_and_warnings(&second_tpl), (plain_dom, plain_warns));
-        second_tpl
+        let tpl_call = second_tpl
             .run(
                 "VerifyTpl",
                 r#"
@@ -5823,6 +5600,83 @@ mod studio_index_tests {
                 "#,
             )
             .unwrap();
+        assert!(tpl_call.is_finished().unwrap(), "template verify failed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In a non-frozen process that keeps state between runs (`ree serve`), editing `.meta.json` or `init.meta.json`
+    /// with the exact same byte length and restoring its modification time must still take effect on the next remount.
+    #[test]
+    fn kept_remount_sees_same_length_restored_mtime_meta_edit() {
+        crate::lua::modules::reuse_compiled_modules();
+        assert!(crate::lua::modules::keeping_between_runs() && !crate::lua::modules::is_batch_frozen());
+
+        let dir = unique_dir("kept-meta-mtime");
+        let sub = dir.join("src/Shared/Sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("Item.luau"), "return 1").unwrap();
+        let item_meta = sub.join("Item.meta.json");
+        let init_meta = sub.join("init.meta.json");
+        let item_before = r#"{"attributes":{"Level":1}}"#;
+        let item_after = r#"{"attributes":{"Level":2}}"#;
+        let init_before = r#"{"attributes":{"Stage":1}}"#;
+        let init_after = r#"{"attributes":{"Stage":2}}"#;
+        assert_eq!(item_before.len(), item_after.len());
+        assert_eq!(init_before.len(), init_after.len());
+        std::fs::write(&item_meta, item_before).unwrap();
+        std::fs::write(&init_meta, init_before).unwrap();
+        let item_mtime = std::fs::metadata(&item_meta).unwrap().modified().unwrap();
+        let init_mtime = std::fs::metadata(&init_meta).unwrap().modified().unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name":"Check","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/Shared"}}}}"#,
+        )
+        .unwrap();
+
+        let project_file = dir.join("default.project.json");
+        let spec = ProjectSpec { rojo: Some(crate::rojo::Tree::read(&project_file, None).unwrap()), ..Default::default() };
+
+        let first = Emulator::start(Engine::new(Options::default()).unwrap(), &spec).unwrap();
+        let first_call = first
+            .run(
+                "First",
+                r#"
+                local Sub = game:GetService("ReplicatedStorage").Shared.Sub
+                assert(Sub:GetAttribute("Stage") == 1)
+                assert(Sub.Item:GetAttribute("Level") == 1)
+                "#,
+            )
+            .unwrap();
+        assert!(first_call.is_finished().unwrap(), "first mount check failed: {:?}", first.output());
+
+        let item_stamp_before = crate::files::stamp(&item_meta);
+        let init_stamp_before = crate::files::stamp(&init_meta);
+        std::fs::write(&item_meta, item_after).unwrap();
+        std::fs::File::options().write(true).open(&item_meta).unwrap().set_modified(item_mtime).unwrap();
+        std::fs::write(&init_meta, init_after).unwrap();
+        std::fs::File::options().write(true).open(&init_meta).unwrap().set_modified(init_mtime).unwrap();
+        assert_eq!(crate::files::stamp(&item_meta), item_stamp_before);
+        assert_eq!(crate::files::stamp(&init_meta), init_stamp_before);
+
+        let second = Emulator::start(Engine::new(Options::default()).unwrap(), &spec).unwrap();
+        let second_call = second
+            .run(
+                "Second",
+                r#"
+                local Sub = game:GetService("ReplicatedStorage").Shared.Sub
+                local stage = Sub:GetAttribute("Stage")
+                local level = Sub.Item:GetAttribute("Level")
+                assert(stage == 2, "expected Stage=2 after same-length restored-mtime init.meta.json edit, got " .. tostring(stage))
+                assert(level == 2, "expected Level=2 after same-length restored-mtime Item.meta.json edit, got " .. tostring(level))
+                "#,
+            )
+            .unwrap();
+        let failure = match second_call.outcome().unwrap() {
+            crate::lua::globals::CallOutcome::Finished(_) => None,
+            crate::lua::globals::CallOutcome::Pending => Some("script yielded unexpectedly".to_string()),
+            crate::lua::globals::CallOutcome::Failed(message, _) => Some(message),
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failure.is_none(), "remount missed same-length restored-mtime meta edit: {}", failure.unwrap_or_default());
     }
 }
