@@ -259,48 +259,82 @@ fn one_per_written(class_name: &str, mut values: Vec<(String, Variant)>) -> Vec<
     values
 }
 
-/// The instance `model` describes, named `name`.
-fn build(model: JsonModel, name: String) -> Result<InstanceBuilder, String> {
+/// Whether an attribute value round-trips through `rbx_binary` unconditionally and identically on known classes
+#[inline]
+fn is_simple_attribute(value: &Variant) -> bool {
+    matches!(value, Variant::Bool(_) | Variant::Float64(_) | Variant::String(_))
+}
+
+/// Whether `class_name` is in `rbx_reflection_database`, so `rbx_binary` knows to serialize `Attributes` as
+/// `AttributesSerialize` (for an unknown class, `rbx_binary` rejects `Attributes` with "Unsupported property type")
+#[inline]
+fn class_supports_attributes(class_name: &str) -> bool {
+    rbx_reflection_database::get().ok().is_some_and(|db| db.classes.contains_key(class_name))
+}
+
+/// The instance `model` describes, named `name`, and whether the whole subtree has no regular properties and only
+/// simple attributes (`Bool`/`Float64`/`String`) on known classes, so `rbx_binary` round-tripping is an identity transform.
+fn build(model: JsonModel, name: String) -> Result<(InstanceBuilder, bool), String> {
     let JsonModel { class_name, children, properties, attributes, .. } = model;
     let mut builder = InstanceBuilder::new(class_name.as_str()).with_name(name);
-    let mut properties: Vec<(String, UnresolvedValue)> = properties.into_iter().collect();
-    crate::sort::by(&mut properties, |(a, _), (b, _)| a.cmp(b));
-    let mut values = Vec::with_capacity(properties.len());
-    for (property, value) in properties {
-        let value = value.resolve(&class_name, &property)?;
-        values.push((property, value));
-    }
-    for (property, value) in one_per_written(&class_name, values) {
-        builder.add_property(property.as_str(), value);
+    let mut simple = properties.is_empty();
+    if !properties.is_empty() {
+        let mut properties: Vec<(String, UnresolvedValue)> = properties.into_iter().collect();
+        crate::sort::by(&mut properties, |(a, _), (b, _)| a.cmp(b));
+        let mut values = Vec::with_capacity(properties.len());
+        for (property, value) in properties {
+            let value = value.resolve(&class_name, &property)?;
+            values.push((property, value));
+        }
+        for (property, value) in one_per_written(&class_name, values) {
+            builder.add_property(property.as_str(), value);
+        }
     }
     if !attributes.is_empty() {
+        simple &= class_supports_attributes(&class_name);
         let mut attributes: Vec<(String, UnresolvedValue)> = attributes.into_iter().collect();
         crate::sort::by(&mut attributes, |(a, _), (b, _)| a.cmp(b));
         let mut list = Attributes::new();
         for (attribute, value) in attributes {
             let value = value.resolve_attribute()?;
+            simple &= is_simple_attribute(&value);
             list.insert(attribute, value);
         }
         builder.add_property("Attributes", list);
     }
     for child in children {
         let child_name = child.name.clone().unwrap_or_else(|| child.class_name.clone());
-        builder.add_child(build(child, child_name)?);
+        let (child_builder, child_simple) = build(child, child_name)?;
+        simple &= child_simple;
+        builder.add_child(child_builder);
     }
-    Ok(builder)
+    Ok((builder, simple))
 }
 
 /// A `.model.json` file's instance tree (its top instance named `name`) as a decoded model whose root
 /// holds it; None for a file of white space alone. Read as Rojo reads it (lenient JSON, data_files.rs: a byte order mark is
 /// refused, as `rojo build` 7.6.1 refuses it), its errors in Rojo's words.
 pub fn decode(bytes: &[u8], name: &str) -> Result<Option<WeakDom>, String> {
+    decode_with_id(bytes, name).map(|res| res.map(|(dom, _)| dom))
+}
+
+/// [`decode`], also returning the top instance's `id` (for Rojo's Ref attributes) from the same parse.
+pub(crate) fn decode_with_id(bytes: &[u8], name: &str) -> Result<Option<(WeakDom, Option<String>)>, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "File was not valid UTF-8".to_string())?;
     if text.trim().is_empty() {
         return Ok(None);
     }
     let model: JsonModel = super::data_files::read_json_as(text.as_bytes()).map_err(|error| format!("File is not a valid JSON model ({error})"))?;
-    let top = build(model, name.to_string()).map_err(|error| format!("Could not load JSON model ({error})"))?;
-    written(top).map(Some)
+    let id = model.id.clone();
+    let (top, simple) = build(model, name.to_string()).map_err(|error| format!("Could not load JSON model ({error})"))?;
+    let dom = if simple {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        dom.insert(dom.root_ref(), top);
+        dom
+    } else {
+        written(top)?
+    };
+    Ok(Some((dom, id)))
 }
 
 /// One instance tree as `rojo build` writes it into a place: through rbx_binary and back, as a decoded model whose root
@@ -411,28 +445,27 @@ impl Meta {
             }
             values.push((property, value));
         }
+        let mut simple = values.is_empty();
         for (property, value) in one_per_written(class_name, values) {
             builder.add_property(property.as_str(), value);
         }
         if !self.attributes.is_empty() {
+            simple &= class_supports_attributes(class_name);
             let mut list = Attributes::new();
             for (attribute, value) in self.attributes {
-                list.insert(attribute, value.resolve_attribute().map_err(MetaError::Attribute)?);
+                let value = value.resolve_attribute().map_err(MetaError::Attribute)?;
+                simple &= is_simple_attribute(&value);
+                list.insert(attribute, value);
             }
             builder.add_property("Attributes", list);
         }
+        if simple {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            dom.insert(dom.root_ref(), builder);
+            return Ok((dom, left_out));
+        }
         written(builder).map(|dom| (dom, left_out)).map_err(MetaError::Write)
     }
-}
-
-/// The `id` a `.model.json` gives its top instance, which Rojo's Ref attributes name (`rojo build` 7.6.1; a child's `id` names
-/// nothing); None for one that gives none or doesn't read
-pub(crate) fn top_id(bytes: &[u8]) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Top {
-        id: Option<String>,
-    }
-    super::data_files::read_json_as::<Top>(bytes).ok()?.id
 }
 
 /// What rbx_binary says writing a Ref into property `property` of an instance of class `class_name` named `name`, which is no Ref
@@ -509,5 +542,63 @@ pub(crate) fn check_tree(tree: &serde_json::Value, file: &str) -> Result<(), Str
     match tree.as_object() {
         Some(tree) => check(tree, &mut String::from("tree"), file),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::ModelPlan;
+
+    /// Simple models and meta files (no regular properties, only Bool/Float64/String attributes) bypass the `rbx_binary`
+    /// roundtrip while producing the exact same `ModelPlan` as `written()`. Non-simple models/metas (regular properties,
+    /// explicit Variant attributes, invalid values) still go through `written()`.
+    #[test]
+    fn simple_model_and_meta_bypass_matches_rbx_binary_roundtrip() {
+        let reflection = Reflection::shared().unwrap();
+        let cases = [
+            r#"{"className":"RemoteEvent"}"#,
+            r#"{"className":"RemoteEvent","id":"rem-1","attributes":{"Count":42,"Enabled":true,"Label":"hello","Neg":-0.5}}"#,
+            r#"{"className":"Folder","children":[{"name":"Inner","className":"BindableEvent","attributes":{"Flag":false,"Text":"a\nb"}}]}"#,
+            r#"{"className":"Part","attributes":{"Tag":"simple"}}"#,
+            r#"{"className":"UnknownCustomClass"}"#,
+        ];
+        for json in cases {
+            let (dom_fast, id) = decode_with_id(json.as_bytes(), "Top").unwrap().unwrap();
+            let model: JsonModel = super::super::data_files::read_json_as(json.as_bytes()).unwrap();
+            assert_eq!(id, model.id);
+            let (builder, simple) = build(model, "Top".to_string()).unwrap();
+            assert!(simple, "expected simple fast path for {json}");
+            let dom_ref = written(builder).unwrap();
+            let plan_fast = ModelPlan::new(&reflection, &dom_fast, dom_fast.root().children());
+            let plan_ref = ModelPlan::new(&reflection, &dom_ref, dom_ref.root().children());
+            assert_eq!(format!("{plan_fast:?}"), format!("{plan_ref:?}"), "ModelPlan mismatch for {json}");
+        }
+        // Unknown class with attributes must NOT bypass rbx_binary, preserving its exact error
+        let unknown_attrs = br#"{"className":"UnknownCustomClass","attributes":{"X":1,"Y":"ok"}}"#;
+        let err = decode_with_id(unknown_attrs, "Top").unwrap_err();
+        assert!(err.contains("UnknownCustomClass.Attributes"), "unexpected error: {err}");
+        // Regular properties or non-simple explicit attributes must NOT skip rbx_binary roundtrip
+        for json in [
+            r#"{"className":"Part","properties":{"Position":[1,2,3],"Color":[1,0,0]}}"#,
+            r#"{"className":"RemoteEvent","attributes":{"Tint":{"Color3":[0.5,0.25,0.1]}}}"#,
+        ] {
+            let model: JsonModel = super::super::data_files::read_json_as(json.as_bytes()).unwrap();
+            let (_, simple) = build(model, "Top".to_string()).unwrap();
+            assert!(!simple, "expected rbx_binary roundtrip for {json}");
+        }
+        // Meta simple fast path matches written()
+        let meta_bytes = br#"{"ignoreUnknownInstances":true,"attributes":{"Feature":7,"Active":true,"Name":"hero"}}"#;
+        let meta_fast = Meta::read(meta_bytes, false).unwrap().model("ModuleScript", "Mod").ok().unwrap();
+        let mut builder = InstanceBuilder::new("ModuleScript").with_name("Mod");
+        let mut attrs = Attributes::new();
+        attrs.insert("Active".into(), Variant::Bool(true));
+        attrs.insert("Feature".into(), Variant::Float64(7.0));
+        attrs.insert("Name".into(), Variant::String("hero".into()));
+        builder.add_property("Attributes", attrs);
+        let meta_ref = written(builder).unwrap();
+        let plan_fast = ModelPlan::new(&reflection, &meta_fast, meta_fast.root().children());
+        let plan_ref = ModelPlan::new(&reflection, &meta_ref, meta_ref.root().children());
+        assert_eq!(format!("{plan_fast:?}"), format!("{plan_ref:?}"));
     }
 }

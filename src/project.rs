@@ -709,13 +709,13 @@ pub(crate) fn emits_legacy_scripts(project: &serde_json::Value) -> Result<bool, 
     }
 }
 
-/// A project file's (`path`'s) `emitLegacyScripts`, or why Rojo refuses the project: its `globIgnorePaths`, that setting, or a
-/// node's `$properties` or `$attributes` ([`json_model::check_tree`])
-fn project_problem(project: &serde_json::Value, path: &str) -> Result<bool, String> {
-    ignore_paths::project_globs(project)?;
+/// A project file's (`path`'s) `emitLegacyScripts` and compiled `globIgnorePaths`, or why Rojo refuses the project: its
+/// `globIgnorePaths`, that setting, or a node's `$properties` or `$attributes` ([`json_model::check_tree`])
+fn project_problem(project: &serde_json::Value, path: &str) -> Result<(bool, std::sync::Arc<[std::sync::Arc<ignore_paths::Glob>]>), String> {
+    let globs = ignore_paths::project_globs(project)?;
     let emit = emits_legacy_scripts(project)?;
     json_model::check_tree(project.get("tree").unwrap_or(&serde_json::Value::Null), path)?;
-    Ok(emit)
+    Ok((emit, globs.into()))
 }
 
 /// Runs `f`, which mounts the tree of a project file whose `emitLegacyScripts` is `emit`, with that setting for its scripts
@@ -1545,11 +1545,32 @@ struct ScanNode {
     /// Whether an entry is named as a meta file (`*.meta.json`, in any case): only then does a file entry look for the meta
     /// file beside it ([`adjacent_meta_file`])
     meta_files: bool,
+    /// Whether any entry starts with `init.` (ignoring ASCII case), so plain directory mounts skip scanning for init files
+    has_init: bool,
+    /// Index of the first `default.project.json` entry (matching [`opens_as`]), if present
+    default_project: Option<u32>,
 }
 
-/// Whether a directory's entries name a meta file ([`ScanNode::meta_files`])
-fn has_meta_files(entries: &[String]) -> bool {
-    entries.iter().any(|entry| ends_with_ignore_ascii_case(entry, ".meta.json"))
+/// Scans `entries` once for meta files, `init.*` entries, and `default.project.json`.
+fn scan_entry_flags(entries: &[String]) -> (bool, bool, Option<u32>) {
+    let mut meta_files = false;
+    let mut has_init = false;
+    let mut default_project = None;
+    for (index, entry) in entries.iter().enumerate() {
+        if !meta_files && ends_with_ignore_ascii_case(entry, ".meta.json") {
+            meta_files = true;
+        }
+        if !has_init && starts_with_ignore_ascii_case(entry, "init.") {
+            has_init = true;
+        }
+        if default_project.is_none() && opens_as(entry, "default.project.json") {
+            default_project = Some(index as u32);
+        }
+        if meta_files && has_init && default_project.is_some() {
+            break;
+        }
+    }
+    (meta_files, has_init, default_project)
 }
 
 /// A directory's entries (with their kinds and, when kept, their stamps) in the order Rojo mounts them: memofs sorts a
@@ -1631,7 +1652,15 @@ fn scan_below(path: String, up: Option<&Above>) -> ScanNode {
     let listed = crate::files::list_directory(Path::new(&path));
     #[cfg(not(windows))]
     let listed: Option<Vec<crate::files::Listed>> = None;
-    if let Some(listed) = listed {
+    if let Some(mut listed) = listed {
+        if !listed.is_sorted_by(|a, b| a.name <= b.name) {
+            listed.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        }
+        entries.reserve(listed.len());
+        kinds.reserve(listed.len());
+        if stamped {
+            stamps.reserve(listed.len());
+        }
         for entry in listed {
             kinds.push(Some(entry.kind));
             if stamped {
@@ -1685,8 +1714,8 @@ fn scan_below(path: String, up: Option<&Above>) -> ScanNode {
     }
     if candidates.is_empty() {
         let approx_instances = entries.len();
-        let meta_files = has_meta_files(&entries);
-        return ScanNode { path, entries: entries.into(), stamps, dirs: FxHashMap::default(), loops: Vec::new(), linked: has_symlink, unlisted: false, approx_instances, meta_files };
+        let (meta_files, has_init, default_project) = scan_entry_flags(&entries);
+        return ScanNode { path, entries: entries.into(), stamps, dirs: FxHashMap::default(), loops: Vec::new(), linked: has_symlink, unlisted: false, approx_instances, meta_files, has_init, default_project };
     }
     let here = Above::new(&path, up);
     let visit = |index: usize| -> Option<(String, Result<ScanNode, String>)> {
@@ -1705,7 +1734,7 @@ fn scan_below(path: String, up: Option<&Above>) -> ScanNode {
             return None;
         }
         if entry == GIT_DIRECTORY {
-            return Some((entry.clone(), Ok(ScanNode { path: child, entries: Vec::new().into(), stamps: Vec::new(), dirs: FxHashMap::default(), loops: Vec::new(), linked: false, unlisted: true, approx_instances: 1, meta_files: false })));
+            return Some((entry.clone(), Ok(ScanNode { path: child, entries: Vec::new().into(), stamps: Vec::new(), dirs: FxHashMap::default(), loops: Vec::new(), linked: false, unlisted: true, approx_instances: 1, meta_files: false, has_init: false, default_project: None })));
         }
         let via_link = !kind.is_some_and(|kind| !kind.is_symlink());
         if let Some(above) = via_link.then(|| here.looped_by(Path::new(&child))).flatten() {
@@ -1732,8 +1761,8 @@ fn scan_below(path: String, up: Option<&Above>) -> ScanNode {
     }
     let linked = has_symlink || dirs.values().any(|dir| dir.linked);
     let approx_instances = entries.len() + dirs.values().map(|d| d.approx_instances).sum::<usize>();
-    let meta_files = has_meta_files(&entries);
-    ScanNode { path, entries: entries.into(), stamps, dirs, loops, linked, unlisted: false, approx_instances, meta_files }
+    let (meta_files, has_init, default_project) = scan_entry_flags(&entries);
+    ScanNode { path, entries: entries.into(), stamps, dirs, loops, linked, unlisted: false, approx_instances, meta_files, has_init, default_project }
 }
 
 #[test]
@@ -1936,6 +1965,7 @@ pub struct TemplateFiles {
     data_roots: std::sync::Mutex<FxHashMap<String, CachedDataRoot>>,
     directories: std::sync::Mutex<FxHashMap<String, Result<bool, (std::io::ErrorKind, String)>>>,
     files: std::sync::Mutex<FxHashMap<String, Result<std::sync::Arc<[u8]>, (std::io::ErrorKind, String)>>>,
+    metas: std::sync::Mutex<FxHashMap<(String, bool), Result<std::sync::Arc<CachedMeta>, String>>>,
     taken: std::sync::atomic::AtomicUsize,
     served: std::sync::atomic::AtomicUsize,
 }
@@ -2054,6 +2084,16 @@ impl TemplateFiles {
             }
         };
         kept.map(|bytes| bytes.to_vec()).map_err(|(kind, message)| std::io::Error::new(kind, message))
+    }
+
+    fn meta(&self, path: &str, directory: bool) -> Result<std::sync::Arc<CachedMeta>, String> {
+        self.answer(&self.metas, (path.to_string(), directory), |(path, directory)| {
+            let parsed = std::fs::read(path).map_err(|error| error.to_string()).and_then(|bytes| CachedMeta::parse(bytes, *directory).map(|(cached, _)| cached));
+            crate::alloc::long_lived(|| match parsed {
+                Ok(cached) => Ok(std::sync::Arc::new(cached.clone_long_lived())),
+                Err(problem) => Err(problem),
+            })
+        })
     }
 }
 
@@ -2653,6 +2693,11 @@ fn ensure_child_opt_class(
 
 /// A scanned directory's entries mounted as the children of `instance`, in the listing's order ([`sort_listing`]).
 fn mount_directory(engine: &Engine, node: &ScanNode, instance: InstanceId, mount: &mut MountCounts, relative: &str) {
+    let mut relative_buf = relative.to_string();
+    mount_directory_buf(engine, node, instance, mount, &mut relative_buf);
+}
+
+fn mount_directory_buf(engine: &Engine, node: &ScanNode, instance: InstanceId, mount: &mut MountCounts, relative: &mut String) {
     let has_loops = !node.loops.is_empty();
     let has_dirs = !node.dirs.is_empty();
     let mut child_index = Some(ChildIndex::new(&engine.state.borrow(), instance));
@@ -2661,10 +2706,8 @@ fn mount_directory(engine: &Engine, node: &ScanNode, instance: InstanceId, mount
         Some(listed) => Some(listed.spare.pop().unwrap_or_default()),
         None => None,
     };
-    let mut full_path = String::with_capacity(node.path.len() + 64);
-    full_path.push_str(&node.path);
-    full_path.push('/');
-    let prefix_len = full_path.len();
+    let mut full_path = String::new();
+    let mut prefix_len = 0usize;
     let ignored = engine.state.borrow().project.ignored.clone();
     let mut left_out = ignored.as_deref().map(|rules| LeftOut::new(rules, &node.path));
     for (index, entry) in node.entries.iter().enumerate() {
@@ -2677,17 +2720,22 @@ fn mount_directory(engine: &Engine, node: &ScanNode, instance: InstanceId, mount
                 continue;
             }
         }
-        if has_dirs {
+        if has_dirs && may_be_directory(entry) {
             if let Some(child_node) = node.dirs.get(entry) {
-                let child_relative = if relative.is_empty() { entry.clone() } else { format!("{relative}/{entry}") };
+                let rel_len = relative.len();
+                if rel_len > 0 {
+                    relative.push('/');
+                }
+                relative.push_str(entry);
                 let child = match nested_project(engine, child_node) {
                     // Named by the project's `name`, else by its directory (Rojo's src/project.rs, Project::set_file_name)
-                    Some(project) => {
-                        let name = project.get("name").and_then(serde_json::Value::as_str).unwrap_or(entry);
-                        mount_nested_project(engine, child_node, &project, instance, name, mount, &child_relative, child_index.as_mut())
+                    Some(valid) => {
+                        let name = valid.project.get("name").and_then(serde_json::Value::as_str).unwrap_or(entry);
+                        mount_nested_project(engine, child_node, &valid, instance, name, mount, relative, child_index.as_mut())
                     }
-                    None => mount_plain_directory_as(engine, child_node, instance, entry, mount, &child_relative, child_index.as_mut()),
+                    None => mount_plain_directory_as(engine, child_node, instance, entry, mount, relative, child_index.as_mut()),
                 };
+                relative.truncate(rel_len);
                 if let Some(made) = made.as_mut() {
                     made.push((index as u32, child));
                 }
@@ -2699,7 +2747,14 @@ fn mount_directory(engine: &Engine, node: &ScanNode, instance: InstanceId, mount
         if is_init_entry(entry) || entry.ends_with(".meta.json") || opens_as(entry, "default.project.json") {
             continue;
         }
-        full_path.truncate(prefix_len);
+        if prefix_len == 0 {
+            full_path.reserve(node.path.len() + 64);
+            full_path.push_str(&node.path);
+            full_path.push('/');
+            prefix_len = full_path.len();
+        } else {
+            full_path.truncate(prefix_len);
+        }
         full_path.push_str(entry);
         let child = mount_file(engine, &full_path, entry, None, instance, mount, child_index.as_mut(), Some(node));
         if let (Some(made), Some(child)) = (made.as_mut(), child) {
@@ -2780,27 +2835,61 @@ fn mount_directory_as(
     relative: &str,
     parent_index: Option<&mut ChildIndex>,
 ) -> InstanceId {
+    let mut relative_buf = relative.to_string();
     match nested_project(engine, node) {
-        Some(project) => mount_nested_project(engine, node, &project, parent, name, mount, relative, parent_index),
-        None => mount_plain_directory_as(engine, node, parent, name, mount, relative, parent_index),
+        Some(valid) => mount_nested_project(engine, node, &valid, parent, name, mount, &mut relative_buf, parent_index),
+        None => mount_plain_directory_as(engine, node, parent, name, mount, &mut relative_buf, parent_index),
     }
+}
+
+/// A validated nested Rojo project file (`default.project.json` or `*.project.json`): its parsed JSON, `emitLegacyScripts`,
+/// and compiled `globIgnorePaths`. Keyed by `Arc::ptr_eq(&cached.project, &project)` so edits invalidate automatically.
+#[derive(Clone)]
+struct ValidatedProject {
+    project: std::sync::Arc<serde_json::Value>,
+    emit: bool,
+    globs: std::sync::Arc<[std::sync::Arc<ignore_paths::Glob>]>,
+}
+
+fn validate_project_cached(project: std::sync::Arc<serde_json::Value>, path: &str) -> Result<ValidatedProject, String> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<FxHashMap<String, ValidatedProject>>> = OnceLock::new();
+    let keep = crate::lua::modules::keeping_between_runs() || template_files().is_some();
+    if keep {
+        let cache = CACHE.get_or_init(|| crate::alloc::long_lived(Default::default));
+        if let Ok(map) = cache.lock() {
+            if let Some(found) = map.get(path).filter(|entry| std::sync::Arc::ptr_eq(&entry.project, &project)) {
+                return Ok(found.clone());
+            }
+        }
+        let (emit, globs) = crate::alloc::long_lived(|| project_problem(&project, path))?;
+        let validated = ValidatedProject { project, emit, globs };
+        if let Ok(mut map) = cache.lock() {
+            crate::alloc::long_lived(|| map.insert(path.to_string(), validated.clone()));
+        }
+        return Ok(validated);
+    }
+    let (emit, globs) = project_problem(&project, path)?;
+    Ok(ValidatedProject { project, emit, globs })
 }
 
 /// A directory's `default.project.json`: Rojo mounts the directory as that project "instead of anything else in the
 /// directory" (rojo.space/docs/v7/sync-details/#projects), init scripts included. Wally packages each ship one.
 /// None, reported, for a file that isn't a project.
-fn nested_project(engine: &Engine, node: &ScanNode) -> Option<std::sync::Arc<serde_json::Value>> {
-    let file = node.entries.iter().find(|entry| opens_as(entry, "default.project.json"))?;
+fn nested_project(engine: &Engine, node: &ScanNode) -> Option<ValidatedProject> {
+    let file = &node.entries[node.default_project? as usize];
     let path = format!("{}/{file}", node.path);
     let Some(project) = read_json(&path).filter(|project| project.get("tree").is_some_and(serde_json::Value::is_object)) else {
         engine.warn(format!("{path}: not a project ree can read (JSON with a \"tree\" object); the directory mounts as it is"));
         return None;
     };
-    if let Err(problem) = project_problem(&project, &path) {
-        engine.warn(format!("{path}: not a valid Rojo project ({problem}; Rojo refuses the build); the directory mounts as it is"));
-        return None;
+    match validate_project_cached(project, &path) {
+        Ok(validated) => Some(validated),
+        Err(problem) => {
+            engine.warn(format!("{path}: not a valid Rojo project ({problem}; Rojo refuses the build); the directory mounts as it is"));
+            None
+        }
     }
-    Some(project)
 }
 
 /// Runs `f`, a part of a mount, with what `ignored` names left out
@@ -2811,14 +2900,13 @@ fn with_ignored<T>(engine: &Engine, ignored: Option<Rc<[IgnoreRule]>>, f: impl F
     result
 }
 
-/// Runs `f`, which mounts `project` (a file in `folder`), with what the project's own `globIgnorePaths` name left out too
-fn with_project_ignored<T>(engine: &Engine, project: &serde_json::Value, folder: &str, f: impl FnOnce() -> T) -> T {
-    let globs = ignore_paths::project_globs(project).unwrap_or_default();
+/// Runs `f`, which mounts a project in `folder`, with its compiled `globs` left out too
+fn with_project_globs<T>(engine: &Engine, globs: &[std::sync::Arc<ignore_paths::Glob>], folder: &str, f: impl FnOnce() -> T) -> T {
     if globs.is_empty() {
         return f();
     }
     let around = engine.state.borrow().project.ignored.clone();
-    let own = globs.into_iter().map(|glob| IgnoreRule::of_project(glob, folder));
+    let own = globs.iter().map(|glob| IgnoreRule::of_project(glob.clone(), folder));
     let ignored = around.as_deref().unwrap_or_default().iter().cloned().chain(own).collect();
     with_ignored(engine, Some(ignored), f)
 }
@@ -2835,11 +2923,11 @@ const MAX_PROJECTS_PER_MOUNT: u32 = 10_000;
 fn mount_nested_project(
     engine: &Engine,
     node: &ScanNode,
-    project: &serde_json::Value,
+    valid: &ValidatedProject,
     parent: InstanceId,
     name: &str,
     mount: &mut MountCounts,
-    relative: &str,
+    relative: &mut String,
     mut parent_index: Option<&mut ChildIndex>,
 ) -> InstanceId {
     let stopped = if mount.project_depth > MAX_PROJECT_NESTING {
@@ -2856,11 +2944,9 @@ fn mount_nested_project(
     mount.projects += 1;
     mount.project_depth += 1;
     let project_file = format!("{}/default.project.json", node.path);
-    // (nested_project read the setting: a project that has another value is not mounted as one)
-    let emit = emits_legacy_scripts(project).unwrap_or(true);
-    let mounted = with_project_ignored(engine, project, &node.path, || {
-        let tree = project.get("tree").and_then(serde_json::Value::as_object)?;
-        with_legacy_scripts(mount, emit, |mount| mount_project_node(engine, node, &project_file, tree, parent, name, mount, relative, parent_index.as_deref_mut()))
+    let mounted = with_project_globs(engine, &valid.globs, &node.path, || {
+        let tree = valid.project.get("tree").and_then(serde_json::Value::as_object)?;
+        with_legacy_scripts(mount, valid.emit, |mount| mount_project_node(engine, node, &project_file, tree, parent, name, mount, relative, parent_index.as_deref_mut()))
     });
     let instance = match mounted {
         Some(instance) => instance,
@@ -2894,7 +2980,8 @@ fn mount_listed_path(
     let along = |path: &Path, target: &ScanNode| engine.state.borrow().project.ignored.as_deref().map(|rules| ignore_paths::along(rules, &base.path, path, &target.path));
     let path = Path::new(path);
     let Some((last, folders)) = segments.split_last() else {
-        return Some(with_ignored(engine, along(path, base), || mount_plain_directory_as(engine, base, parent, name, mount, relative, parent_index)));
+        let mut relative_buf = relative.to_string();
+        return Some(with_ignored(engine, along(path, base), || mount_plain_directory_as(engine, base, parent, name, mount, &mut relative_buf, parent_index)));
     };
     let folder = folders.iter().try_fold(base, |dir, segment| dir.dirs.get(*segment))?;
     if let Some(dir) = folder.dirs.get(*last) {
@@ -3020,7 +3107,7 @@ fn mount_plain_directory_as(
     parent: InstanceId,
     name: &str,
     mount: &mut MountCounts,
-    relative: &str,
+    relative: &mut String,
     parent_index: Option<&mut ChildIndex>,
 ) -> InstanceId {
     let reflection = &engine.reflection;
@@ -3032,21 +3119,23 @@ fn mount_plain_directory_as(
     let mut csv_entry: Option<&str> = None;
     // (priority in INIT_SCRIPTS, entry index, kind)
     let mut best_init: Option<(usize, usize, ScriptKind)> = None;
-    for (index, entry) in node.entries.iter().enumerate() {
-        if !starts_with_ignore_ascii_case(entry, "init.") {
-            continue;
-        }
-        if opens_as(entry, "init.meta.json") {
-            meta_entry = Some(entry.as_str());
-            continue;
-        }
-        if opens_as(entry, "init.csv") {
-            csv_entry = Some(entry.as_str());
-            continue;
-        }
-        if let Some(priority) = INIT_SCRIPTS.iter().position(|(name, _)| opens_as(entry, name)) {
-            if best_init.is_none_or(|(best_p, _, _)| priority < best_p) {
-                best_init = Some((priority, index, INIT_SCRIPTS[priority].1));
+    if node.has_init {
+        for (index, entry) in node.entries.iter().enumerate() {
+            if !starts_with_ignore_ascii_case(entry, "init.") {
+                continue;
+            }
+            if opens_as(entry, "init.meta.json") {
+                meta_entry = Some(entry.as_str());
+                continue;
+            }
+            if opens_as(entry, "init.csv") {
+                csv_entry = Some(entry.as_str());
+                continue;
+            }
+            if let Some(priority) = INIT_SCRIPTS.iter().position(|(name, _)| opens_as(entry, name)) {
+                if best_init.is_none_or(|(best_p, _, _)| priority < best_p) {
+                    best_init = Some((priority, index, INIT_SCRIPTS[priority].1));
+                }
             }
         }
     }
@@ -3054,7 +3143,7 @@ fn mount_plain_directory_as(
     let meta = meta_file.as_deref().and_then(|file| read_meta(engine, file, true));
     // (a class the engine's reflection does not have: `rojo build` 7.6.1 builds an instance of that class name, which ree
     // cannot make; a service's class, such as Workspace, both make, as a child like any other)
-    let meta_class = meta.as_ref().and_then(|m| m.class_name.as_deref()).and_then(|class_name| {
+    let meta_class = meta.as_ref().and_then(LoadedMeta::class_name).and_then(|class_name| {
         let id = resolve_mount_class(reflection, class_name);
         if id.is_none() {
             engine.warn(format!("{}: className {class_name} is no class ree knows (Rojo builds an instance of that class name); mounted as a Folder", meta_file.as_deref().unwrap_or_default()));
@@ -3075,7 +3164,7 @@ fn mount_plain_directory_as(
         let kind = if init.is_some() { "script" } else { "LocalizationTable" };
         engine.warn(format!("{file}: className in init.meta.json can only be specified if the affected directory would turn into a Folder instance (Rojo refuses the build); the directory is its init file's {kind}, not a {meta_class_name}"));
     }
-    let known = match relative {
+    let known = match relative.as_str() {
         "StarterPlayer/StarterPlayerScripts" => Some("StarterPlayerScripts"),
         "StarterPlayer/StarterCharacterScripts" => Some("StarterCharacterScripts"),
         "Workspace/Terrain" => Some("Terrain"),
@@ -3124,7 +3213,7 @@ fn mount_plain_directory_as(
     if let (Some(meta), Some(file), false) = (meta, &meta_file, class_refused) {
         apply_meta(engine, child, meta, file);
     }
-    mount_directory(engine, node, child, mount, relative);
+    mount_directory_buf(engine, node, child, mount, relative);
     child
 }
 
@@ -3146,16 +3235,154 @@ fn adjacent_meta_file(folder: Option<&ScanNode>, directory: &str, name: &str) ->
     }
 }
 
+/// A valid parsed `.meta.json` file kept across mounts (`ree run --batch`, `ree serve`, [`TemplateFiles`]),
+/// caching its compiled `(ModelPlan, plan::Given)` per target class name so repeated mounts skip disk I/O,
+/// JSON parsing, `rbx_binary` roundtrips, and `ModelPlan` construction. Malformed or erroring meta files are
+/// never cached as plans, so their warnings still fire on every run.
+struct CachedMeta {
+    class_name: Option<String>,
+    id: Option<String>,
+    empty: bool,
+    directory: bool,
+    /// Raw file bytes kept only when `!empty`, for building plans on first target class or reporting errors
+    bytes: Option<std::sync::Arc<[u8]>>,
+    /// Compiled `(target_class_name, plan, given)` for successful applications
+    plans: std::sync::Mutex<Vec<(String, std::sync::Arc<ModelPlan>, plan::Given)>>,
+}
+
+impl CachedMeta {
+    fn parse(bytes: Vec<u8>, directory: bool) -> Result<(CachedMeta, json_model::Meta), String> {
+        let meta = json_model::Meta::read(&bytes, directory)?;
+        let empty = meta.is_empty();
+        let cached = CachedMeta {
+            class_name: meta.class_name.clone(),
+            id: meta.id.clone(),
+            empty,
+            directory,
+            bytes: (!empty).then(|| std::sync::Arc::from(bytes.into_boxed_slice())),
+            plans: std::sync::Mutex::new(Vec::new()),
+        };
+        Ok((cached, meta))
+    }
+
+    fn clone_long_lived(&self) -> CachedMeta {
+        CachedMeta {
+            class_name: self.class_name.clone(),
+            id: self.id.clone(),
+            empty: self.empty,
+            directory: self.directory,
+            bytes: self.bytes.as_ref().map(|b| std::sync::Arc::from(&**b)),
+            plans: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn cached_plan(&self, class_name: &str) -> Option<(std::sync::Arc<ModelPlan>, plan::Given)> {
+        self.plans.lock().ok()?.iter().find(|(c, _, _)| c == class_name).map(|(_, p, g)| (p.clone(), *g))
+    }
+
+    fn store_plan(&self, class_name: &str, plan: &ModelPlan, given: plan::Given) {
+        let plan = crate::alloc::long_lived(|| std::sync::Arc::new(ModelPlan::clone_compacted(plan)));
+        if let Ok(mut plans) = self.plans.lock() {
+            if !plans.iter().any(|(c, _, _)| c == class_name) {
+                crate::alloc::long_lived(|| plans.push((class_name.to_string(), plan, given)));
+            }
+        }
+    }
+}
+
+enum LoadedMeta {
+    Fresh(json_model::Meta),
+    FreshCached(json_model::Meta, std::sync::Arc<CachedMeta>),
+    Cached(std::sync::Arc<CachedMeta>),
+}
+
+impl LoadedMeta {
+    fn class_name(&self) -> Option<&str> {
+        match self {
+            LoadedMeta::Fresh(meta) | LoadedMeta::FreshCached(meta, _) => meta.class_name.as_deref(),
+            LoadedMeta::Cached(cached) => cached.class_name.as_deref(),
+        }
+    }
+}
+
 /// A meta file read as Rojo reads it (`directory`: an init.meta.json, which may name a class); None, reported, for one Rojo
 /// refuses ("File contained malformed .meta.json data")
-fn read_meta(engine: &Engine, path: &str, directory: bool) -> Option<json_model::Meta> {
+fn read_meta(engine: &Engine, path: &str, directory: bool) -> Option<LoadedMeta> {
+    let warn_malformed = |problem: String| {
+        let kind = if directory { "init.meta.json" } else { ".meta.json" };
+        engine.warn(format!("{path}: File contained malformed {kind} data ({problem}; Rojo refuses the build); not applied"));
+    };
+    if let Some(files) = template_files() {
+        return match files.meta(path, directory) {
+            Ok(cached) => Some(LoadedMeta::Cached(cached)),
+            Err(problem) => {
+                warn_malformed(problem);
+                None
+            }
+        };
+    }
+    let keep = crate::lua::modules::keeping_between_runs();
+    let frozen = crate::lua::modules::is_batch_frozen();
+    if keep {
+        type Entry = (Option<crate::files::Stamp>, std::sync::Arc<CachedMeta>);
+        type Cache = std::sync::RwLock<FxHashMap<(String, bool), Entry>>;
+        static KEPT: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+        let cache = KEPT.get_or_init(|| crate::alloc::long_lived(Default::default));
+        let file_path = Path::new(path);
+        let key = (path.to_string(), directory);
+        if frozen {
+            crate::files::note(file_path);
+            if let Some((_, cached)) = cache.read().ok().and_then(|map| map.get(&key).cloned()) {
+                return Some(LoadedMeta::Cached(cached));
+            }
+            match std::fs::read(path).map_err(|error| error.to_string()).and_then(|bytes| CachedMeta::parse(bytes, directory)) {
+                Ok((cached, meta)) => {
+                    let stored = crate::alloc::long_lived(|| std::sync::Arc::new(cached.clone_long_lived()));
+                    if let Ok(mut map) = cache.write() {
+                        crate::alloc::long_lived(|| map.insert(key, (None, stored.clone())));
+                    }
+                    return Some(LoadedMeta::FreshCached(meta, stored));
+                }
+                Err(problem) => {
+                    warn_malformed(problem);
+                    return None;
+                }
+            }
+        }
+        let stamp = crate::files::stamp(file_path);
+        crate::files::note_stamp(file_path, stamp);
+        if let Some((known_stamp, cached)) = cache.read().ok().and_then(|map| map.get(&key).cloned()) {
+            if known_stamp == stamp && stamp.is_some() {
+                return Some(LoadedMeta::Cached(cached));
+            }
+        }
+        match std::fs::read(path).map_err(|error| error.to_string()).and_then(|bytes| CachedMeta::parse(bytes, directory)) {
+            Ok((cached, meta)) => {
+                if let Some(stamp_before) = stamp
+                    && crate::files::stamp(file_path) == Some(stamp_before)
+                {
+                    let stored = crate::alloc::long_lived(|| std::sync::Arc::new(cached.clone_long_lived()));
+                    if let Ok(mut map) = cache.write() {
+                        crate::alloc::long_lived(|| map.insert(key, (Some(stamp_before), stored.clone())));
+                    }
+                    return Some(LoadedMeta::FreshCached(meta, stored));
+                }
+                return Some(LoadedMeta::Fresh(meta));
+            }
+            Err(problem) => {
+                if let Ok(mut map) = cache.write() {
+                    map.remove(&key);
+                }
+                warn_malformed(problem);
+                return None;
+            }
+        }
+    }
     crate::files::note(Path::new(path));
-    let read = read_mounted(path).map_err(|error| error.to_string()).and_then(|bytes| json_model::Meta::read(&bytes, directory));
-    match read {
-        Ok(meta) => Some(meta),
+    match std::fs::read(path).map_err(|error| error.to_string()).and_then(|bytes| json_model::Meta::read(&bytes, directory)) {
+        Ok(meta) => Some(LoadedMeta::Fresh(meta)),
         Err(problem) => {
-            let kind = if directory { "init.meta.json" } else { ".meta.json" };
-            engine.warn(format!("{path}: File contained malformed {kind} data ({problem}; Rojo refuses the build); not applied"));
+            warn_malformed(problem);
             None
         }
     }
@@ -3164,7 +3391,43 @@ fn read_meta(engine: &Engine, path: &str, directory: bool) -> Option<json_model:
 /// Gives `target`, the instance a file or directory made, the properties and attributes of its meta file `path` (Rojo's
 /// AdjacentMetadata / DirectoryMetadata apply_properties: resolved by the target's class, as `rojo build` 7.6.1 writes them).
 /// One Rojo refuses ("error applying meta file", an attribute it can't resolve) is reported and not applied.
-fn apply_meta(engine: &Engine, target: InstanceId, meta: json_model::Meta, path: &str) {
+fn apply_meta(engine: &Engine, target: InstanceId, loaded: LoadedMeta, path: &str) {
+    let (meta, cache_slot) = match loaded {
+        LoadedMeta::Fresh(meta) => (meta, None),
+        LoadedMeta::FreshCached(meta, cached) => (meta, Some(cached)),
+        LoadedMeta::Cached(cached) => {
+            if let Some(id) = &cached.id {
+                note_rojo_id(&mut engine.state.borrow_mut(), target, id);
+            }
+            if cached.empty {
+                return;
+            }
+            let (class_name, name) = {
+                let state = engine.state.borrow();
+                let instance = state.dom.at(target);
+                (engine.reflection.class(instance.class).name.to_string(), String::from_utf8_lossy(instance.name.as_bytes()).into_owned())
+            };
+            if let Some((plan, given)) = cached.cached_plan(&class_name) {
+                merge_plan(engine, target, &plan, given);
+                return;
+            }
+            let Some(bytes) = cached.bytes.as_deref() else { return };
+            let Ok(meta) = json_model::Meta::read(bytes, cached.directory) else { return };
+            let problem = match meta.model(&class_name, &name) {
+                Ok(dom) => {
+                    let (plan, given) = plan_of_values(engine, &dom);
+                    cached.store_plan(&class_name, &plan, given);
+                    merge_plan(engine, target, &plan, given);
+                    return;
+                }
+                Err(json_model::MetaError::Property(problem)) => format!("error applying meta file ({problem}; Rojo refuses the build)"),
+                Err(json_model::MetaError::Attribute(problem)) => format!("{problem} (Rojo refuses the build)"),
+                Err(json_model::MetaError::Write(problem)) => written_where(engine, target, &name, problem),
+            };
+            engine.warn(format!("{path}: {problem}; not applied"));
+            return;
+        }
+    };
     if let Some(id) = &meta.id {
         note_rojo_id(&mut engine.state.borrow_mut(), target, id);
     }
@@ -3177,7 +3440,14 @@ fn apply_meta(engine: &Engine, target: InstanceId, meta: json_model::Meta, path:
         (engine.reflection.class(instance.class).name.to_string(), String::from_utf8_lossy(instance.name.as_bytes()).into_owned())
     };
     let problem = match meta.model(&class_name, &name) {
-        Ok(dom) => return merge_values(engine, target, &dom),
+        Ok(dom) => {
+            let (plan, given) = plan_of_values(engine, &dom);
+            if let Some(cached) = cache_slot {
+                cached.store_plan(&class_name, &plan, given);
+            }
+            merge_plan(engine, target, &plan, given);
+            return;
+        }
         Err(json_model::MetaError::Property(problem)) => format!("error applying meta file ({problem}; Rojo refuses the build)"),
         Err(json_model::MetaError::Attribute(problem)) => format!("{problem} (Rojo refuses the build)"),
         Err(json_model::MetaError::Write(problem)) => written_where(engine, target, &name, problem),
@@ -3192,15 +3462,17 @@ fn written_where(engine: &Engine, target: InstanceId, name: &str, problem: Strin
     problem.replace(&format!("DataModel.{name}"), &full_name)
 }
 
-/// Gives `target` the values of the one instance `dom`'s root holds (a meta file's or a project node's, as `rojo build` writes
-/// them): each property over the target's own, its attributes and tags, when it has some, in place of the target's
-fn merge_values(engine: &Engine, target: InstanceId, dom: &WeakDom) {
+fn plan_of_values(engine: &Engine, dom: &WeakDom) -> (ModelPlan, plan::Given) {
     let plan = ModelPlan::new(&engine.reflection, dom, dom.root().children());
     // (an empty Tags or Attributes given replaces what the instance had: `rojo build` 7.6.1 writes them over a meta file's)
     let given = dom.root().children().first().and_then(|&root| dom.get_by_ref(root)).map_or(plan::Given::default(), |root| plan::Given {
         attributes: root.properties.contains_key(&rbx_dom_weak::ustr("Attributes")),
         tags: root.properties.contains_key(&rbx_dom_weak::ustr("Tags")),
     });
+    (plan, given)
+}
+
+fn merge_plan(engine: &Engine, target: InstanceId, plan: &ModelPlan, given: plan::Given) {
     let mut state = engine.state.borrow_mut();
     plan.merge_root_into(&mut state, &engine.reflection, target, given);
     // (a Source given so is the module's, over the file it came from: a JSON module that has one is a script)
@@ -3208,6 +3480,13 @@ fn merge_values(engine: &Engine, target: InstanceId, dom: &WeakDom) {
     if instance.source().is_some() {
         instance.set_flag(flags::JSON_MODULE, false);
     }
+}
+
+/// Gives `target` the values of the one instance `dom`'s root holds (a meta file's or a project node's, as `rojo build` writes
+/// them): each property over the target's own, its attributes and tags, when it has some, in place of the target's
+fn merge_values(engine: &Engine, target: InstanceId, dom: &WeakDom) {
+    let (plan, given) = plan_of_values(engine, dom);
+    merge_plan(engine, target, &plan, given);
 }
 
 /// Gives `target`, the instance a Rojo project node made, the node's `$properties` and `$attributes`, as `rojo build` 7.6.1
@@ -3462,23 +3741,22 @@ fn mount_project_file(
     mount: &mut MountCounts,
     parent_index: Option<&mut ChildIndex>,
 ) -> Option<InstanceId> {
-    let project = read_json(path);
-    let Some(tree) = project.as_ref().and_then(|project| project.get("tree")).and_then(serde_json::Value::as_object) else {
+    let Some(project) = read_json(path).filter(|project| project.get("tree").is_some_and(serde_json::Value::is_object)) else {
         engine.warn(format!("{path}: not a valid Rojo project (JSON with a \"tree\" object; Rojo refuses the build); not mounted"));
         mount.skipped += 1;
         return None;
     };
-    let project = project.as_deref()?;
-    let emit = match project_problem(project, path) {
-        Ok(emit) => emit,
+    let valid = match validate_project_cached(project, path) {
+        Ok(valid) => valid,
         Err(problem) => {
             engine.warn(format!("{path}: not a valid Rojo project ({problem}; Rojo refuses the build); not mounted"));
             mount.skipped += 1;
             return None;
         }
     };
+    let tree = valid.project.get("tree").and_then(serde_json::Value::as_object)?;
     let stem = &file_name[..file_name.len() - ".project.json".len()];
-    let name = name.or_else(|| project.get("name")?.as_str()).unwrap_or(stem);
+    let name = name.or_else(|| valid.project.get("name")?.as_str()).unwrap_or(stem);
     let stopped = if mount.project_depth > MAX_PROJECT_NESTING {
         Some(format!("project nesting too deep (past {MAX_PROJECT_NESTING} levels)"))
     } else if mount.projects >= MAX_PROJECTS_PER_MOUNT {
@@ -3493,7 +3771,7 @@ fn mount_project_file(
     }
     mount.projects += 1;
     mount.project_depth += 1;
-    let instance = with_project_ignored(engine, project, &folder.path, || with_legacy_scripts(mount, emit, |mount| mount_project_node(engine, folder, path, tree, parent, name, mount, "", parent_index)));
+    let instance = with_project_globs(engine, &valid.globs, &folder.path, || with_legacy_scripts(mount, valid.emit, |mount| mount_project_node(engine, folder, path, tree, parent, name, mount, "", parent_index)));
     mount.project_depth -= 1;
     instance
 }
@@ -3533,17 +3811,27 @@ fn decode_model_file(engine: &Engine, path: &str, bytes: &[u8]) -> Option<(WeakD
             }
         }
     } else {
-        // (the top instance's `id`, for Rojo's Ref attributes: kept by the file's path, as its plan is kept)
-        let id = bytes.windows(2).any(|pair| pair == b"id").then(|| json_model::top_id(bytes)).flatten();
-        if let Ok(mut ids) = model_json_ids().lock() {
-            match id {
-                Some(id) => crate::alloc::long_lived(|| ids.insert(path.to_string(), id)),
-                None => ids.remove(path),
-            };
-        }
-        match json_model::decode(bytes, &file_name[..file_name.len() - ".model.json".len()]) {
-            Ok(dom) => dom?,
+        // (the top instance's `id`, for Rojo's Ref attributes: parsed in the same pass and kept by path)
+        match json_model::decode_with_id(bytes, &file_name[..file_name.len() - ".model.json".len()]) {
+            Ok(Some((dom, id))) => {
+                if let Ok(mut ids) = model_json_ids().lock() {
+                    match id {
+                        Some(id) => crate::alloc::long_lived(|| ids.insert(path.to_string(), id)),
+                        None => ids.remove(path),
+                    };
+                }
+                dom
+            }
+            Ok(None) => {
+                if let Ok(mut ids) = model_json_ids().lock() {
+                    ids.remove(path);
+                }
+                return None;
+            }
             Err(message) => {
+                if let Ok(mut ids) = model_json_ids().lock() {
+                    ids.remove(path);
+                }
                 engine.warn(format!("{path}: {message}; not mounted"));
                 return None;
             }
@@ -3790,6 +4078,10 @@ pub(crate) fn place_class(parent_class: &str, name: &str) -> Option<&'static str
 /// directory / file / class instance at the last segment. A directory mounted at a service
 /// merges its contents into the service.
 pub fn mount_at(engine: &Engine, spec: &Mount) -> Result<MountCounts, String> {
+    mount_at_with_node(engine, spec, None)
+}
+
+fn mount_at_with_node(engine: &Engine, spec: &Mount, pre_node: Option<std::sync::Arc<ScanNode>>) -> Result<MountCounts, String> {
     let mut mount = MountCounts { emit_legacy_scripts: spec.emit_legacy_scripts, ..MountCounts::default() };
     let reflection = &engine.reflection;
     let service_name = &spec.segments[0];
@@ -3839,12 +4131,21 @@ pub fn mount_at(engine: &Engine, spec: &Mount) -> Result<MountCounts, String> {
         MountTarget::Path(path) => {
             let path = normalize(path).trim_end_matches('/').to_string();
             crate::files::note(Path::new(&path));
-            let is_dir = match template_files() {
-                Some(files) => files.is_dir(&path),
-                None => std::fs::metadata(&path).map(|metadata| metadata.is_dir()),
+            let node = match pre_node {
+                Some(node) if template_files().is_none() => Some(node),
+                _ => {
+                    let is_dir = match template_files() {
+                        Some(files) => files.is_dir(&path),
+                        None => std::fs::metadata(&path).map(|metadata| metadata.is_dir()),
+                    };
+                    if is_dir.map_err(|e| format!("{}={path}: {e}", spec.segments.join("/")))? {
+                        Some(listed(path.clone()))
+                    } else {
+                        None
+                    }
+                }
             };
-            if is_dir.map_err(|e| format!("{}={path}: {e}", spec.segments.join("/")))? {
-                let node = listed(path);
+            if let Some(node) = node {
                 engine.state.borrow_mut().dom.reserve(node.approx_instances);
                 let ignored = (!spec.ignored.is_empty()).then(|| spec.ignored.iter().map(|rule| rule.clone().at(&node.path)).collect());
                 let mounted = with_ignored(engine, ignored, || match last {
@@ -4099,13 +4400,17 @@ pub struct Prescan {
     early_roots: Vec<(String, crate::sort::channel::Receiver<Vec<EarlyEntry>>)>,
     /// The data roots ([`data_roots`]) and their subtrees listed: (relative path, listing) in order
     data: Option<crate::sort::channel::Receiver<Vec<(String, std::sync::Arc<ScanNode>)>>>,
+    /// Directory trees of a Rojo project's `$path` mounts listed in parallel during Engine.Start
+    rojo: FxHashMap<String, crate::sort::channel::Receiver<Option<std::sync::Arc<ScanNode>>>>,
+    /// Whether this prescan schedules background directory listings (false for [`Prescan::none`])
+    enabled: bool,
 }
 
 impl Prescan {
     /// A prescan that lists nothing ahead: [`Prescan::mount`] and [`Prescan::mount_data`] list what they mount (a
     /// template's mount, whose listings are the template's)
     pub(crate) fn none() -> Prescan {
-        Prescan { roots: Vec::new(), early_roots: Vec::new(), data: None }
+        Prescan { roots: Vec::new(), early_roots: Vec::new(), data: None, rojo: FxHashMap::default(), enabled: false }
     }
 
     pub fn start(roots: &[String], reflection: &std::sync::Arc<Reflection>) -> Prescan {
@@ -4118,7 +4423,7 @@ impl Prescan {
     /// reflection and scanned in order during [`Prescan::mount`].
     pub(crate) fn start_early(roots: &[String], place_roots: &[String]) -> Prescan {
         if crate::lua::modules::is_batch_frozen() {
-            return Prescan { roots: Vec::new(), early_roots: Vec::new(), data: None };
+            return Prescan { roots: Vec::new(), early_roots: Vec::new(), data: None, rojo: FxHashMap::default(), enabled: false };
         }
         let given = place_roots.to_vec();
         let early_roots: Vec<_> = roots
@@ -4141,7 +4446,7 @@ impl Prescan {
                 drop(send.send(listed));
             }));
         });
-        Prescan { roots: Vec::new(), early_roots, data: Some(receive) }
+        Prescan { roots: Vec::new(), early_roots, data: Some(receive), rojo: FxHashMap::default(), enabled: true }
     }
 
     /// [`Prescan::start`] of layout roots `roots`, with the data roots of the place `place_roots` names
@@ -4150,7 +4455,7 @@ impl Prescan {
         // In `ree run --batch`, OS worker threads share `batch_listed` directly instead of queuing
         // duplicate prescan jobs onto the global rayon pool.
         if crate::lua::modules::is_batch_frozen() {
-            return Prescan { roots: Vec::new(), early_roots: Vec::new(), data: None };
+            return Prescan { roots: Vec::new(), early_roots: Vec::new(), data: None, rojo: FxHashMap::default(), enabled: false };
         }
         let given = place_roots.to_vec();
         let layout: Vec<_> = roots
@@ -4173,7 +4478,41 @@ impl Prescan {
                 drop(send.send(listed));
             }));
         });
-        Prescan { roots: layout, early_roots: Vec::new(), data: Some(receive) }
+        Prescan { roots: layout, early_roots: Vec::new(), data: Some(receive), rojo: FxHashMap::default(), enabled: true }
+    }
+
+    /// Starts listing a Rojo tree's `$path` directories on the thread pool so scans overlap with `Engine.Start`
+    pub(crate) fn start_rojo(&mut self, mounts: &[Mount]) {
+        if !self.enabled || crate::lua::modules::is_batch_frozen() || template_files().is_some() {
+            return;
+        }
+        for mount in mounts {
+            let MountTarget::Path(raw) = &mount.target else { continue };
+            let path = normalize(raw).trim_end_matches('/').to_string();
+            if self.rojo.contains_key(&path) {
+                continue;
+            }
+            let (send, receive) = crate::sort::channel::channel();
+            let scan_path = path.clone();
+            rayon::spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let found = std::fs::metadata(&scan_path).ok().is_some_and(|metadata| metadata.is_dir()).then(|| listed_now(scan_path));
+                    drop(send.send(found));
+                }));
+            });
+            self.rojo.insert(path, receive);
+        }
+    }
+
+    /// Applies one Rojo tree [`Mount`], reusing its prescanned directory listing if ready
+    pub(crate) fn mount_at(&mut self, engine: &Engine, spec: &Mount) -> Result<MountCounts, String> {
+        let pre_node = if let MountTarget::Path(raw) = &spec.target {
+            let path = normalize(raw).trim_end_matches('/').to_string();
+            self.rojo.remove(&path).and_then(listing).flatten()
+        } else {
+            None
+        };
+        mount_at_with_node(engine, spec, pre_node)
     }
 
     /// The data roots' subtrees mounted from their listings (as mount_subtree mounts each, in
@@ -4682,7 +5021,7 @@ pub fn mount_place_content(engine: &Engine, hierarchy: &str) -> usize {
             continue;
         }
         let Some(meta) = read_meta(engine, &path, true) else { continue };
-        if let Some(class_name) = &meta.class_name {
+        if let Some(class_name) = meta.class_name() {
             engine.warn(format!("place content {path}: className {class_name} names no class here (the place's instance is there); its values are applied"));
         }
         apply_meta(engine, target, meta, &path);
@@ -5419,6 +5758,71 @@ mod studio_index_tests {
         std::fs::write(&file, r#"{"ok":true}"#).unwrap();
         let parsed = kept_read_json(&path_str).expect("valid JSON after failed parse must not stay cached as None");
         assert_eq!(parsed["ok"], serde_json::json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rojo `$path` prescanning produces the exact same DataModel (instances, order, serials, attributes, ignored specs)
+    /// as a non-prescanned template mount, and cached `.meta.json` plans preserve warnings on malformed/invalid files.
+    #[test]
+    fn rojo_prescan_and_cached_meta_preserve_exact_parity_and_warnings() {
+        let dir = unique_dir("rojo-prescan-meta");
+        std::fs::create_dir_all(dir.join("src/Shared/Sub")).unwrap();
+        std::fs::write(dir.join("src/Shared/Sub/init.luau"), "return 1").unwrap();
+        std::fs::write(dir.join("src/Shared/Sub/Item.luau"), "return 2").unwrap();
+        std::fs::write(dir.join("src/Shared/Sub/Item.meta.json"), r#"{"ignoreUnknownInstances":true,"attributes":{"Level":3,"Kind":"ok"}}"#).unwrap();
+        std::fs::write(dir.join("src/Shared/Sub/Skip.spec.luau"), "return 0").unwrap();
+        std::fs::write(dir.join("src/Shared/Sub/Bad.luau"), "return 3").unwrap();
+        std::fs::write(dir.join("src/Shared/Sub/Bad.meta.json"), r#"{"properties":{"NoSuchProperty":1}}"#).unwrap();
+        std::fs::write(dir.join("src/Shared/Sub/Remote.model.json"), r#"{"className":"RemoteEvent","id":"rem-id","attributes":{"Ch":"main"}}"#).unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name":"Check","globIgnorePaths":["**/*.spec.luau"],"tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/Shared"}}}}"#,
+        )
+        .unwrap();
+
+        let project_file = dir.join("default.project.json");
+        let spec = ProjectSpec { rojo: Some(crate::rojo::Tree::read(&project_file, None).unwrap()), ..Default::default() };
+        let template = crate::mount::DomTemplate::new(spec.clone());
+        let dump_and_warnings = |emu: &Emulator| {
+            let state = emu.engine.state.borrow();
+            let instances: Vec<String> = (0..state.dom.slot_count())
+                .filter_map(|i| state.dom.id_at_slot(i as u32))
+                .map(|id| {
+                    let inst = state.dom.at(id);
+                    format!("{} {} {}", inst.serial, emu.engine.reflection.class(inst.class).name, state.dom.full_name(&emu.engine.reflection, id))
+                })
+                .collect();
+            let warns: Vec<String> = state.output.entries.iter().filter(|e| e.kind == "warn").map(|e| e.message.to_string()).collect();
+            (instances, warns)
+        };
+        let plain = Emulator::start(Engine::new(Options::default()).unwrap(), &spec).unwrap();
+        let (plain_dom, plain_warns) = dump_and_warnings(&plain);
+        assert!(plain_warns.iter().any(|w| w.contains("NoSuchProperty")), "expected warning on invalid meta: {plain_warns:?}");
+        plain
+            .run(
+                "Verify",
+                r#"
+                local Sub = game:GetService("ReplicatedStorage").Shared.Sub
+                assert(Sub:FindFirstChild("Skip.spec") == nil)
+                assert(Sub.Item:GetAttribute("Level") == 3 and Sub.Item:GetAttribute("Kind") == "ok")
+                assert(Sub.Remote.ClassName == "RemoteEvent" and Sub.Remote:GetAttribute("Ch") == "main")
+                "#,
+            )
+            .unwrap();
+
+        let first_tpl = Emulator::from_template(Engine::new(Options::default()).unwrap(), &template).unwrap();
+        let second_tpl = Emulator::from_template(Engine::new(Options::default()).unwrap(), &template).unwrap();
+        assert_eq!(dump_and_warnings(&first_tpl), (plain_dom.clone(), plain_warns.clone()));
+        assert_eq!(dump_and_warnings(&second_tpl), (plain_dom, plain_warns));
+        second_tpl
+            .run(
+                "VerifyTpl",
+                r#"
+                local Sub = game:GetService("ReplicatedStorage").Shared.Sub
+                assert(Sub.Item:GetAttribute("Level") == 3 and Sub.Item:GetAttribute("Kind") == "ok")
+                "#,
+            )
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
