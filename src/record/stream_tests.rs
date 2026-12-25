@@ -2249,3 +2249,288 @@ end)
     assert!(takes.iter().all(|take| take.terrain.is_none()));
     assert!([0, 1, 3, 5].iter().all(|&frame: &usize| root_terrain(&mut takes[frame]).is_none() && terrain_sets(&takes[frame]).is_empty()));
 }
+
+/// Unresolved scene references are skipped on takes where `inner.by_id` gained no new keys (and newly appended entries
+/// are never re-probed on the same take), while deferred targets still resolve in exact pending insertion order after
+/// any backward refs from the current fragment across `take()`, `take_typed()`, `keep_no_history()`, and existing history.
+#[test]
+fn pending_references_skip_empty_takes_and_preserve_order() {
+    const PENDING_SCRIPT: &str = r#"
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local function makeTarget(partName, attName)
+    local p = Instance.new("Part")
+    p.Name = partName
+    p.Anchored = true
+    p.Parent = ReplicatedStorage
+    local att = Instance.new("Attachment")
+    att.Name = attName
+    att.Parent = p
+    return p, att
+end
+
+local lateFirst, tFirst = makeTarget("LateFirst", "TFirst")
+local lateSecond, tSecond = makeTarget("LateSecond", "TSecond")
+local lateThird, tThird = makeTarget("LateThird", "TThird")
+local neverShown, tNever = makeTarget("NeverShown", "TNever")
+
+local anchor = Instance.new("Part")
+anchor.Name = "Anchor"
+anchor.Anchored = true
+anchor.Parent = workspace
+local a0 = Instance.new("Attachment")
+a0.Name = "A0"
+a0.Parent = anchor
+
+local function makeBeam(name, att0, att1)
+    local b = Instance.new("Beam")
+    b.Name = name
+    b.Attachment0 = att0
+    b.Attachment1 = att1
+    b.Parent = anchor
+    return b
+end
+
+makeBeam("Beam1", a0, tFirst)
+makeBeam("Beam2", a0, tNever)
+makeBeam("Beam3", a0, tSecond)
+-- Duplicate target key on both properties of the same source and shared with Beam1
+makeBeam("Beam4", tFirst, tFirst)
+
+local frame = 0
+game:GetService("RunService").Heartbeat:Connect(function()
+    frame += 1
+    if frame == 1 then
+        anchor.Transparency = 0.25
+        -- Destroy the unresolved target so Beam2.Attachment1 holds a stale InstanceId
+        neverShown:Destroy()
+    elseif frame == 2 then
+        anchor.CFrame = CFrame.new(1, 0, 0)
+    elseif frame == 3 then
+        -- Grow inner.by_id with unrelated records and a fresh instance sharing NeverShown/TNever's names
+        local spark = Instance.new("Part")
+        spark.Name = "Spark"
+        spark.Anchored = true
+        spark.Parent = workspace
+        local decoy = Instance.new("Part")
+        decoy.Name = "NeverShown"
+        decoy.Anchored = true
+        local decoyAtt = Instance.new("Attachment")
+        decoyAtt.Name = "TNever"
+        decoyAtt.Parent = decoy
+        decoy.Parent = workspace
+    elseif frame == 4 then
+        anchor.Transparency = 0.5
+    elseif frame == 5 then
+        lateSecond.Parent = workspace
+        lateFirst.Parent = workspace
+        makeBeam("Beam5", a0, tThird)
+        makeBeam("Beam6", tFirst, a0)
+    elseif frame == 7 then
+        lateThird.Parent = workspace
+    end
+end)
+"#;
+
+    let run = |use_typed: bool, keep_none: bool, stream_after_first_sample: bool| -> Option<Vec<u8>> {
+        let engine = Engine::new(Options { mode: "play".into(), ..Options::default() }).expect("engine");
+        let lua = Lua::new();
+        engine_lua::start(&lua, &engine).expect("start");
+        let recorder = Recorder::install(&engine, 60.0);
+        if !stream_after_first_sample {
+            recorder.stream();
+        }
+        if keep_none {
+            recorder.keep_no_history();
+        }
+        let script = {
+            let mut state = engine.state.borrow_mut();
+            let class = engine.reflection.class_id("ModuleScript").unwrap();
+            crate::instance::create_named(&mut state, &engine.reflection, class, "Harness")
+        };
+        let env = engine_lua::modules::environment(&lua, &engine, script).expect("environment");
+        let function = lua.load(PENDING_SCRIPT).set_name("=Harness").set_environment(env).into_function().expect("compile");
+        let call = engine_lua::globals::call(&lua, &engine, function, LuaMultiValue::new()).expect("call");
+        if let CallOutcome::Failed(message, _) = call.outcome().unwrap() {
+            panic!("harness failed: {message}");
+        }
+
+        let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let mut record_refs: Vec<rbx_dom_weak::types::Ref> = Vec::new();
+        let mut record_paths: Vec<String> = Vec::new();
+        let mut folders: std::collections::HashMap<&'static str, rbx_dom_weak::types::Ref> = std::collections::HashMap::new();
+
+        let mut next_refs = |rec: &Recorder| -> Vec<(String, String, String)> {
+            if use_typed {
+                let take = rec.take_typed().expect("typed take");
+                let base = record_refs.len();
+                for inst in &take.instances {
+                    if let Some(folder) = inst.create_folder {
+                        let r = dom.insert(root, rbx_dom_weak::InstanceBuilder::new(folder.class_name).with_name(folder.name));
+                        folders.insert(folder.name, r);
+                    }
+                    assert_eq!(inst.record_id as usize, record_refs.len());
+                    let parent = match (inst.parent_record, inst.parent_folder) {
+                        (Some(p), _) => record_refs[p as usize],
+                        (None, Some(folder)) => folders[folder],
+                        (None, None) => root,
+                    };
+                    let r = dom.insert(parent, rbx_dom_weak::InstanceBuilder::new(&inst.class_name).with_name(&inst.name).with_properties(inst.properties.iter().cloned()));
+                    record_refs.push(r);
+                    record_paths.push(inst.path.clone());
+                }
+                for (offset, inst) in take.instances.iter().enumerate() {
+                    for &(prop, target) in &inst.inline_refs {
+                        dom.get_by_ref_mut(record_refs[base + offset]).unwrap().properties.insert(prop, rbx_dom_weak::types::Variant::Ref(record_refs[target as usize]));
+                    }
+                }
+                for builder in take.file_roots {
+                    dom.insert(root, builder);
+                }
+                let mut out = Vec::with_capacity(take.refs.len());
+                for r in &take.refs {
+                    dom.get_by_ref_mut(record_refs[r.source_record as usize])
+                        .unwrap()
+                        .properties
+                        .insert(r.property, rbx_dom_weak::types::Variant::Ref(record_refs[r.target_record as usize]));
+                    out.push((record_paths[r.source_record as usize].clone(), r.property.to_string(), record_paths[r.target_record as usize].clone()));
+                }
+                out
+            } else {
+                let take = rec.take().expect("serialized take");
+                if let Some(bytes) = &take.scene {
+                    let mut fragment = rbx_binary::from_reader(bytes.as_slice()).expect("a take's scene");
+                    let tops: Vec<_> = fragment.root().children().to_vec();
+                    assert_eq!(tops.len(), take.parents.len());
+                    for (top, parent) in tops.into_iter().zip(&take.parents) {
+                        let parent = at_path(&dom, parent);
+                        fragment.transfer(top, &mut dom, parent);
+                    }
+                }
+                for (instance, property, named) in &take.refs {
+                    let (instance, named) = (at_path(&dom, instance), at_path(&dom, named));
+                    dom.get_by_ref_mut(instance).unwrap().properties.insert(property.as_str().into(), rbx_dom_weak::types::Variant::Ref(named));
+                }
+                take.refs
+            }
+        };
+
+        // Frame 0: 5 unresolved refs pushed; newly pushed entries are not rescanned on the same take.
+        recorder.sample(&engine, 0);
+        if stream_after_first_sample {
+            recorder.stream();
+        }
+        assert!(next_refs(&recorder).is_empty(), "frame 0 should emit no cross-take refs");
+        assert_eq!(recorder.pending_len(), 5);
+        assert_eq!(recorder.pending_scans(), 0);
+
+        // Frame 1 (property change + stale target destroyed, no new records) + back-to-back take without sample: 0 scans.
+        scheduler::step(&lua, &engine, Some(1.0 / 60.0)).expect("frame 1");
+        recorder.sample(&engine, 1);
+        assert!(next_refs(&recorder).is_empty());
+        assert!(next_refs(&recorder).is_empty());
+        assert_eq!(recorder.pending_len(), 5);
+        assert_eq!(recorder.pending_scans(), 0);
+
+        // Frame 2 (CFrame motion, no new records): 0 scans.
+        scheduler::step(&lua, &engine, Some(1.0 / 60.0)).expect("frame 2");
+        recorder.sample(&engine, 2);
+        assert!(next_refs(&recorder).is_empty());
+        assert_eq!(recorder.pending_len(), 5);
+        assert_eq!(recorder.pending_scans(), 0);
+
+        // Frame 3 (by_id grows with Spark + same-named NeverShown/TNever decoy): scans 5 existing entries, resolves 0.
+        scheduler::step(&lua, &engine, Some(1.0 / 60.0)).expect("frame 3");
+        recorder.sample(&engine, 3);
+        assert!(next_refs(&recorder).is_empty(), "stale target must not resolve to same-named decoy");
+        assert_eq!(recorder.pending_len(), 5);
+        assert_eq!(recorder.pending_scans(), 5);
+
+        // Frame 4 (empty frame after unrelated by_id growth): 0 new scans.
+        scheduler::step(&lua, &engine, Some(1.0 / 60.0)).expect("frame 4");
+        recorder.sample(&engine, 4);
+        assert!(next_refs(&recorder).is_empty());
+        assert_eq!(recorder.pending_len(), 5);
+        assert_eq!(recorder.pending_scans(), 5);
+
+        // Frame 5: LateSecond enters before LateFirst; Beam5 adds a backward ref (A0) and a new pending ref (TThird);
+        // Beam6 adds an inline ref (TFirst) and a backward ref (A0). Only the 5 pre-existing pending entries are probed,
+        // and emitted order is backward refs in record order followed by resolved pending refs in insertion order.
+        scheduler::step(&lua, &engine, Some(1.0 / 60.0)).expect("frame 5");
+        recorder.sample(&engine, 5);
+        let beam_att_order: Vec<&str> = super::encode::serialized_properties("Beam")
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|&name| name == "Attachment0" || name == "Attachment1")
+            .collect();
+        assert_eq!(beam_att_order.len(), 2);
+        let expected_frame5 = vec![
+            ("Anchor.Beam5".to_string(), "Attachment0".to_string(), "Anchor.A0".to_string()),
+            ("Anchor.Beam6".to_string(), "Attachment1".to_string(), "Anchor.A0".to_string()),
+            ("Anchor.Beam1".to_string(), "Attachment1".to_string(), "LateFirst.TFirst".to_string()),
+            ("Anchor.Beam3".to_string(), "Attachment1".to_string(), "LateSecond.TSecond".to_string()),
+            ("Anchor.Beam4".to_string(), beam_att_order[0].to_string(), "LateFirst.TFirst".to_string()),
+            ("Anchor.Beam4".to_string(), beam_att_order[1].to_string(), "LateFirst.TFirst".to_string()),
+        ];
+        assert_eq!(next_refs(&recorder), expected_frame5);
+        assert_eq!(recorder.pending_len(), 2);
+        assert_eq!(recorder.pending_scans(), 10);
+
+        // Frame 6 (empty frame after partial resolution and suffix compaction): 0 new scans.
+        scheduler::step(&lua, &engine, Some(1.0 / 60.0)).expect("frame 6");
+        recorder.sample(&engine, 6);
+        assert!(next_refs(&recorder).is_empty());
+        assert_eq!(recorder.pending_len(), 2);
+        assert_eq!(recorder.pending_scans(), 10);
+
+        // Frame 7: LateThird appears; probes only the 2 remaining entries (Beam2, Beam5) and resolves Beam5.
+        scheduler::step(&lua, &engine, Some(1.0 / 60.0)).expect("frame 7");
+        recorder.sample(&engine, 7);
+        assert_eq!(next_refs(&recorder), vec![("Anchor.Beam5".to_string(), "Attachment1".to_string(), "LateThird.TThird".to_string())]);
+        assert_eq!(recorder.pending_len(), 1);
+        assert_eq!(recorder.pending_scans(), 12);
+
+        // Frame 8 (empty frame with permanently stale Beam2.Attachment1): 0 new scans.
+        scheduler::step(&lua, &engine, Some(1.0 / 60.0)).expect("frame 8");
+        recorder.sample(&engine, 8);
+        assert!(next_refs(&recorder).is_empty());
+        assert_eq!(recorder.pending_len(), 1);
+        assert_eq!(recorder.pending_scans(), 12);
+
+        // Verify reconstructed DOM links include inline, backward, and duplicate-key resolved refs, while stale Beam2.Attachment1 stays unset.
+        let beam6 = dom.get_by_ref(at_path(&dom, "Anchor.Beam6")).unwrap();
+        assert_eq!(beam6.properties.get(&rbx_dom_weak::ustr("Attachment0")), Some(&rbx_dom_weak::types::Variant::Ref(at_path(&dom, "LateFirst.TFirst"))));
+        let beam2 = dom.get_by_ref(at_path(&dom, "Anchor.Beam2")).unwrap();
+        assert!(!beam2.properties.contains_key(&rbx_dom_weak::ustr("Attachment1")));
+
+        let scene_bytes = if !keep_none {
+            let out = std::env::temp_dir().join(format!(
+                "r-engine-pending-test-{use_typed}-{stream_after_first_sample}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            recorder.write(&engine, &out, Map::new()).expect("write");
+            let bytes = std::fs::read(out.join("scene.rbxm")).unwrap();
+            let _ = std::fs::remove_dir_all(&out);
+            let written = rbx_binary::from_reader(bytes.as_slice()).expect("scene.rbxm");
+            assert_eq!(shape(&dom), shape(&written));
+            Some(bytes)
+        } else {
+            None
+        };
+        drop(lua);
+        engine.teardown();
+        scene_bytes
+    };
+
+    let ser_scene = run(false, false, false).expect("serialized scene");
+    let _ = run(false, true, false);
+    let _ = run(false, false, true);
+    if super::typed_delta_enabled() {
+        let typed_scene = run(true, false, false).expect("typed scene");
+        assert_eq!(typed_scene, ser_scene, "scene.rbxm differed between take_typed and take");
+        let _ = run(true, true, false);
+        let _ = run(true, false, true);
+    }
+}

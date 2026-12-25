@@ -349,6 +349,12 @@ pub(super) struct Stream {
     folders: [bool; 4],
     /// References the scene file holds to instances not in the scene yet: (record, property, the instance it names)
     pending: Vec<(usize, Ustr, crate::InstanceId)>,
+    /// `inner.by_id.len()` when `pending` was last checked: `by_id` never removes keys and only stores record indices
+    /// `< inner.records.len()`, so while its length is unchanged no entry already in `pending` can resolve
+    pending_by_id_len: usize,
+    /// Pending-reference entries probed across takes (tests)
+    #[cfg(test)]
+    pending_scans: usize,
     /// The records whose keys were handed over, in the order of their first ones: the written playback's motion order
     pub(super) motion_order: Vec<usize>,
     in_motion: FxHashSet<usize>,
@@ -492,6 +498,18 @@ impl Recorder {
             ActionLog::Eager(log) => log.len(),
         });
         inner.records.iter().chain(inner.lighting.as_ref()).chain(inner.clouds.as_ref()).map(lists).sum::<usize>() + inner.camera.len() + inner.listener.len() + actions
+    }
+
+    /// Pending-reference entries probed across takes (tests).
+    #[cfg(test)]
+    pub(crate) fn pending_scans(&self) -> usize {
+        self.inner.borrow().stream.as_deref().map_or(0, |stream| stream.pending_scans)
+    }
+
+    /// Scene references still awaiting their target record (tests).
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.inner.borrow().stream.as_deref().map_or(0, |stream| stream.pending.len())
     }
 }
 
@@ -713,10 +731,52 @@ fn collect_grown(inner: &Inner, stream: &Stream, from: usize, to: usize, mut tou
     touched
 }
 
+/// Resolves pre-existing [`Stream::pending`] entries (`0..pending_before`) whose target entered `inner.by_id` since the
+/// last take, preserving exact insertion order. Entries appended by this take's fragment (`pending_before..`) were just
+/// checked against the same `inner.by_id` and `to`, and when `inner.by_id.len()` is unchanged no pre-existing entry can
+/// resolve because `by_id` never removes keys and only maps to indices `< inner.records.len()`.
+fn resolve_pending(inner: &Inner, stream: &mut Stream, pending_before: usize, to: usize, mut emit: impl FnMut(usize, Ustr, usize)) {
+    let by_id_len = inner.by_id.len();
+    if pending_before > 0 && by_id_len != stream.pending_by_id_len {
+        let mut write = 0;
+        let prefix = &mut stream.pending[..pending_before];
+        for read in 0..prefix.len() {
+            let entry = prefix[read];
+            #[cfg(test)]
+            {
+                stream.pending_scans += 1;
+            }
+            match inner.by_id.get(&entry.2) {
+                Some(&found) if found < to => emit(entry.0, entry.1, found),
+                _ => {
+                    if write != read {
+                        prefix[write] = entry;
+                    }
+                    write += 1;
+                }
+            }
+        }
+        if write < pending_before {
+            stream.pending.drain(write..pending_before);
+        }
+    }
+    stream.pending_by_id_len = by_id_len;
+    if cfg!(any(test, debug_assertions)) {
+        for &(index, property, target) in &stream.pending {
+            assert!(
+                !inner.by_id.get(&target).is_some_and(|&found| found < to),
+                "pending reference {} -> {property} resolved while scan was skipped",
+                inner.records[index].path
+            );
+        }
+    }
+}
+
 /// `touched`: the records changed since the last take ([`super::Inner::touch`]), in any order.
 fn take(inner: &Inner, stream: &mut Stream, touched: Vec<usize>) -> Streamed {
     let from = stream.records;
     let to = inner.records.len();
+    let pending_before = stream.pending.len();
     let terrain = &inner.terrain;
     let root = if terrain.handed_root { None } else { terrain.root() };
     let terrain_from = if root.is_some() { 1 } else { stream.terrain.unwrap_or(0) };
@@ -729,12 +789,8 @@ fn take(inner: &Inner, stream: &mut Stream, touched: Vec<usize>) -> Streamed {
     stream.records = to;
     grow_cursors(&mut stream.cursors, to);
     // references to instances that came in since they were asked for
-    stream.pending.retain(|&(index, property, target)| match inner.by_id.get(&target) {
-        Some(&found) if found < to => {
-            refs.push((inner.records[index].path.clone(), property.to_string(), inner.records[found].path.clone()));
-            false
-        }
-        _ => true,
+    resolve_pending(inner, stream, pending_before, to, |index, property, found| {
+        refs.push((inner.records[index].path.clone(), property.to_string(), inner.records[found].path.clone()));
     });
     let grown = collect_grown(inner, stream, from, to, touched);
     if inner.keep_none {
@@ -795,6 +851,7 @@ fn take(inner: &Inner, stream: &mut Stream, touched: Vec<usize>) -> Streamed {
 fn take_typed(inner: &Inner, stream: &mut Stream, touched: Vec<usize>) -> LiveDeltaFrame {
     let from = stream.records;
     let to = inner.records.len();
+    let pending_before = stream.pending.len();
     let mut delta = LiveDeltaFrame { frame: inner.frame, time: time_of(inner, inner.frame), ..Default::default() };
     if to > from || stream.first_take.is_none() {
         typed_fragment(inner, stream, from, to, &mut delta);
@@ -802,12 +859,8 @@ fn take_typed(inner: &Inner, stream: &mut Stream, touched: Vec<usize>) -> LiveDe
     stream.first_take.get_or_insert(to);
     stream.records = to;
     grow_cursors(&mut stream.cursors, to);
-    stream.pending.retain(|&(index, property, target)| match inner.by_id.get(&target) {
-        Some(&found) if found < to => {
-            delta.refs.push(DeltaRef { source_record: index as u32, property, target_record: found as u32 });
-            false
-        }
-        _ => true,
+    resolve_pending(inner, stream, pending_before, to, |index, property, found| {
+        delta.refs.push(DeltaRef { source_record: index as u32, property, target_record: found as u32 });
     });
     let grown = collect_grown(inner, stream, from, to, touched);
     if inner.keep_none {
