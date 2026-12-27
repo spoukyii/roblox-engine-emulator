@@ -22,12 +22,6 @@ pub use r_engine_engine::world::part_sensor::in_engine;
 use in_kinds::Inputs;
 pub(crate) use in_engine::Names;
 
-/// The share of its part's width and depth that a floor sensor's footprint covers, and of its half height that it starts under the centre.
-const FOOTPRINT: f32 = 0.95;
-/// Under a part that leans: the share of its half width and depth that counts, and how much less of its half height (studs).
-const SIDE: f32 = 0.955;
-const HEEL: f32 = 0.2;
-
 /// A ladder sensor's rays: how many share the part's height, the height over its centre (studs) that they are counted from, the lowest
 /// one, and the highest place one may be at, as a share of the part's height and in studs.
 const HEIGHT_RAYS: f32 = 21.0;
@@ -80,7 +74,7 @@ fn inputs(engine: &Engine, names: &Names, sensor: InstanceId) -> Inputs {
 }
 
 fn work_out(engine: &Engine, names: &Names, sensor: InstanceId, from: Inputs) {
-    store(engine, names, sensor, sense(engine, names, sensor));
+    store(engine, names, sensor, sense(engine, names, from));
     names.worked.borrow_mut().insert(sensor, from);
 }
 
@@ -97,8 +91,8 @@ pub fn on_read(engine: &Engine, names: &Names, sensor: InstanceId) {
     work_out(engine, names, sensor, now);
 }
 
-/// A sensor that nothing has read yet works its outputs out before a step: one made some frames before its floor does not find
-/// that floor when it is first read, and one whose floor is made in the frame it is made in does (the same recording).
+/// The server takes an unread sensor's first sample before a step. On the client it waits for a reader
+/// (Studio 0.751, studio_physics_sensor_reads). A controller refreshes its own sensor on either side.
 #[doc(hidden)]
 pub fn before_step(engine: &Engine, names: &Names) {
     let count = engine.state.borrow().dom.tracked_count(names.sensor);
@@ -108,7 +102,7 @@ pub fn before_step(engine: &Engine, names: &Names) {
     {
         let state = engine.state.borrow();
         let worked = names.worked.borrow();
-        if let Some(slots) = state.dom.tracked_slots(names.sensor) {
+        if engine.options.server() && let Some(slots) = state.dom.tracked_slots(names.sensor) {
             fresh.extend(slots.iter().filter_map(|&slot| state.dom.id_at_slot(slot)).filter(|sensor| !worked.contains_key(sensor)));
         }
     }
@@ -143,89 +137,58 @@ fn store(engine: &Engine, names: &Names, sensor: InstanceId, sensed: Option<Sens
     }
 }
 
-fn sense(engine: &Engine, names: &Names, sensor: InstanceId) -> Option<Sensed> {
-    let r = &engine.reflection;
+fn sense(engine: &Engine, names: &Names, from: Inputs) -> Option<Sensed> {
+    let Inputs { part, world, at, half, distance, mode, .. } = from;
+    let (part, world) = (part?, world?);
     let mut filter = names.filter.borrow_mut();
-    let (world, at, half, distance, ladder, classic, group) = {
+    let group = {
         let mut state = engine.state.borrow_mut();
-        let state = &mut *state;
-        let part = state.dom.parent_of(sensor).filter(|&part| r.class(state.dom.at(part).class).is_a(names.part))?;
-        let world = world_root_of(state, r, names.world, part)?;
-        // (a humanoid's own assembly is not its floor)
-        filter.leave_out(&joints::assembly_parts(state, r, part));
-        let number = |name| match state.dom.raw_get(sensor, name) {
-            Some(Value::Number(n)) if n.is_finite() => n.max(0.0) as f32,
-            _ => 0.0,
-        };
-        let half = state.dom.raw_get(part, names.size).and_then(frame::vector_of).map_or(Vec3::ONE, |size| size * 0.5);
-        let mode = state.dom.raw_get(sensor, names.mode).and_then(Value::as_enum);
-        let ladder = mode.is_some() && names.ladder.contains(&mode);
-        let classic = mode.is_some() && mode == names.classic_floor;
-        let group = match state.dom.raw_get(part, names.group) {
+        filter.leave_out(&joints::assembly_parts(&mut state, &engine.reflection, part));
+        match state.dom.raw_get(part, names.group) {
             Some(Value::String(group)) => group.clone(),
             _ => "Default".into(),
-        };
-        (world, world_cframe(state, engine, part), half, number(names.distance), ladder, classic, group)
+        }
     };
     filter.collide_as(engine, world, group.as_bytes());
     let cast = |origin: Vec3, direction: Vec3| query::probe_ray(engine, world, &filter, origin, direction);
-    if ladder {
+    if mode.is_some() && names.ladder.contains(&mode) {
         rungs(&at, half, distance, cast, |part| names.truss.is_some() && names.truss == engine.state.borrow().dom.get(part).map(|part| part.class))
-    } else if classic {
+    } else if mode.is_some() && mode == names.classic_floor {
         classic_floor(&at, half, distance, cast)
     } else {
-        floor(&at, half, distance, |frame, size, direction| query::probe_box(engine, world, &filter, frame, size, direction))
+        query::probe_floor(engine, world, &filter, &at, half, distance)
     }.map(|hit| Sensed { part: hit.part, point: hit.position, normal: hit.normal })
-}
-
-/// How far over its start a floor sensor's box is cast from, so that a floor right at the start is met, and how much wider the box
-/// is, so that one touching its side is.
-const LIFT: f32 = 1e-3;
-
-/// The highest place under the part's footprint: "It currently always senses along the negative up vector of the world." Studio
-/// 0.751 (recordings physics-probes/eng-phys/fit_floors/2026-12-17-070010-157f15 and sensor_floor_distance/2026-12-17-060246-59c828):
-/// the part's box is cast, a twentieth smaller each way, for SearchDistance, and the hit is at the place nearest under its centre.
-/// A floor right at the start of the cast is found and one right at its end is not, which the two recordings only agree on when
-/// the heights are compared with more digits than a part's place has.
-fn floor(at: &Affine3A, half: Vec3, distance: f32, cast: impl Fn(&Affine3A, Vec3, Vec3) -> Option<query::Hit>) -> Option<query::Hit> {
-    let under = depth(&at.matrix3.into(), half);
-    let back = Vec3::from(at.matrix3.z_axis).with_y(0.0).normalize_or(Vec3::Z);
-    let start = f64::from(at.translation.y) - under;
-    let from = Vec3::from(at.translation).with_y(start as f32 + LIFT);
-    let frame = Affine3A::from_mat3_translation(glam::Mat3::from_cols(Vec3::Y.cross(back), Vec3::Y, back), from);
-    // (cast a little further than it may find, so that what `fallen` allows at the end is met at all)
-    let hit = cast(&frame, (half * 2.0 * FOOTPRINT + LIFT * 2.0).with_y(0.0), Vec3::NEG_Y * (distance + LIFT * 3.0)).filter(|hit| hit.normal.y > 0.0)?;
-    let fallen = if hit.normal.y >= 1.0 - 1e-5 { start - f64::from(hit.position.y) } else { f64::from(hit.distance - LIFT) };
-    (fallen >= 0.0 && fallen < f64::from(distance)).then_some(hit)
-}
-
-/// How far under its part's centre a floor sensor starts: at [`FOOTPRINT`] of the part's half height along its own Y axis, or under
-/// a part that leans at the lowest corner of a box [`SIDE`] of its width and depth and [`HEEL`] shorter downwards than that, when
-/// that corner is lower. Studio 0.751 gives no rule; this one gives each start to 0.05 studs in the recordings
-/// physics-probes/eng-phys/sensor_floor_lean/2026-12-17-094229-5fd714 (parts 2 x 2 x 1 and 2 x 4 x 1 leaning 30 to 90 degrees about Z
-/// and about X) and fit_floors/2026-12-17-070010-157f15 (0 to 60 degrees). Other sizes and leans about two axes are not measured.
-fn depth(rot: &glam::Mat3, half: Vec3) -> f64 {
-    let along = (rot.transpose() * Vec3::Y).abs();
-    let upright = f64::from(half.y) * f64::from(along.y) * f64::from(FOOTPRINT);
-    upright.max(f64::from(SIDE * (half.x * along.x + half.z * along.z) + (FOOTPRINT * half.y - HEEL) * along.y))
 }
 
 /// The share of its part's box that a ClassicFloor sensor's rays start at the bottom of.
 const CLASSIC: f32 = 0.8;
 
-/// ClassicFloor looks down along seven rays of SearchDistance: under the centre, the front and the back, and the four corners of the
-/// part's box at [`CLASSIC`] of its size, and a floor right where a ray starts or ends isn't found (Studio 0.751, recording
-/// physics-probes/eng-phys/sensor_classic/2026-12-17-073552-1213a3, of a part 2 x 2 x 1). Which ray's floor it reports when they differ
-/// is r-engine's own: the highest.
+/// ClassicFloor takes the first eligible centreline hit, then tries the corners if necessary.
+/// The two outer centreline rays contribute normals but cannot select a floor on their own
+/// (Studio 0.751, studio_physics_sensor_classic and staggered posts with one tilted by 15 degrees).
 fn classic_floor(at: &Affine3A, half: Vec3, distance: f32, cast: impl Fn(Vec3, Vec3) -> Option<query::Hit>) -> Option<query::Hit> {
     let under = half_height(&at.matrix3.into(), half, Vec3::Y);
     let back = Vec3::from(at.matrix3.z_axis).with_y(0.0).normalize_or(Vec3::Z);
     let (right, from) = (Vec3::Y.cross(back), Vec3::from(at.translation) - Vec3::Y * (under * CLASSIC));
-    let edge = 1e-3;
-    [(0.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].into_iter()
-        .filter_map(|(x, z)| cast(from + (right * (x * half.x) + back * (z * half.z)) * CLASSIC, Vec3::NEG_Y * distance))
-        .filter(|hit| hit.normal.y > 0.0 && hit.distance > edge && hit.distance < distance - edge)
-        .min_by(|a, b| a.distance.total_cmp(&b.distance))
+    let mut normal = Vec3::ZERO;
+    let mut sample = |x: f32, z: f32| {
+        let origin = from + (right * (x * half.x) + back * (z * half.z)) * CLASSIC;
+        let hit = cast(origin, Vec3::NEG_Y * distance)?;
+        if hit.normal.y <= 0.0 || hit.distance <= 1e-3 || hit.distance >= distance - 1e-3 { return None; }
+        normal += hit.normal;
+        Some(hit)
+    };
+    let mut first = None;
+    for z in [0.0_f32, 1.0, -1.0, 2.0, -2.0] {
+        let hit = sample(0.0, z);
+        if z.abs() <= 1.0 { first = first.or(hit); }
+    }
+    if first.is_none() {
+        for (x, z) in [(-1.0, 1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+            first = first.or(sample(x, z));
+        }
+    }
+    first.map(|hit| query::Hit { normal: normal.normalize(), ..hit })
 }
 
 /// How far a part's bottom is taken to be under its centre: half its size along whichever of its axes is nearest `up`.

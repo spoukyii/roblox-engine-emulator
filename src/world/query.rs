@@ -1516,6 +1516,50 @@ pub fn probe_box(engine: &Engine, world: InstanceId, filter: &Filter, frame: &Af
     })
 }
 
+/// Studio 0.751, studio_physics_sensor_floor_front and sensor_floor_lean. The floor footprint
+/// has a tapered front, a low centre and a 0.01 stud margin. It leans with the part but sweeps
+/// along world -Y. Scale one unit hull for all roots.
+#[doc(hidden)]
+pub fn probe_floor(engine: &Engine, world: InstanceId, filter: &Filter, at: &Affine3A, half: Vec3, distance: f32) -> Option<Hit> {
+    use std::sync::{Arc, OnceLock};
+    use super::physics::collide::{Hull, Shape as Collider};
+    static FOOT: OnceLock<Arc<Hull>> = OnceLock::new();
+    const MARGIN: f32 = 0.01;
+    const HEEL: f32 = 0.2;
+    const LIFT: f32 = 1e-3;
+    if distance <= 0.0 || !distance.is_finite() || !finite_frame(at) { return None; }
+    let hull = FOOT.get_or_init(|| Arc::new(Hull::from_points(&[
+        Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 0.0, -1.0),
+        Vec3::new(-1.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 1.0),
+        Vec3::new(0.0, 0.0, -1.5), Vec3::NEG_Y,
+    ]).unwrap()));
+    let foot = half.max(Vec3::splat(0.025)) * 0.95;
+    let mut frame = *at;
+    frame.translation -= at.matrix3.y_axis * (foot.y - HEEL - MARGIN);
+    // Lift the sweep just enough to include a floor at the lower tip. Exclude its far endpoint.
+    frame.translation.y += LIFT;
+    let centre = Vec3::from(frame.translation);
+    let scale = foot.with_y(HEEL);
+    let extent = box_extent(&frame, scale * Vec3::new(2.0, 2.0, 3.0))? + Vec3::splat(MARGIN);
+    let path = Vec3::NEG_Y * (distance + 2.0 * LIFT);
+    let index = take_in_of(engine, world)?;
+    walk_box(engine, index, centre + path - extent, centre + extent, grid::ANCHORED, |near, _| {
+        let state = engine.state.borrow();
+        let shape = Collider::Hull { hull: Arc::clone(hull), scale };
+        let sweep = crate::meshes_collision::query::hull_probe(&state, &frame, shape, path, MARGIN.into());
+        near.iter().filter(|(part, entry)| filter.sees(&state, *part, entry))
+            .filter_map(|(_, entry)| sweep(&entry.solid))
+            .filter(|hit| {
+                if hit.normal.y <= 0.0 { return false; }
+                let fallen = if at.matrix3.y_axis.y == 1.0 && hit.normal.y >= 1.0 - 1e-5 {
+                    f64::from(at.translation.y) - f64::from(foot.y) - f64::from(hit.position.y)
+                } else { f64::from(hit.distance - LIFT) };
+                fallen >= 0.0 && fallen < f64::from(distance)
+            })
+            .min_by(|a, b| a.distance.total_cmp(&b.distance))
+    })
+}
+
 /// The place nearest `point` on the flat face of a block that faces along `normal`, when that is straight up.
 fn nearest_on_face(solid: &Solid, normal: Vec3, point: Vec3) -> Option<Vec3> {
     let Shape::Box(half) = solid.shape else { return None };
