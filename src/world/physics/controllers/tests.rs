@@ -2,9 +2,13 @@
 use r_engine::lua::stand_ins::StandInInScript as _;
 #[allow(unused_imports)]
 use r_engine::world::physics::terrain::GroundInWorld as _;
-use crate::{Options, world::tests::check_with};
+use crate::{Options, RunContext, world::tests::check_with};
 
 fn check(source: &str) {
+    check_in(RunContext::Client, source);
+}
+
+fn check_in(run_context: RunContext, source: &str) {
     let setup = r#"
             local post = game:GetService("RunService").PostSimulation
             local function step(n) for _ = 1, n do post:Wait() end end
@@ -30,7 +34,7 @@ fn check(source: &str) {
                 return root, manager, moves
             end
         "#;
-    check_with(Options { physics: true, mode: "play".into(), ..Options::default() }, &format!("{setup}\n{source}"), 10.0);
+    check_with(Options { physics: true, mode: "play".into(), run_context, ..Options::default() }, &format!("{setup}\n{source}"), 10.0);
 }
 
 /// A walker on a floor that moves goes with it, and pushes a floor that is free down with its weight
@@ -218,7 +222,7 @@ fn a_floor_sensor_starts_lower_under_a_part_that_leans() {
 /// has seen a step, keeps its outputs until its own inputs change
 #[test]
 fn a_sensor_keeps_its_outputs_until_its_own_inputs_change() {
-    check(r#"
+    check_in(RunContext::Server, r#"
             local function sensor(x)
                 local made = Instance.new("ControllerPartSensor")
                 made.SearchDistance = 5
@@ -268,6 +272,70 @@ fn a_sensor_keeps_its_outputs_until_its_own_inputs_change() {
             step(2)
             written.UpdateType = Enum.SensorUpdateType.OnRead
             assert(written.SensedPart == holder, "back on OnRead it looked again")
+        "#);
+}
+
+/// The client defers standalone sensors until their first read, even across several steps.
+#[test]
+fn a_client_sensor_takes_its_first_sample_on_read() {
+    check(r#"
+            local p = block(Vector3.new(0, 300, 0), Vector3.new(2, 2, 1), true)
+            local first, other = Instance.new("ControllerPartSensor"), Instance.new("ControllerPartSensor")
+            first.SearchDistance, first.Parent = 5, p
+            other.SearchDistance, other.Parent = 5, p
+            assert(first.SensedPart == nil)
+            step(3)
+            local floor = block(Vector3.new(0, 297, 0), Vector3.new(8, 1, 8), true)
+            assert(other.SensedPart == floor)
+            assert(first.SensedPart == nil)
+            first.SearchDistance = 6
+            assert(first.SensedPart == floor)
+        "#);
+}
+
+/// Studio 0.751, thin posts tilted with the footprint. The front tapers past the two front corners.
+#[test]
+fn a_floor_sensor_sweeps_its_tapered_front_in_the_roots_frame() {
+    check(r#"
+            local function finds(yaw, x, z)
+                local at = CFrame.new(0, 300, 0) * CFrame.Angles(0, yaw, 0)
+                local root = block(Vector3.zero, Vector3.new(2, 2, 1), true)
+                local post = block(Vector3.zero, Vector3.new(0.04, 1, 0.04), true)
+                root.CFrame, post.CFrame = at, at * CFrame.new(x, -2.5, z)
+                local sensor = Instance.new("ControllerPartSensor")
+                sensor.SearchDistance, sensor.Parent = 4, root
+                local sensed = sensor.SensedPart == post
+                if sensed then
+                    near(sensor.HitFrame.Position.Y, 298, 0.001)
+                    assert(sensor.HitNormal.Y > 0.7)
+                end
+                root:Destroy()
+                post:Destroy()
+                return sensed
+            end
+            for _, yaw in { 0, math.pi/6, math.pi/2 } do
+                assert(finds(yaw, 0.6, -0.6) and not finds(yaw, 0.7, -0.6))
+                assert(finds(yaw, 0.2, -0.7) and not finds(yaw, 0.3, -0.7))
+                assert(not finds(yaw, 0.6, 0.6))
+            end
+        "#);
+}
+
+#[test]
+fn a_classic_floor_sensor_prefers_its_centre_and_averages_normals() {
+    check(r#"
+            local root = block(Vector3.new(0, 300, 0), Vector3.new(2, 2, 1), true)
+            local outer = block(Vector3.new(0, 297.5, -0.8), Vector3.new(0.28, 1, 0.28), true)
+            outer.CFrame *= CFrame.Angles(0, 0, math.rad(15))
+            local sensor = Instance.new("ControllerPartSensor")
+            sensor.SensorMode, sensor.SearchDistance, sensor.Parent = Enum.SensorMode.ClassicFloor, 4, root
+            assert(sensor.SensedPart == nil)
+            local centre = block(Vector3.new(0, 296.5, 0), Vector3.new(0.1, 1, 0.1), true)
+            block(Vector3.new(0.8, 298, 0.4), Vector3.new(0.1, 1, 0.1), true)
+            sensor.SearchDistance = 5
+            assert(sensor.SensedPart == centre)
+            near(sensor.HitFrame.Position.Y, 297, 0.001)
+            near(sensor.HitNormal.X, -math.sin(math.rad(7.5)), 0.001)
         "#);
 }
 

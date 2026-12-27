@@ -61,7 +61,7 @@ impl Body {
         }
     }
 
-    fn sweep(&self, target: &Self, part: InstanceId, path: Vec3) -> Option<Hit> {
+    fn sweep(&self, target: &Self, part: InstanceId, path: Vec3, margin: f64) -> Option<Hit> {
         let path = path.as_dvec3();
         let length = path.length();
         if length == 0.0 || !length.is_finite() { return None; }
@@ -78,7 +78,10 @@ impl Body {
         self.any(|a| target.any(|b| {
             let proximity = |t, exact| {
                 let distance = if exact { collide::closest_features } else { collide::proximity };
-                distance(a, &self.pose, path * t, b, &target.pose)
+                let mut sample = distance(a, &self.pose, path * t, b, &target.pose)?;
+                sample.distance -= margin;
+                sample.plane_gap -= margin;
+                Some(sample)
             };
             let contact = if matches!(a, Shape::Ball { r: 0.0 }) && matches!(b, Shape::Hull { .. }) {
                 collide::point_cast(b, &target.pose, self.pose.pos.as_dvec3(), path)
@@ -391,7 +394,7 @@ impl Query {
         for (index, (part, entry)) in near.iter().enumerate() {
             let Some(hit) = self.with_target(state, &entry.solid, |a, b| {
                 if Some(*part) == except || !sees(*part, entry) { return None; }
-                a.sweep(b, *part, path)
+                a.sweep(b, *part, path, 0.0)
             }) else { continue };
             if start < index { keep(primitive(&near[start..index])); }
             keep(hit);
@@ -399,6 +402,22 @@ impl Query {
         }
         if start < near.len() { keep(primitive(&near[start..])); }
         best
+    }
+}
+
+/// Sweep a rounded convex probe against the target's collision geometry, including mesh pieces.
+pub(crate) fn hull_probe(state: &State, frame: &Affine3A, shape: Shape, path: Vec3, margin: f64)
+    -> impl Fn(&Solid) -> Option<Hit> {
+    let probe = Body { parts: Parts::One(shape), pose: pose(frame) };
+    move |solid| {
+        let target = Body::mesh(state, solid).unwrap_or_else(|| {
+            let mut target = Body::primitive(solid);
+            if let Parts::One(Shape::Box { half }) = &mut target.parts {
+                *half = half.max(Vec3::splat(0.025));
+            }
+            target
+        });
+        probe.sweep(&target, solid.part, path, margin)
     }
 }
 
