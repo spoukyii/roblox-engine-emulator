@@ -1,0 +1,9 @@
+# source: docs https://create.roblox.com/docs/reference/engine/enums/HumanoidDisplayDistanceType
+# source: docs https://create.roblox.com/docs/reference/engine/enums/HumanoidHealthDisplayType
+# source: docs https://create.roblox.com/docs/reference/engine/classes/Humanoid
+Enum.HumanoidDisplayDistanceType.Viewer 0 true
+Enum.HumanoidDisplayDistanceType.Subject 1 true
+Enum.HumanoidDisplayDistanceType.None 2 true
+Enum.HumanoidHealthDisplayType.DisplayWhenDamaged 0 true
+Enum.HumanoidHealthDisplayType.AlwaysOn 1 true
+Enum.HumanoidHealthDisplayType.AlwaysOff 2 true

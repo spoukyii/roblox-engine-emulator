@@ -1,0 +1,5 @@
+# source: docs https://create.roblox.com/docs/reference/engine/enums/PhysicsSteppingMethod
+# source: docs https://create.roblox.com/docs/reference/engine/datatypes/Enum
+Enum.PhysicsSteppingMethod.Default 0 true
+Enum.PhysicsSteppingMethod.Fixed 1 true
+Enum.PhysicsSteppingMethod.Adaptive 2 true
