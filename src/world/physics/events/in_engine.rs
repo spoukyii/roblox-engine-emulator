@@ -50,6 +50,59 @@ pub struct Events {
     pub reports: reports::Reports,
 }
 
+// Can this physical start end an open contact? A deferred gap is
+// checked again when the callback publishes its last pose.
+fn solid_gap(b: &Bodies, pieces: &[Pair], at_start: bool, dt: f32, m: &mut Manifold) -> bool {
+    use super::super::solver::SLOP;
+    let Pair(a, c) = pieces[0];
+    let ids = [b.shapes[a].body, b.shapes[c].body];
+    let guided = ids.iter().any(|&i| b.meta[i].driven_rate.ceiling == Some(0));
+    let independent = ids.iter().any(|&i| {
+        let body = &b.meta[i];
+        body.stride > 1 || body.driven_rate.ceiling.is_some_and(|limit| limit > 0)
+    });
+    if ids.iter().all(|&i| b.inv_mass[i] > 0.0) {
+        // A mechanism can open and close a gap as its other contacts
+        // solve. Wait for the whole assembly before reporting that exit.
+        let shared = ids.iter().all(|&i| !b.meta[i].single_pair);
+        if shared && guided { return false; }
+        if at_start || independent && !shared { return true; }
+
+        // A rotating edge can cross the contact plane between starts.
+        // Count a free rebound when relative translation dominates the
+        // motion of both rims, even if both bodies also hit other parts.
+        let [i, j] = ids;
+        let rim = |id: usize| b.meta[id].radius * b.velocity.spin[id].length();
+        return !guided && (b.velocity.linear[j] - b.velocity.linear[i]).length() > rim(i) + rim(j);
+    }
+    if independent { return true; }
+
+    // The zero-margin pass missed. Only probe an existing pair for the
+    // closest witnesses so the release tolerance cannot create a touch.
+    let mut closest = None;
+    let mut deepest = f32::NEG_INFINITY;
+    for &Pair(i, j) in pieces {
+        let (a, c) = (&b.shapes[i], &b.shapes[j]);
+        if !collide::collide(&a.shape, &a.pose, &c.shape, &c.pose, SLOP, m) { continue; }
+        for p in &m.points[..m.len as usize] {
+            if p.depth > deepest {
+                deepest = p.depth;
+                closest = Some((p.pos, m.normal, a.body, c.body));
+            }
+        }
+    }
+    let Some((point, n, i, j)) = closest else { return true };
+    let velocity = |id: usize| b.velocity.linear[id] + b.velocity.spin[id].cross(point - b.pos[id]);
+    let speed = (velocity(j) - velocity(i)).dot(n);
+    let gap = -deepest;
+    // A rotating corner can recede while the body is still approaching.
+    // A nearly stationary contact can stay within the gap for a whole
+    // tick. Mechanisms resolve on the finer, quarter-frame grid.
+    let close = gap <= if guided { 0.00025 } else { 0.001 };
+    if close { return at_start && (guided || speed.abs() * dt >= gap); }
+    at_start || speed <= 0.0 || (b.velocity.linear[j] - b.velocity.linear[i]).dot(n) >= 0.0
+}
+
 impl Events {
     pub fn new(r: &Reflection) -> Self {
         Self { names: TouchNames::resolve(r), groups: r.name_id("TouchesUseCollisionGroups"),
@@ -240,12 +293,13 @@ impl Events {
                 self.touches.observe(pair, frame, sensor, can_report, sample);
             } else if sensor {
                 self.touches.gap(pair, depth, frame, sensor, can_report, sample);
-            } else if tick.is_some() {
-                // A rebounding or rotating part can already be touching
-                // again at publication. Record the gap at the actual start.
-                self.touches.gap(pair, depth, frame, false, can_report, TouchSample::Step);
+            } else if let Some(step) = tick {
+                let Some(edge) = self.touches.find([first_part, second_part]) else { continue };
+                let touch = &self.touches.edges[edge];
+                if touch.open && solid_gap(bodies, pieces, touch.touching_at_start(frame), step.dt, &mut manifold) {
+                    self.touches.gap(pair, depth, frame, false, can_report, TouchSample::Step);
+                }
             } else if self.touches.early_end_frame == Some(frame) {
-                // In events/touch-impact a placed overlap can first clear the floor at writeback.
                 self.touches.gap(pair, depth, frame, false, can_report, TouchSample::Published);
             }
         }

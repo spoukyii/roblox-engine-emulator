@@ -6,25 +6,136 @@ use r_engine::lua::shared_table::TrieInLualib as _;
 use r_engine::world::physics::terrain::RangesInMotion as _;
 use super::*;
 
-#[test]
-fn rigid_physics_reports_a_coarse_impact_on_the_pairs_next_physical_start() {
+fn ball_pair(anchored: bool, moving_stride: usize) -> (Bodies, Broad, Events) {
     use super::super::{body::Collider, collide::{Pose, Shape}, contact::Material};
     let part = |index| InstanceId { index, generation: 1 };
     let mut bodies = Bodies::default();
-    for (i, stride) in [1, 4].into_iter().enumerate() {
+    for (i, stride) in [1, moving_stride].into_iter().enumerate() {
         let id = part(i as u32 + 1);
         let pose = Pose { pos: Vec3::Y * i as f32 * 1.125, ..Pose::IDENTITY };
         let mass = crate::world::gravity::Body { mass: 1.0, centre: pose.pos, inertia: glam::Mat3::IDENTITY };
-        let body = bodies.add(part(3), &[id], mass, i == 0);
+        let body = bodies.add(part(3), &[id], mass, anchored && i == 0);
         bodies.meta[body].stride = stride;
         bodies.shapes.push(Collider { body, part: id, serial: id.index, entered: 0, shape: Shape::Ball { r: 0.5 }, floor_geometry: crate::world::physics::body::FloorGeometry::Collider, local: Pose::IDENTITY,
             from_body: Pose::IDENTITY, pose, part_index: i, centre: pose.pos, half: Vec3::splat(0.5), group: 0, mask: 0,
             collidable: true, can_touch: true, interested: true, deferred_mesh: false, material: Material::from_properties([1.0; 6]) });
     }
-    let mut events = Events::new(&Reflection::shared().unwrap());
     let mut broad = Broad::default();
-    let tick = |index| Some(Substep { index, dt: 1.0 / 240.0, gravity: Vec3::ZERO });
     broad.touch_pairs.push(Pair(0, 1));
+    (bodies, broad, Events::new(&Reflection::shared().unwrap()))
+}
+
+fn tick(index: usize) -> Option<Substep> {
+    Some(Substep { index, dt: 1.0 / 240.0, gravity: Vec3::ZERO })
+}
+
+#[test]
+fn only_an_open_contact_can_bridge_a_small_gap() {
+    for (ceiling, gap, repeats) in [(None, 0.0005, false), (Some(0), 0.0005, true), (None, 0.002, true)] {
+        let (mut b, broad, mut events) = ball_pair(true, 1);
+        b.meta[1].driven_rate.ceiling = ceiling;
+        b.shapes[1].pose.pos.y = 1.0 + gap;
+        events.sample(&b, &broad, 1, TouchSample::Start, tick(4));
+        assert!(events.touches.transitions.is_empty());
+        b.shapes[1].pose.pos.y = 0.99;
+        events.sample(&b, &broad, 1, TouchSample::Step, tick(5));
+        events.sample(&b, &broad, 1, TouchSample::Published, None);
+        events.touches.finish(1, |_| true);
+        assert_eq!(events.touches.transitions.len(), 1);
+        events.touches.transitions.clear();
+
+        b.shapes[1].pose.pos.y = 1.0 + gap;
+        events.sample(&b, &broad, 2, TouchSample::Start, tick(8));
+        b.shapes[1].pose.pos.y = 0.99;
+        events.sample(&b, &broad, 2, TouchSample::Step, tick(9));
+        let starts: Vec<_> = events.touches.transitions.iter().map(|t| t.0).collect();
+        assert_eq!(starts, if repeats { vec![false, true] } else { vec![] }, "{ceiling:?} gap {gap}");
+    }
+}
+
+#[test]
+fn a_small_gap_on_a_later_step_cannot_restart_a_just_reported_contact() {
+    let (mut b, broad, mut events) = ball_pair(true, 1);
+    b.velocity.linear[1] = Vec3::Y;
+    b.shapes[1].pose.pos.y = 1.0;
+    events.sample(&b, &broad, 1, TouchSample::Start, tick(4));
+    b.shapes[1].pose.pos.y = 1.0005;
+    events.sample(&b, &broad, 1, TouchSample::Step, tick(5));
+    b.shapes[1].pose.pos.y = 0.99;
+    events.sample(&b, &broad, 1, TouchSample::Step, tick(6));
+    events.sample(&b, &broad, 1, TouchSample::Published, None);
+    events.touches.finish(1, |_| true);
+    assert_eq!(events.touches.transitions.len(), 1);
+}
+
+#[test]
+fn free_bodies_can_rebound_and_touch_again_between_other_contacts() {
+    let (mut b, broad, mut events) = ball_pair(false, 1);
+    b.velocity.linear[0] = Vec3::NEG_Y * 12.0;
+    b.velocity.linear[1] = Vec3::Y * 12.0;
+    b.shapes[1].pose.pos.y = 0.99;
+    events.sample(&b, &broad, 1, TouchSample::Start, tick(4));
+    for frame in 1..=3 {
+        events.sample(&b, &broad, frame, TouchSample::Published, None);
+        events.touches.finish(frame, |_| true);
+        events.touches.transitions.clear();
+        let start = 4 * (frame + 1) as usize;
+        b.shapes[1].pose.pos.y = 1.045;
+        events.sample(&b, &broad, frame + 1, TouchSample::Start, tick(start));
+        b.shapes[1].pose.pos.y = 0.99;
+        events.sample(&b, &broad, frame + 1, TouchSample::Step, tick(start + 1));
+        let starts: Vec<_> = events.touches.transitions.iter().map(|t| t.0).collect();
+        assert_eq!(starts, [false, true]);
+    }
+}
+
+#[test]
+fn a_contact_from_the_previous_frame_can_separate_twice_in_one_callback() {
+    let (mut b, broad, mut events) = ball_pair(false, 1);
+    b.meta[0].driven_rate.ceiling = Some(0);
+    b.meta[0].single_pair = true;
+    b.shapes[1].pose.pos.y = 0.99;
+    events.sample(&b, &broad, 1, TouchSample::Step, tick(5));
+    events.sample(&b, &broad, 1, TouchSample::Published, None);
+    events.touches.finish(1, |_| true);
+    events.touches.transitions.clear();
+
+    events.sample(&b, &broad, 2, TouchSample::Start, tick(8));
+    for (step, y) in [(9, 1.01), (10, 0.99), (11, 1.01)] {
+        b.shapes[1].pose.pos.y = y;
+        events.sample(&b, &broad, 2, TouchSample::Step, tick(step));
+    }
+    let starts: Vec<_> = events.touches.transitions.iter().map(|t| t.0).collect();
+    assert_eq!(starts, [false, true, false]);
+}
+
+#[test]
+fn intermediate_motion_of_a_mechanism_keeps_one_touch_until_publication() {
+    let (mut b, broad, mut events) = ball_pair(false, 1);
+    b.meta[0].driven_rate.ceiling = Some(0);
+    b.shapes[1].pose.pos.y = 0.99;
+    events.sample(&b, &broad, 1, TouchSample::Start, tick(4));
+    b.shapes[1].pose.pos.y = 1.03;
+    events.sample(&b, &broad, 1, TouchSample::Step, tick(5));
+    b.shapes[1].pose.pos.y = 0.99;
+    events.sample(&b, &broad, 1, TouchSample::Step, tick(6));
+    events.sample(&b, &broad, 1, TouchSample::Published, None);
+    events.touches.finish(1, |_| true);
+    assert_eq!(events.touches.transitions.len(), 1);
+    events.sample(&b, &broad, 2, TouchSample::Start, tick(8));
+    b.shapes[1].pose.pos.y = 1.03;
+    events.sample(&b, &broad, 2, TouchSample::Step, tick(9));
+    assert_eq!(events.touches.transitions.len(), 1);
+    events.sample(&b, &broad, 2, TouchSample::Published, None);
+    events.touches.finish(2, |_| true);
+    assert_eq!(events.touches.transitions.len(), 2);
+    assert!(!events.touches.transitions[1].0);
+}
+
+#[test]
+fn rigid_physics_reports_a_coarse_impact_on_the_pairs_next_physical_start() {
+    let (mut bodies, broad, mut events) = ball_pair(true, 4);
+    let part = |index| InstanceId { index, generation: 1 };
     events.sample(&bodies, &broad, 78, TouchSample::Start, tick(312));
     bodies.shapes[1].pose.pos.y = 0.75;
     for fine in 313..316 { events.sample(&bodies, &broad, 78, TouchSample::Step, tick(fine)); }

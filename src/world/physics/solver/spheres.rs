@@ -87,7 +87,7 @@ impl Contact {
         let slip = incident - n * approach;
         let speed = slip.length();
         let sliding = speed > 1.0;
-        let tangent_axis = if sliding { slip / speed } else { n.any_orthonormal_vector() };
+        let tangent_axis = if sliding { slip / speed } else { face::sticking_axis(n) };
         let approach = if approach <= -BOUNCE_SPEED { -approach * sample.elasticity } else { 0.0 };
         let inverse = b.inv_mass[i] + b.inv_mass[j];
         let diagonal = (n * b.inv_mass[i]).dot(n) + (n * b.inv_mass[j]).dot(n);
@@ -101,7 +101,12 @@ impl Contact {
         let slop = if let Some(fixed) = sample.radii.iter().position(|&r| r == 0.0) {
             let id = ends[1 - fixed];
             face::sphere_slop(speed, b.before_contact_forces.spin[id], sample.plane)
-        } else { face::slip_slop(speed) };
+        } else {
+            // Each rolling surface limits penetration. The faster spin
+            // gives the tighter of the two bounds.
+            let [a, c] = ends.map(|id| b.before_contact_forces.spin[id]);
+            face::sphere_slop(speed, if a.length_squared() >= c.length_squared() { a } else { c }, true)
+        };
         let recovery = (sample.depth - slop).max(0.0)
             * (1.0 - 0.3_f32.powi(sample.stride as i32)) / sample.dt;
         Self { sample, ends, arms, torque, pose, jacobian, target, incoming, free: [Vec3::ZERO; 2], tangent_mass, tangent_axis, sliding, recovery,

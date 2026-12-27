@@ -348,7 +348,7 @@ fn unloaded_box_faces(bodies: &Bodies, a: &Collider, b: &Collider, down: Vec3) -
 // Check the cargo footprint and relative motion over the proposed 60 Hz interval.
 #[doc(hidden)]
 pub fn on_mobile_support(bodies: &Bodies, cargo: &Collider, base: &Collider, down: Vec3, gravity: Vec3) -> bool {
-    let (Shape::Box { half: cargo_half }, Shape::Box { half }) = (&cargo.shape, &base.shape) else { return false };
+    let Shape::Box { half } = &base.shape else { return false };
     let to_base = base.pose.rot.transpose();
     let up = to_base * -down;
     let axis = up.abs().max_position();
@@ -357,8 +357,19 @@ pub fn on_mobile_support(bodies: &Bodies, cargo: &Collider, base: &Collider, dow
         return false;
     }
 
-    let relative = to_base * cargo.pose.rot;
-    let extent = relative.x_axis.abs() * cargo_half.x + relative.y_axis.abs() * cargo_half.y + relative.z_axis.abs() * cargo_half.z;
+    let (sweep_radius, extent) = match cargo.shape {
+        Shape::Box { half } => {
+            let r = to_base * cargo.pose.rot;
+            (half.length(), r.x_axis.abs() * half.x + r.y_axis.abs() * half.y + r.z_axis.abs() * half.z)
+        }
+        Shape::Ball { r } => {
+            // A mechanism owns its clock even before the first constraint
+            // rows. A loose ball has the same footprint at every spin angle.
+            if [cargo.body, base.body].into_iter().any(|i| bodies.meta[i].driven_rate.ceiling == Some(0)) { return false; }
+            (0.0, Vec3::splat(r))
+        }
+        _ => return false,
+    };
     let offset = to_base * (cargo.pose.pos - base.pose.pos);
     let margin_u = half[u] - offset[u].abs() - extent[u];
     let margin_v = half[v] - offset[v].abs() - extent[v];
@@ -367,15 +378,31 @@ pub fn on_mobile_support(bodies: &Bodies, cargo: &Collider, base: &Collider, dow
 
     let normal = base.pose.rot.col(axis) * up[axis].signum();
     let point = cargo.pose.pos - normal * extent[axis];
-    let velocity_at = |id: body::BodyId| bodies.velocity.linear[id] + bodies.velocity.spin[id].cross(point - bodies.pos[id]);
-    let speed = to_base * (velocity_at(cargo.body) - velocity_at(base.body));
+    let relative_speed = |at: Vec3| {
+        let velocity = |id: body::BodyId| bodies.velocity.linear[id] + bodies.velocity.spin[id].cross(at - bodies.pos[id]);
+        to_base * (velocity(cargo.body) - velocity(base.body))
+    };
+    let speed = relative_speed(point);
     let normal_speed = speed[axis] * up[axis].signum();
     let dt = 1.0 / 60.0;
-    let sweep = (bodies.velocity.spin[cargo.body] - bodies.velocity.spin[base.body]).length() * cargo_half.length() * dt;
+    let spin = bodies.velocity.spin[cargo.body] - bodies.velocity.spin[base.body];
+    let sweep = spin.length() * sweep_radius * dt;
+    let mut reach = speed.abs() * dt + Vec3::splat(sweep);
+    if matches!(cargo.shape, Shape::Ball { .. }) {
+        // With no slip the contact point stands still but the centre rolls.
+        // Other contacts can redirect a roll. Use the same bounding radius
+        // as free flight, excluding twist about the support normal.
+        if bodies.meta[cargo.body].single_pair && bodies.meta[base.body].single_pair {
+            let end = (offset + relative_speed(cargo.pose.pos) * dt).abs() + extent;
+            if end[u] >= half[u] || end[v] >= half[v] { return false; }
+        } else {
+            reach += Vec3::splat(spin.cross(normal).length() * extent.length() * dt);
+        }
+    }
     let fall = (-gravity.dot(normal)).max(0.0) * dt * dt;
     gap <= solver::SLOP + (-normal_speed).max(0.0) * dt + fall + sweep
         && normal_speed.abs() * dt + fall + sweep < 2.0 * half[axis].min(extent[axis])
-        && speed[u].abs() * dt + sweep < margin_u && speed[v].abs() * dt + sweep < margin_v
+        && reach[u] < margin_u && reach[v] < margin_v
 }
 
 fn static_contact_stride(moving: &Collider, wall: &Collider, velocity: Vec3, spin: Vec3, down: Vec3, gravity: Vec3, single: bool) -> usize {
@@ -1256,7 +1283,7 @@ impl PhysicsInMotion for Physics {
                         (width as f32 / 240.0, 0.0)
                     }))
             };
-            if let Some(rate) = free_rate { self.samples.predict(id, rate); }
+            if let Some(rate) = free_rate { self.samples.predict(id, m.driven_rate.proxy_stride, rate); }
             m.board_flight = flight_board;
             (m.predicted, b.velocity.linear[id], b.velocity.spin[id]) = prediction;
             let angular_impulse = input.twist != Vec3::ZERO || input.blast_twist != Vec3::ZERO;

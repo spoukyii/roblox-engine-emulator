@@ -42,6 +42,26 @@ fn resting_boxes_keep_four_feature_ids_while_sliding() {
 }
 
 #[test]
+fn nearly_parallel_box_edges_retain_both_contacts_in_either_order() {
+    let tile = block(0.25, 2.0, 1.0);
+    let a = Pose::IDENTITY;
+    for (yaw, count) in [(0.0001, 2), (0.01, 1)] {
+        let b = Pose { pos: Vec3::new(0.89, 0.0, -0.1), rot: Mat3::from_rotation_z(0.2) * Mat3::from_rotation_y(yaw) };
+        for (first, second, normal) in [(a, b, Vec3::X), (b, a, Vec3::NEG_X)] {
+            let mut m = Manifold::default();
+            assert!(collide(&tile, &first, &tile, &second, 0.0, &mut m));
+            assert_eq!(m.len, count);
+            if count == 2 {
+                assert_eq!(m.normal, normal);
+                let [p, q, ..] = m.points;
+                assert_ne!(p.id, q.id);
+                assert!((p.pos.z - q.pos.z).abs() > 1.89);
+            }
+        }
+    }
+}
+
+#[test]
 fn embedded_boxes_follow_the_observed_exit_faces() {
     let mut m = Manifold::default();
     let slab = block(4.0, 12.0, 12.0);

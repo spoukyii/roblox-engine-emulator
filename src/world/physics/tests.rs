@@ -116,19 +116,60 @@ fn rigid_physics_free_spin_preserves_a_stationary_centre_of_mass() {
         "#);
 }
 
+fn mobile_box(bodies: &mut Bodies, index: u32, half: Vec3, pos: Vec3) -> Collider {
+    let world = InstanceId { index: 0, generation: 1 };
+    let part = InstanceId { index, generation: 1 };
+    let body = bodies.add(world, &[part], gravity::Body { mass: 8.0, centre: pos, inertia: Mat3::IDENTITY }, false);
+    Collider { body, part, serial: index, entered: 0, shape: Shape::Box { half }, floor_geometry: body::FloorGeometry::Collider, local: Pose::IDENTITY, from_body: Pose::IDENTITY,
+        pose: Pose { pos, rot: Mat3::IDENTITY }, part_index: 0, centre: Vec3::ZERO, half, group: 0, mask: 0,
+        collidable: true, can_touch: true, interested: false, deferred_mesh: false, material: Material::from_properties([0.0; 6]) }
+}
+
+#[test]
+fn side_impacts_use_the_same_solver_when_the_local_axes_are_exchanged() {
+    let tile = Vec3::new(0.25, 2.0, 1.0);
+    for (half, yaw) in [(tile, 0.0), (Vec3::new(tile.z, tile.y, tile.x), std::f32::consts::FRAC_PI_2)] {
+        let mut b = Bodies::default();
+        let mut upright = mobile_box(&mut b, 1, half, Vec3::ZERO);
+        upright.pose.rot = Mat3::from_rotation_y(yaw);
+        let mut falling = mobile_box(&mut b, 2, tile, Vec3::new(0.89, 0.0, -0.1));
+        falling.pose.rot = Mat3::from_rotation_z(0.2);
+        b.shapes.extend([upright, falling]);
+        for (i, meta) in b.meta.iter_mut().enumerate() { meta.shapes = i..i + 1; }
+        let mut contacts = contact::Contacts::default();
+        contacts.pairs(&[broad::Pair(0, 1)]);
+        contacts.couple(&mut b, &mut Vec::new());
+        assert!(b.meta.iter().all(|m| m.driven_rate.coupled), "yaw {yaw}");
+    }
+}
+
+#[test]
+fn publishing_a_free_step_keeps_only_a_current_borrowed_rate() {
+    let mut b = Bodies::default();
+    let id = mobile_box(&mut b, 1, Vec3::ONE, Vec3::ZERO).body;
+    let mut samples = rate::Samples::default();
+    let clock = rows::Clock::new(4, None);
+    b.meta[id].driven_rate.select(clock, 0, false, 4, 4);
+    for (tick, before, after, expected) in [(8, 1, 1, 0), (16, 0, 1, 1), (24, 1, 2, 2), (25, 2, 2, 2)] {
+        let rate = &mut b.meta[id].driven_rate;
+        rate.proxy_stride = before;
+        let mut predicted = *rate;
+        // The first three starts resume the same stride after a gap.
+        // The last is continuous and should retain the borrowed rate.
+        predicted.select(clock, tick, false, 4, 4);
+        samples.begin(true);
+        samples.predict(id, before, predicted);
+        rate.proxy_stride = after;
+        samples.publish(&mut b, tick);
+        assert_eq!(b.meta[id].driven_rate.proxy_stride, expected, "tick {tick}");
+    }
+}
+
 #[test]
 fn mobile_cargo_cadence_checks_relative_approach_and_support_footprint() {
-    let world = InstanceId { index: 0, generation: 1 };
     let mut bodies = Bodies::default();
-    let mut make_box = |index, half, pos| {
-        let part = InstanceId { index, generation: 1 };
-        let body = bodies.add(world, &[part], gravity::Body { mass: 8.0, centre: pos, inertia: Mat3::IDENTITY }, false);
-        Collider { body, part, serial: index, entered: 0, shape: Shape::Box { half }, floor_geometry: body::FloorGeometry::Collider, local: Pose::IDENTITY, from_body: Pose::IDENTITY,
-            pose: Pose { pos, rot: Mat3::IDENTITY }, part_index: 0, centre: Vec3::ZERO, half, group: 0, mask: 0,
-            collidable: true, can_touch: true, interested: false, deferred_mesh: false, material: Material::from_properties([0.0; 6]) }
-    };
-    let mut base = make_box(1, Vec3::new(2.5, 0.3, 2.5), Vec3::ZERO);
-    let mut cargo = make_box(2, Vec3::splat(0.9), Vec3::new(0.1, 1.22, 0.0));
+    let mut base = mobile_box(&mut bodies, 1, Vec3::new(2.5, 0.3, 2.5), Vec3::ZERO);
+    let mut cargo = mobile_box(&mut bodies, 2, Vec3::splat(0.9), Vec3::new(0.1, 1.22, 0.0));
     let supported = |b: &Bodies, c: &Collider, p: &Collider| on_mobile_support(b, c, p, Vec3::NEG_Y, Vec3::NEG_Y * 196.2);
     bodies.velocity.linear[base.body] = Vec3::Y * 90.0;
     bodies.velocity.linear[cargo.body] = Vec3::Y * 90.0;
@@ -147,6 +188,33 @@ fn mobile_cargo_cadence_checks_relative_approach_and_support_footprint() {
     cargo.pose.pos = Vec3::new(0.1, 1.22, 0.0);
     base.pose.rot = Mat3::from_rotation_z(0.5);
     assert!(!supported(&bodies, &cargo, &base));
+
+    // A sphere's footprint stays circular while it rolls. Neither end
+    // may borrow a mechanism's clock while its first rows are pending.
+    base.pose.rot = Mat3::IDENTITY;
+    bodies.velocity.spin[base.body] = Vec3::ZERO;
+    cargo.shape = Shape::Ball { r: 0.9 };
+    cargo.pose.rot = Mat3::from_rotation_z(0.7);
+    bodies.velocity.spin[cargo.body] = Vec3::Z * 3.0;
+    assert!(supported(&bodies, &cargo, &base));
+    for id in [base.body, cargo.body] {
+        bodies.meta[id].driven_rate.ceiling = Some(0);
+        assert!(!supported(&bodies, &cargo, &base));
+        bodies.meta[id].driven_rate.ceiling = None;
+    }
+    cargo.pose.pos.x = 1.56;
+    bodies.pos[cargo.body] = cargo.pose.pos;
+    assert!(!supported(&bodies, &cargo, &base));
+    bodies.velocity.spin[cargo.body] = Vec3::Y * 3.0;
+    assert!(supported(&bodies, &cargo, &base));
+    bodies.meta[base.body].single_pair = true;
+    bodies.meta[cargo.body].single_pair = true;
+    bodies.velocity.spin[cargo.body] = Vec3::NEG_Z * 3.0;
+    bodies.velocity.linear[cargo.body].x = 2.7;
+    assert!(!supported(&bodies, &cargo, &base));
+    bodies.velocity.spin[cargo.body] = Vec3::Z * 3.0;
+    bodies.velocity.linear[cargo.body].x = -2.7;
+    assert!(supported(&bodies, &cargo, &base));
 }
 
 

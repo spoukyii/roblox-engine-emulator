@@ -25,37 +25,46 @@ pub(super) fn sample(b: &Bodies, pair: Pair, slot: usize, manifold: &Manifold, c
         let (body, deck, n) = if b.inv_mass[a.body] == 0.0 { (c, a, manifold.normal) } else { (a, c, -manifold.normal) };
         let m = &b.meta[body.body];
         let Shape::Box { half } = deck.shape else { return None };
+        let Shape::Box { half: size } = body.shape else { return None };
         if b.inv_mass[body.body] == 0.0 || b.inv_mass[deck.body] != 0.0 || m.constrained || !m.single_pair
-            || m.parts.len() != 1 || m.shapes.len() != 1 || !matches!(body.shape, Shape::Box { .. })
+            || m.parts.len() != 1 || m.shapes.len() != 1
             || !matches!(m.flight_shape, super::super::FlightShape::Cube { .. } | super::super::FlightShape::Block { .. })
             || m.driven_rate.ceiling != Some(4) || deck.pose.rot.y_axis != Vec3::Y || half.y >= half.x.min(half.z)
             || b.velocity.spin[deck.body] != Vec3::ZERO { return None; }
         if cache.len > 0 && cache.face_dt == 0.0 { return None; }
-        if manifold.len == 4 && cache.len == 0 {
-            let Shape::Box { half: size } = body.shape else { return None };
+        if cache.len == 0 && manifold.len >= 2 {
             let local = deck.pose.rot.transpose();
             let offset = local * (body.pose.pos - deck.pose.pos);
             let axes = local * body.pose.rot;
             let extents = axes.x_axis.abs() * size.x + axes.y_axis.abs() * size.y + axes.z_axis.abs() * size.z;
-            // A complete, freely sliding face belongs to the friction
-            // manifold. A clipped face can also have four points.
             let edge = offset.abs() + extents;
-            if edge.x <= half.x && edge.z <= half.z { return None; }
-            cache.face_first = face::level_corner(a, c, manifold.normal).unwrap_or_else(|| {
-                if n.y != 1.0 || axes.y_axis.y.abs() < axes.y_axis.abs().max_element() { return 0; }
-                // A tilted rectangle can cut both sides of a corner. Pick
-                // the first triangle on the clipped face in deck space.
-                let mut vertices = [Vec3::ZERO; 4];
-                let mut seen = 0;
-                for p in &manifold.points {
-                    let v = body.pose.rot.transpose() * (p.pos - body.pose.pos);
-                    let index = usize::from(v.x > 0.0) + 2 * usize::from(v.z > 0.0);
-                    let clipped = local * (p.pos - deck.pose.pos);
-                    vertices[index] = Vec3::new(clipped.x, -p.depth, clipped.z);
-                    seen |= 1 << index;
-                }
-                if seen == 15 { face::first_corner(&vertices) } else { 0 }
-            });
+            if edge.x <= half.x && edge.z <= half.z {
+                // A tilted box can still slide on an edge. On a fixed
+                // surface the slide must dominate the normal impact as
+                // well as the fastest corner. A belt drives the slide
+                // independently of the fall.
+                let relative = b.velocity.linear[body.body] - b.velocity.linear[deck.body];
+                let rim = b.velocity.spin[body.body].length() * size.length();
+                let impact = if b.velocity.linear[deck.body] == Vec3::ZERO { relative.y.abs() } else { 0.0 };
+                if manifold.len == 4 || relative.with_y(0.0).length() > rim + impact { return None; }
+            }
+            if manifold.len == 4 {
+                cache.face_first = face::level_corner(a, c, manifold.normal).unwrap_or_else(|| {
+                    if n.y != 1.0 || axes.y_axis.y.abs() < axes.y_axis.abs().max_element() { return 0; }
+                    // A tilted rectangle can cut both sides of a corner. Pick
+                    // the first triangle on the clipped face in deck space.
+                    let mut vertices = [Vec3::ZERO; 4];
+                    let mut seen = 0;
+                    for p in &manifold.points {
+                        let v = body.pose.rot.transpose() * (p.pos - body.pose.pos);
+                        let index = usize::from(v.x > 0.0) + 2 * usize::from(v.z > 0.0);
+                        let clipped = local * (p.pos - deck.pose.pos);
+                        vertices[index] = Vec3::new(clipped.x, -p.depth, clipped.z);
+                        seen |= 1 << index;
+                    }
+                    if seen == 15 { face::first_corner(&vertices) } else { 0 }
+                });
+            }
         }
     }
     let warm = if cache.len != 0 && cache.face_dt > 0.0 { dt / cache.face_dt } else { 0.0 };
@@ -195,12 +204,7 @@ impl Sample {
             let slip = incident - n * approach;
             let speed = slip.length();
             let sliding = speed > 1.0;
-            // The two sticking bounds act independently. Align them with
-            // the projection of a world axis, including on sloping edges.
-            let tangent = if sliding { slip / speed } else {
-                let axis = [Vec3::X, Vec3::Y, Vec3::Z][n.abs().min_position()];
-                n.cross(axis).normalize()
-            };
+            let tangent = if sliding { slip / speed } else { face::sticking_axis(n) };
             let basis = Mat3::from_cols(n, tangent, n.cross(tangent));
             let point = Point { ends, arms, basis, sliding };
             let rebound = if approach <= -BOUNCE_SPEED { -approach * elasticity } else { 0.0 };

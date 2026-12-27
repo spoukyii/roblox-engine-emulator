@@ -88,6 +88,9 @@ pub struct Touch {
 
 impl Touch {
     #[doc(hidden)]
+    pub fn touching_at_start(&self, frame: u64) -> bool { self.early_end_frame == Some(frame) }
+
+    #[doc(hidden)]
     pub fn restart(&mut self, transitions: &mut Vec<(bool, PartPair, u8)>) {
         if !self.open { return; }
         if self.can_report && self.reported != 0 {
@@ -184,12 +187,13 @@ impl TouchPairs {
                 touch.early_end_frame = Some(frame);
                 self.early_end_frame = Some(frame);
             }
-            if !touch.open {
-                touch.open = true;
+            // A solid contact carried into this callback may separate
+            // more than once. Reopening it does not make it a new arrival.
+            if (!touch.open || report_now && touch.reported == 0) && (sensor || !touch.touching_at_start(frame)) {
                 touch.began = frame;
             }
+            touch.open = true;
             if report_now && touch.reported != BOTH_ENDS {
-                if touch.reported == 0 { touch.began = frame; }
                 self.transitions.push((true, (a, b), BOTH_ENDS ^ touch.reported));
                 touch.reported = BOTH_ENDS;
             }
@@ -238,7 +242,7 @@ impl TouchPairs {
     pub fn gap(&mut self, pair: PartPair, depth: f32, frame: u64, sensor: bool, can_report: bool, sample: TouchSample) {
         let Some(edge) = self.find([pair.0, pair.1]) else { return };
         let touch = &mut self.edges[edge];
-        if !sensor && sample == TouchSample::Published && touch.early_end_frame != Some(frame) { return; }
+        if !sensor && sample == TouchSample::Published && !touch.touching_at_start(frame) { return; }
         // A contact first reported in this callback is settled at
         // publication. A returning pair can have a gap between starts.
         if !sensor && sample == TouchSample::Step && touch.began == frame { return; }

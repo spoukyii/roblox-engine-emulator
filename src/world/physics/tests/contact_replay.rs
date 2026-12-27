@@ -113,9 +113,8 @@ fn an_interrupted_impact_samples_the_cell_at_the_end_of_travel() {
     "#);
 }
 
-#[test]
-fn the_first_domino_recontacts_the_chain_between_coarse_starts() {
-    let scene = Scene::start(0, r#"
+fn tip_first_domino(phase: u8, starts: [u8; 14]) -> Scene {
+    let scene = Scene::start(phase, r#"
         local slab = Instance.new("Part")
         slab.Anchored, slab.Position, slab.Size = true, Vector3.new(0,-.5,0), Vector3.new(120,1,80)
         slab.Parent = workspace
@@ -125,11 +124,31 @@ fn the_first_domino_recontacts_the_chain_between_coarse_starts() {
             p.Name, p.Parent = "Tile" .. i, workspace
         end
     "#);
-    for _ in 0..14 { scene.step(4); }
+    for ticks in starts { scene.step(ticks); }
     scene.run(r#"
         local p = workspace.Tile1
         p:ApplyImpulseAtPosition(p.CFrame.RightVector * p.AssemblyMass * 9, p.Position + Vector3.new(0,1.7,0))
     "#);
+    scene
+}
+
+#[test]
+fn the_first_domino_transfers_its_impulse_on_an_offset_clock() {
+    // Second take of games/domino-fork. Replay the recorded callback
+    // widths and compare the leading tile's motion at PH29.
+    let scene = tip_first_domino(1, [7, 5, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]);
+    for ticks in [4, 4, 4, 4, 4, 4, 5, 4, 3, 3, 5, 4, 3, 4, 5] { scene.step(ticks); }
+    scene.run(r#"
+        local p = workspace.Tile1
+        local v = p.AssemblyLinearVelocity
+        assert(math.abs(v.X - 1.729276) < .003 and math.abs(v.Y + 1.058496) < .003, tostring(v))
+        assert(math.abs(p.AssemblyAngularVelocity.Z + .728232) < .003, tostring(p.AssemblyAngularVelocity))
+    "#);
+}
+
+#[test]
+fn the_first_domino_recontacts_the_chain_between_coarse_starts() {
+    let scene = tip_first_domino(0, [4; 14]);
     for _ in 15..=26 { scene.step(4); }
     scene.step(5);
     scene.run(r#"

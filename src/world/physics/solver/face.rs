@@ -118,15 +118,21 @@ pub(super) fn first_corner(vertices: &[Vec3; 4]) -> u8 {
     (if area(left) > area(left ^ 3) { left ^ 3 } else { left }) as u8
 }
 
+// Sticking friction clamps two components independently. Use a
+// consistent tangent frame on a face and between two rolling bodies.
+pub(super) fn sticking_axis(n: Vec3) -> Vec3 {
+    n.cross(Vec3::AXES[n.abs().min_position()]).normalize()
+}
+
 pub(super) fn slip_slop(slip: f32) -> f32 {
     SLOP - (SLOP - 0.0001) * (slip - 1.0).clamp(0.0, 20.0) / 19.0
 }
 
-pub(super) fn sphere_slop(slip: f32, spin: Vec3, plane: bool) -> f32 {
+pub(super) fn sphere_slop(slip: f32, spin: Vec3, rolling: bool) -> f32 {
     // The bank and lane recordings separate sliding from rolling.
     // After sticking, the depth bound uses the total spin, including
     // the component about the plane normal.
-    if plane && slip <= 1.0 && spin != Vec3::ZERO { SLOP.min(9.815 / spin.length_squared()) }
+    if rolling && slip <= 1.0 && spin != Vec3::ZERO { SLOP.min(9.815 / spin.length_squared()) }
     else { slip_slop(slip) }
 }
 

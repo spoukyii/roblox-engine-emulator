@@ -135,6 +135,30 @@ pub struct Contacts {
     touched: Vec<usize>,
 }
 
+// Box pairs struck on the side can transmit the impact through their
+// supports. A tall slab has a preferred tipping edge. Until it goes
+// over that edge, the floor and the adjacent slab act independently.
+fn side_impact(a: &Pose, x: Vec3, b: &Pose, y: Vec3) -> bool {
+    if x.y <= x.x.min(x.z) || y.y <= y.x.min(y.z) { return false; }
+    let up_a = (a.rot.transpose() * Vec3::Y).abs();
+    let up_b = (b.rot.transpose() * Vec3::Y).abs();
+    if (a.pos.y - b.pos.y).abs() >= x.dot(up_a).min(y.dot(up_b)) { return false; }
+
+    let slab = |h: Vec3| h.y > h.x.max(h.z) && h.x != h.z;
+    if !slab(x) && !slab(y) { return true; }
+    let parallel = |u: Vec3, v: Vec3| u.dot(v).abs() >= 1.0 - 2.0 * f32::EPSILON;
+    // The same horizontal edge can be local X on one box and Z on the other.
+    if ![a.rot.x_axis, a.rot.z_axis].into_iter().any(|axis| parallel(axis, b.rot.x_axis) || parallel(axis, b.rot.z_axis)) {
+        return false;
+    }
+
+    // One slab is still upright and the vertical through the centre
+    // of at least one slab falls outside its local base.
+    let upright = |axis: Vec3| axis.y.abs() == axis.abs().max_element();
+    let tipped = |up: Vec3, half: Vec3| up.x * half.y > up.y * half.x || up.z * half.y > up.y * half.z;
+    (upright(a.rot.y_axis) || upright(b.rot.y_axis)) && (tipped(up_a, x) || tipped(up_b, y))
+}
+
 impl Contacts {
     /// A moving part striking a loose box shares impulses with both floor
     /// supports. Select whole connected components before narrowphase
@@ -155,13 +179,8 @@ impl Contacts {
             match (&a.shape, &c.shape) {
                 (Shape::Ball { .. }, Shape::Box { .. }) | (Shape::Box { .. }, Shape::Ball { .. }) => true,
                 (Shape::Box { half: x }, Shape::Box { half: y }) => {
-                    // Side impacts on upright blocks share the floor rows
-                    // with the blow that tips them. A load-bearing stack
-                    // still uses the ordinary support manifold.
-                    let height = |rot: glam::Mat3, half: Vec3| half.dot((rot.transpose() * Vec3::Y).abs());
                     b.meta[a.body].driven_rate.slider || b.meta[c.body].driven_rate.slider
-                        || x.y > x.x.min(x.z) && y.y > y.x.min(y.z)
-                            && (a.pose.pos.y - c.pose.pos.y).abs() < height(a.pose.rot, *x).min(height(c.pose.rot, *y))
+                        || side_impact(&a.pose, *x, &c.pose, *y)
                 }
                 _ => false,
             }
@@ -183,6 +202,9 @@ impl Contacts {
             let (a, c) = (&b.shapes[p.0], &b.shapes[p.1]);
             let root = regions.root(if mobile(a.body) { a.body } else { c.body });
             self.mixed[root] |= mixed(p);
+            // Coincident centres (e.g. a detached root and torso) have
+            // no impact direction. Keep the whole island on normal rows.
+            self.blocked[root] |= mobile(a.body) && mobile(c.body) && a.pose.pos == c.pose.pos;
             for shape in [a, c] {
                 let id = shape.body;
                 let meta = &b.meta[id];

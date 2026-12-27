@@ -19,7 +19,7 @@ struct Start {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct Samples {
-    predicted: Vec<(usize, super::DrivenRate)>,
+    predicted: Vec<(usize, u8, super::DrivenRate)>,
     enabled: bool,
     last: Vec<Start>,
     peers: Vec<Proxy>,
@@ -64,17 +64,24 @@ impl Samples {
     }
 
     #[doc(hidden)]
-    pub fn predict(&mut self, id: usize, rate: super::DrivenRate) {
-        self.predicted.push((id, rate));
+    pub fn predict(&mut self, id: usize, previous_proxy: u8, rate: super::DrivenRate) {
+        self.predicted.push((id, previous_proxy, rate));
     }
 
     #[doc(hidden)]
     pub fn publish(&mut self, b: &mut Bodies, last_tick: usize) {
         // Only a published free flight owns its speculative rate. A hit
         // in the same callback already selected the real rate in the solver.
-        for &(id, rate) in &self.predicted {
+        for &(id, previous_proxy, mut rate) in &self.predicted {
             let m = &mut b.meta[id];
-            if !m.near && !m.held && !m.constrained && !m.contact { m.driven_rate = rate; }
+            if !m.near && !m.held && !m.constrained && !m.contact {
+                // Keep a borrowed rate acquired after prediction. An old
+                // one may already have expired when the clock restarted.
+                if m.driven_rate.stride == rate.stride && m.driven_rate.proxy_stride != previous_proxy {
+                    rate.proxy_stride = m.driven_rate.proxy_stride;
+                }
+                m.driven_rate = rate;
+            }
         }
         if self.last.is_empty() || b.awake.len() < 2 { return; }
         let mut earliest = usize::MAX;

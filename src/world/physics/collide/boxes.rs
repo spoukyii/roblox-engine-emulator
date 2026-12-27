@@ -103,9 +103,15 @@ fn oriented(a: Vec3, pa: &Pose, b: Vec3, pb: &Pose, margin: f32, out: &mut Manif
             }
         }
     }
+    let clip_a = |i: usize, out: &mut Manifold| {
+        face_contacts(a, Incident { half: b, rot: r, offset: t }, (i, if t[i] > 0.0 { 1.0 } else { -1.0 }), pa, false, margin, out)
+    };
+    let clip_b = |i: usize, out: &mut Manifold| {
+        face_contacts(b, Incident { half: a, rot: rt, offset: -ta }, (i, if ta[i] > 0.0 { -1.0 } else { 1.0 }), pb, true, margin, out)
+    };
     match axis {
-        Axis::A(i) => face_contacts(a, Incident { half: b, rot: r, offset: t }, (i, if t[i] > 0.0 { 1.0 } else { -1.0 }), pa, false, margin, out),
-        Axis::B(i) => face_contacts(b, Incident { half: a, rot: rt, offset: -ta }, (i, if ta[i] > 0.0 { -1.0 } else { 1.0 }), pb, true, margin, out),
+        Axis::A(i) => clip_a(i, out),
+        Axis::B(i) => clip_b(i, out),
         Axis::Edge(i, j) => {
             let u = Vec3::AXES[i];
             let v = r.col(j);
@@ -117,7 +123,29 @@ fn oriented(a: Vec3, pa: &Pose, b: Vec3, pb: &Pose, margin: f32, out: &mut Manif
             let n = cross * (cross.dot(t).signum() / det.sqrt());
             let m = rt * (-n);
             let scale = a.max_element() + b.max_element();
-            if (da[ia].min(db[ib]) - depth) <= 0.0001 * scale
+            // With nearly parallel edges an axis tie can leave one
+            // off-centre witness on a face supporting both ends.
+            let gap = da[ia].min(db[ib]) - depth;
+            let tied = gap <= 0.0001 * scale;
+            if tied && (0..3).any(|k| r.col(k).abs().max_element() > 1.0 - 2.0 * f32::EPSILON) {
+                let mut patch = Manifold::default();
+                let (hit, edge) = if da[ia] <= db[ib] {
+                    (clip_a(ia, &mut patch), pb.rot.col(j))
+                } else {
+                    (clip_b(ib, &mut patch), pa.rot.col(i))
+                };
+                if hit == Some(true) && patch.len == 2 {
+                    // Use the clipped edge only when the axis difference
+                    // fits within the depth variation along that edge.
+                    let [p, q, ..] = patch.points;
+                    let span = q.pos - p.pos;
+                    if gap <= (p.depth - q.depth).abs() && span.cross(edge).length_squared() <= 1e-6 * span.length_squared() {
+                        *out = patch;
+                        return Some(true);
+                    }
+                }
+            }
+            if tied
                 && n.cross(Vec3::AXES[n.abs().max_position()]).length_squared() < 1e-6
                 && m.cross(Vec3::AXES[m.abs().max_position()]).length_squared() < 1e-6 {
                 let (sa, sb) = (Shape::Box { half: a }, Shape::Box { half: b });
