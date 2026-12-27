@@ -26,7 +26,7 @@ pub(crate) fn stage(scene: &mut Physics, state: &State, frame: Frame<'_>, sleep_
         && r.binding.body.is_none_or(|i| activity.only_rider(i) != Some(r.id)))) { return; }
     let slices = &mut batch.slices;
     let Some(can_wake) = slices.separate(b, rigs, loose, frame, &batch.mixed) else { return };
-    let mut step = Step { state, b, frame, decay: motion::turn_decay(H), platform: None, turned: batch.turned };
+    let mut step = Step { state, b, frame, decay: motion::turn_decay(H), platform: None, turned: batch.turned, adaptive: translation.adaptive() };
     let slice = frame.schedule.slice;
     slices.goals.clear();
     for (index, r) in rigs.iter_mut().enumerate() {
@@ -77,6 +77,9 @@ impl SlicesInMotion for Slices {
         }
         for ((_, w), goal) in self.selected[start..].iter_mut().zip(&self.goals[start..]) {
             w.spin = torque(w.spin, inverse(w), *goal);
+        }
+        for (_, w) in &mut self.selected {
+            if let Some(speed) = w.yaw { w.spin = glam::Vec3::Y * speed; }
         }
         self.selected.retain(|(_, w)| w.spin.is_finite() && w.linear.is_finite());
     }

@@ -42,6 +42,7 @@ impl ControllersInMotion for Controllers {
                     r.lowering = (drive.clearance < previous.clearance && previous.clearance <= drive.material_reach(true) && r.floor.is_some())
                         .then_some(r.floor_part).flatten();
                     r.onset = r.lowering.is_some() || drive.clearance > previous.clearance && r.support_speed.is_some();
+                    r.rise = (r.onset && r.lowering.is_none()).then_some(0);
                 } else { r.onset = false; }
                 r.pair_speed = None;
                 if previous.state != drive.state || previous.root != drive.root {
@@ -69,12 +70,15 @@ impl ControllersInMotion for Controllers {
                     relative: Vec3::ZERO, changed: false, reported_speed: 0.0, pushed: None, root_arm: Vec3::ZERO,
                     binding: activity::Binding::default(), first_observation: None,
                     parts_frame: None,
-                    support_speed: None, impulse_lift: None, lowering: None, onset: false, pair_speed: None, turning: motion::Turning::default(),
+                    support_speed: None, impulse_lift: None, lowering: None, onset: false, pair_speed: None, rise: None,
+                    rate: translation::Rate::default(), turning: motion::Turning::default(),
                     settings_dirty: false, input_frame: state.sched.frame,
                 });
                 self.translation.added(self.rigs.len());
                 self.watch_root(self.rigs.len() - 1, None);
-                if drive.walk.direction != Vec3::ZERO || drive.state == JUMPING { rows::wake(state, input.root); }
+                // Reattaching the controller restores the suspension, even
+                // when the passive assembly settled with no movement input.
+                rows::wake(state, input.root);
             }
         }
     }

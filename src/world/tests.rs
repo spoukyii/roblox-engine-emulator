@@ -8804,7 +8804,10 @@ fn rigid_physics_overlap_corrects_pose_at_the_measured_rate_with_zero_velocity()
     crate::scheduler::step(&lua, &engine, Some(1.0 / 240.0)).unwrap();
     run(&lua, &engine, r#"
         assert(math.abs(workspace.Ball.Position.Y - 1.79925) < 0.00001, tostring(workspace.Ball.Position))
-        assert(math.abs(workspace.Block.Position.Y - 1.81204) < 0.00002, tostring(workspace.Block.Position))
+        -- Studio 0.751, all four birth phases. The off-centre correction
+        -- comes from the ordered four-point solve and imparts no velocity.
+        local position = workspace.Block.Position
+        assert((position - Vector3.new(11.9999228, 1.8120811, -0.000755377)).Magnitude < 0.000002, tostring(position))
         assert(workspace.Ball.AssemblyLinearVelocity == Vector3.zero and workspace.Block.AssemblyLinearVelocity == Vector3.zero)
     "#);
     for _ in 0..55 { crate::scheduler::step(&lua, &engine, Some(1.0 / 60.0)).unwrap(); }
@@ -8975,8 +8978,11 @@ fn rigid_physics_unrelated_edits_preserve_contacts_and_sleep_bit_for_bit() {
 
 #[test]
 fn rigid_physics_gravity_changes_recheck_sleeping_islands_in_the_workspace() {
-    for run_context in [crate::RunContext::Client, crate::RunContext::Server] {
-        check_with(Options { physics: true, mode: "play".into(), run_context, local_player: false, ..Options::default() }, r#"
+    // Studio 0.751.1605, server-owned 2 x 2 x 2 bodies. The wake uses the
+    // coarsest grid through the write, then rejoins the shared 60 Hz grid.
+    // Values at ticks 4, 60, 64, 120 and 124 after writing gravity = 24.
+    let source = r#"
+        local y4, v60, v64, v120, v124 = EXPECTED
         game:GetService("Players").CharacterAutoLoads = false
         workspace.Gravity = 0
         local other = Instance.new("WorldModel", workspace)
@@ -8995,22 +9001,35 @@ fn rigid_physics_gravity_changes_recheck_sleeping_islands_in_the_workspace() {
         local elapsed = step:Wait()
         assert(workspace:GetNumAwakeParts() == 2, `count {workspace:GetNumAwakeParts()}; free speeds {solid.AssemblyLinearVelocity.Y}, {ghost.AssemblyLinearVelocity.Y}; isolated {isolated.Position.Y}`)
         assert(solid.AssemblyLinearVelocity.Y == Vector3.new(0, -0.400000006, 0).Y)
-        assert(math.abs(solid.Position.Y - 99.995) < 0.00002)
+        assert(math.abs(solid.Position.Y - y4) < 0.00002, solid.Position.Y)
         for _ = 2, 15 do elapsed += step:Wait() end
-        assert(solid.AssemblyLinearVelocity.Y == Vector3.new(0, -5.99999857, 0).Y)
+        assert(solid.AssemblyLinearVelocity.Y == Vector3.new(0, v60, 0).Y, solid.AssemblyLinearVelocity.Y)
         elapsed += step:Wait()
-        assert(solid.AssemblyLinearVelocity.Y == Vector3.new(0, -6.59999847, 0).Y)
+        assert(solid.AssemblyLinearVelocity.Y == Vector3.new(0, v64, 0).Y, solid.AssemblyLinearVelocity.Y)
         for _ = 17, 30 do elapsed += step:Wait() end
+        assert(math.abs(elapsed - 0.5) < 1e-6)
         for _, p in {solid, ghost} do
-            assert(math.abs(p.AssemblyLinearVelocity.Y + 24 * elapsed + 0.2) < 0.0001, tostring(p.AssemblyLinearVelocity))
+            assert(p.AssemblyLinearVelocity.Y == Vector3.new(0, v120, 0).Y, p.AssemblyLinearVelocity.Y)
             assert(p.Position.Y < 98)
         end
         assert(isolated.Position.Y == 100 and isolated.AssemblyLinearVelocity.Y == 0)
         workspace.Gravity = 0
-        local velocity = solid.AssemblyLinearVelocity.Y
+        -- The next start still has the previously sampled force. The one after it coasts.
         step:Wait()
-        assert(solid.AssemblyLinearVelocity.Y == velocity)
-        "#, 2.5);
+        assert(solid.AssemblyLinearVelocity.Y == Vector3.new(0, v124, 0).Y, solid.AssemblyLinearVelocity.Y)
+        step:Wait()
+        assert(solid.AssemblyLinearVelocity.Y == Vector3.new(0, v124, 0).Y)
+    "#;
+    for (phase, expected) in [
+        (0, "99.9933319, -6.00000095, -6.40000105, -11.99999714, -12.39999676"),
+        (1, "99.9958344, -5.99999666, -6.69999647, -12.29999256, -12.69999218"),
+        (2, "99.9950027, -5.99999857, -6.59999847, -12.19999504, -12.59999466"),
+        (3, "99.9958344, -5.99999666, -6.49999666, -12.09999275, -12.49999237"),
+    ] {
+        for run_context in [crate::RunContext::Client, crate::RunContext::Server] {
+            check_with_phase(Options { physics: true, mode: "play".into(), run_context, local_player: false, ..Options::default() },
+                Some(phase), &source.replace("EXPECTED", expected), 2.5);
+        }
     }
 }
 
@@ -9198,7 +9217,7 @@ fn rigid_physics_touch_reentry_and_grid_moves_share_the_script_boundary() {
 }
 
 #[test]
-fn rigid_physics_listener_rechecks_a_sleeping_contact_in_an_idle_world() {
+fn rigid_physics_listener_wakes_a_sleeping_contact_in_an_idle_world() {
     check_with(Options { physics: true, mode: "play".into(), ..Options::default() }, r#"
         local post = game:GetService("RunService").PostSimulation
         local floor = Instance.new("Part")
@@ -9220,8 +9239,14 @@ fn rigid_physics_listener_rechecks_a_sleeping_contact_in_an_idle_world() {
         floor.TouchEnded:Connect(finish)
         post:Wait()
         assert(began == 2 and ended == 2, tostring(began) .. "/" .. tostring(ended))
+        -- Adding the floor's first listener wakes the load on both the
+        -- client and server. Subsequent starts keep the same contact.
+        assert(workspace:GetNumAwakeParts() == 1)
+        assert(math.abs(ball.AssemblyLinearVelocity.Y + 0.00327) < 0.00001)
+        for i = 1, 34 do post:Wait() end
+        assert(began == 2 and ended == 2)
         assert(workspace:GetNumAwakeParts() == 0)
-    "#, 2.0);
+    "#, 2.5);
 }
 
 #[test]
@@ -9925,8 +9950,10 @@ fn rigid_physics_a_welded_fuselage_reaches_its_next_pose_before_the_runway_impac
         workspace.Gravity = 19.62
         body.AssemblyLinearVelocity = Vector3.new(31,-25.1789856,0)
         step:Wait()
-        assert(math.abs(body.Position.Y - 0.210597992) < 0.00001, tostring(body.Position))
-        assert(math.abs(body.AssemblyLinearVelocity.Y + 25.5059853) < 0.00001)
+        -- Studio 0.751.1605 at phase zero keeps the previous gravity sample
+        -- even with a simultaneous AssemblyLinearVelocity write.
+        assert(math.abs(body.Position.Y - 0.216047943) < 0.00001, tostring(body.Position))
+        assert(math.abs(body.AssemblyLinearVelocity.Y + 25.1789856) < 0.00001)
         step:Wait()
         assert(body.AssemblyLinearVelocity.Y > 0)
     "#, 0.5);
@@ -10092,6 +10119,7 @@ fn a_free_assembly_falls_under_gravity() {
         Weld.Part0, Weld.Part1 = Free, Welded
         Weld.Parent = Free
         local Colliding = part("Colliding", false, true, 500)
+        local Ghost = part("Ghost", false, false, 500)
         local Anchored = part("Anchored", true, false, 500)
         local Held = part("Held", false, false, 500)
         local HeldTo = part("HeldTo", true, false, 600)
@@ -10102,7 +10130,7 @@ fn a_free_assembly_falls_under_gravity() {
         local World = Instance.new("WorldModel")
         World.Parent = workspace
         Elsewhere.Parent = World
-        for _, P in { Free, Welded, Colliding, Anchored, Held, HeldTo } do
+        for _, P in { Free, Welded, Colliding, Ghost, Anchored, Held, HeldTo } do
             P.Parent = workspace
         end
         local Fired = 0
@@ -10120,7 +10148,11 @@ fn a_free_assembly_falls_under_gravity() {
             assert(P.Position.Y == 500, P.Name .. " moved")
         end
         if rigidPhysics then
-            assert(math.abs((500 - Colliding.Position.Y) - Drop) < 0.01, "collidable part did not follow free flight")
+            -- Studio advances the two singletons identically. The taller
+            -- welded assembly can stay on a slower clock as it gains speed.
+            assert(math.abs((500 - Colliding.Position.Y) - 0.5 * workspace.Gravity * T * T) < 4)
+            assert(Colliding.Position.Y == Ghost.Position.Y, "collidable part did not follow free flight")
+            assert(Colliding.AssemblyLinearVelocity.Y == Ghost.AssemblyLinearVelocity.Y)
         else
             assert(Colliding.Position.Y == 500, "collidable part moved")
         end

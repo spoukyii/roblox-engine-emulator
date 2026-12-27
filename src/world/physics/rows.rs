@@ -123,12 +123,27 @@ impl RateChange {
     /// Holds the fine rate until the first coarse start at least 60 slots away, on the body's own grid. Asked again during
     /// the hold, it keeps its original deadline.
     pub fn hold_fine(first: usize, previous: Option<Self>) -> Self {
-        if let Some(change) = previous && change.before <= 1 && first < change.tick {
+        Self::hold(first, previous, 1)
+    }
+
+    /// A velocity write starts work in the current slot. Select the coarsest rate
+    /// containing that slot on the assembly's grid (Studio 0.751, events/touch-interest).
+    pub fn aligned_start(first: usize, previous: Option<Self>) -> Option<Self> {
+        let phase = previous.map_or(0, |change| change.tick);
+        match first.wrapping_sub(phase) & 3 {
+            0 => previous,
+            2 => Some(Self::hold(first, previous, 2)),
+            _ => Some(Self::hold_fine(first, previous)),
+        }
+    }
+
+    fn hold(first: usize, previous: Option<Self>, before: usize) -> Self {
+        if let Some(change) = previous && change.before <= before && first < change.tick {
             return change;
         }
         let earliest = first.saturating_add(60);
         let phase = previous.map_or(0, |change| change.tick);
-        Self { tick: earliest.saturating_add(phase.wrapping_sub(earliest) & 3), before: 1 }
+        Self { tick: earliest.saturating_add(phase.wrapping_sub(earliest) & 3), before }
     }
 }
 
@@ -160,12 +175,16 @@ impl Clock {
     }
 
     /// A body launched on the half grid can take one half step before its first coarse boundary.
-    pub fn flight_start(self, tick: usize, early_half_step: bool) -> Option<usize> {
+    pub fn flight_start(self, tick: usize, early_half_step: bool, previous: usize) -> Option<usize> {
         if early_half_step && let Some(change) = self.rate_change
             && change.before == 1 && tick < change.tick && change.tick - tick <= 2 {
             return (self.stride == 1 || change.tick - tick == 2).then_some(self.stride.min(2));
         }
-        self.starting(tick)
+        // An upward flight can slow through a boundary before the next coarser slot.
+        // Keep the old grade until that slot rather than skipping part of the ascent.
+        self.starting(tick).or_else(|| {
+            (previous < self.stride && tick.wrapping_sub(self.phase()).is_multiple_of(previous)).then_some(previous)
+        })
     }
 
     /// Physical widths and counts in time order.
@@ -286,7 +305,8 @@ impl DriveSamples {
 
     /// Restitution samples motion before a script impulse on the first physical solve. A
     /// contact reached on a later interval sees the full velocity from the earlier impulse.
-    pub(super) fn at_physical_start(&self, body: BodyId, root: InstanceId, tick: usize) -> Option<(Vec3, Vec3)> {
+    #[doc(hidden)]
+    pub fn at_physical_start(&self, body: BodyId, root: InstanceId, tick: usize) -> Option<(Vec3, Vec3)> {
         if self.active.is_empty() { return None; }
         let sample = self.sample(body, root, tick)?;
         (tick.wrapping_sub(sample.tick) == sample.window - sample.stride).then_some(sample.delta)
@@ -462,7 +482,7 @@ impl Row {
         rows
     }
 
-    /// Use the measured joint mass and angular response in this bilateral row's pose block.
+    /// Use the measured joint mass and angular response for the pose solve.
     pub fn use_joint_pose_mass(&mut self) { self.joint_pose_mass = true; }
 
     /// Three bilateral point rows authored at a common midpoint, in an orthonormal basis.

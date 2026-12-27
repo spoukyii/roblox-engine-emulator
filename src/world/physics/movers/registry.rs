@@ -9,7 +9,7 @@ use super::{axes::{End, Frame, Pair}, properties::{Keys, Props}, rocket::Flight,
 
 #[doc(hidden)]
 pub use r_engine_kinds::world::physics::movers::registry::in_kinds;
-use in_kinds::{Launch, Suspended};
+use in_kinds::Launch;
 
 #[doc(hidden)]
 pub type Movers = Rc<RefCell<Registry>>;
@@ -163,7 +163,7 @@ pub struct Registry {
     #[doc(hidden)]
     pub check_reached: Vec<(usize, InstanceId)>,
     #[doc(hidden)]
-    pub suspended: FxHashMap<InstanceId, Suspended>,
+    pub suspended: FxHashMap<InstanceId, (InstanceId, Startup)>,
     /// Registry index, first row in this source’s solved slice, and row count.
     #[doc(hidden)]
     pub feedback_rows: Vec<(usize, usize, usize)>,
@@ -236,9 +236,9 @@ impl Registry {
         let Some(binding) = binding.filter(|_| kind != Kind::RocketPropulsion || launch.fired) else {
             if kind.modern() && !props.boolean(self.layout.keys.enabled)
                 && let Some(&index) = self.by_id.get(&id) {
-                let entry = &self.entries[index];
-                if let Some(startup) = &entry.startup {
-                    self.suspended.insert(id, (entry.binding.first.part, startup.starts));
+                let entry = &mut self.entries[index];
+                if let Some(startup) = entry.startup.take() {
+                    self.suspended.insert(id, (entry.binding.first.part, startup));
                 }
             }
             self.remove(state, id);
@@ -271,11 +271,9 @@ impl Registry {
             let index = self.entries.len();
             self.by_id.insert(id, index);
             self.activity.subscribe(id, binding);
-            let starts = match self.suspended.remove(&id) {
-                Some((part, starts)) if part == binding.first.part => starts,
-                _ => 0,
-            };
-            let startup = kind.sampled_drive().then(|| Startup::from_starts(starts));
+            let startup = kind.sampled_drive().then(|| self.suspended.remove(&id)
+                .filter(|(part, _)| *part == binding.first.part)
+                .map(|(_, startup)| startup).unwrap_or_default());
             self.entries.push(Entry { id, binding, membership: Membership::default(), drive, flight, startup });
             index
         };

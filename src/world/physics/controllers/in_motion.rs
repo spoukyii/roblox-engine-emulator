@@ -37,15 +37,19 @@ impl DriveInMotion for Drive {
                 // It comes to rest a hundredth of the offset lower, but one at the offset already stays there (recording
                 // physics-probes/eng-phys/ground_offset/2026-12-17-060246-6fdfaa).
                 let missing = offset * REST - height;
-                let rise = if height > offset { missing / body.dt } else { (missing * RISE).min(missing / body.dt).max(0.0) };
+                // The support stops motion into the floor. Its two tangents below govern motion up and down slopes.
+                let fall = if height > offset { slope * missing / body.dt } else { 0.0 };
                 let bounds = [0.0, f32::INFINITY];
-                match floor {
+                let mut support = match floor {
                     Some(floor) => {
                         links.push((body.id, floor));
-                        rows.push(Row::point([floor, body.id], [point - step.centre(floor), Vec3::ZERO], up, rise, bounds));
+                        Row::point([floor, body.id], [point - step.centre(floor), Vec3::ZERO], normal, fall, bounds)
                     }
-                    None => rows.push(Row::single(body.id, Jacobian { linear: up, angular: Vec3::ZERO }, rise + up.dot(carried), bounds)),
-                }
+                    None => Row::single(body.id, Jacobian { linear: normal, angular: Vec3::ZERO }, fall + normal.dot(carried), bounds),
+                };
+                // Studio 0.751 raises even a stationary root in zero gravity without launching it.
+                support.position_target = Some(slope * (missing / body.dt).clamp(0.0, RISE));
+                rows.push(support);
                 // (a root out of reach of its offset stands on nothing: no friction)
                 if missing < -0.5 { return self.upright(step, rows, body, balance, GROUND_BALANCE, Turn { speed: turn, torque: f32::INFINITY }, GROUND_TURN, false); }
                 // (as fast up or down a slope as on the level, and gaining speed with the square of the friction it stops with:
@@ -86,7 +90,7 @@ impl DriveInMotion for Drive {
                 let back = (-look).reject_from_normalized(up).try_normalize().unwrap_or(normal);
                 let into = -level.dot(back);
                 body.push_along(step, rows, &[Vec3::X, Vec3::Y, Vec3::Z], level + back * into + up * into + carried, force);
-                body.align(step, rows, root_up, up, balance, GROUND_BALANCE);
+                body.align(step, rows, root_up, up, balance, CLIMB_BALANCE);
                 body.push(rows, angular(body, up, 0.0, balance.torque));
             }
             Control::Swim { pitch, roll } => {
@@ -101,9 +105,14 @@ impl DriveInMotion for Drive {
                 // (nor one straight behind it: an upright root told to face +Z only pitches, recording
                 // physics-probes/eng-phys/swim_turning/2026-12-17-075127-263303)
                 let angle = |x: f32, y: f32| if y.abs() > 1e-3 { y.atan2(x) } else { 0.0 };
-                let (pitched, rolled) = self.facing.map_or((0.0, 0.0), |facing| {
+                let (pitched, rolled, pitch) = self.facing.map_or((0.0, 0.0, pitch), |facing| {
                     let (top, right) = (own(facing), own(facing.cross(up)));
-                    (angle(top.y, top.z), angle(right.x, right.y))
+                    // Studio 0.751: a moving swimmer turns at 0.105 degrees but holds at 0.101.
+                    // Brake both heading axes within tolerance, still subject to PitchMaxTorque.
+                    if top.y >= 0.1_f32.to_radians().cos() {
+                        return (0.0, 0.0, Turn { speed: f32::INFINITY, ..pitch });
+                    }
+                    (angle(top.y, top.z), angle(right.x, right.y), pitch)
                 });
                 let (tilted, back) = (body.rot.x_axis.dot(up), body.rot.z_axis.dot(up));
                 let level = if tilted.abs() > 1e-3 { tilted.atan2(back) } else { 0.0 };

@@ -409,6 +409,7 @@ fn start_over(state: &mut State, node: InstanceId, with_model: bool) {
     let humanoids = &mut state.humanoids;
     let kept = humanoids.kept.entry(node).or_default();
     (kept.state, kept.fresh, kept.owned, kept.healthy, kept.asked) = (RUNNING, true, false, [false; 2], None);
+    kept.floor_sampled = false;
     (kept.neck, kept.necked) = (false, false);
     if !kept.placed {
         kept.placed = true;
@@ -620,7 +621,23 @@ fn step_one(engine: &Rc<Engine>, names: &Names, id: InstanceId, delta: f64) -> b
         let root = stepped_root(state, reflection, names, id);
         let physical = state.humanoids.control.clone().and_then(|control| {
             let water = in_water(state, reflection, names, id);
-            control.borrow_mut().feedback(id, delta as f32, water)
+            let mut controls = control.borrow_mut();
+            let i = controls.index(id)?;
+            let rig = &mut controls.rigs[i];
+            rig.feedback.age += delta as f32;
+            // Studio charges the landing callback too. With 5, 3, 4
+            // fine ticks it returns on the third callback. At one tick
+            // the rounded countdown keeps Landed for twelve callbacks.
+            if rig.drive.state != LANDED { rig.feedback.landing = 0.05; }
+            rig.feedback.landing -= delta as f32;
+            rig.feedback.water = water;
+            let mut sample = rig.feedback;
+            if matches!(rig.drive.state, FREEFALL | FLYING) && rig.in_range
+                && let Some(v) = state.dom.raw_get(rig.drive.root, names.velocity).and_then(frame::vector_of)
+            {
+                sample.ground |= v.y <= rig.floor_velocity.y;
+            }
+            Some(sample)
         });
         let remote = if engine.options.physics && engine.loopback.borrow().is_some() && let Some(part) = root {
             let body = super::joints::grid_root(state, reflection, part);
@@ -635,7 +652,7 @@ fn step_one(engine: &Rc<Engine>, names: &Names, id: InstanceId, delta: f64) -> b
         }
         let chair = if engine.options.physics && remote && let Some(root) = root {
             let (r15, legs) = rig_parts(state, reflection, names, id);
-            super::physics::humanoid::observe_replica(engine, state, id, root, r15, legs)
+            super::physics::humanoid::observe_floor(engine, state, id, root, r15, legs)
         } else { frame.physical.and_then(|f| f.seat) };
         (frame, chair)
     };
@@ -1114,6 +1131,7 @@ fn sync_controller(engine: &Engine, names: &Names, id: InstanceId, root: Option<
     let kept = &state.humanoids.kept[&id];
     let machine = kept.state;
     let can_support = machine != FREEFALL || kept.enabled(LANDED);
+    let sampled_before_step = kept.floor_sampled;
     let (direction, strength) = if kept.walk.is_some() {
         let part = state.dom.raw_get(id, names.walk_to_part).and_then(Value::as_instance).filter(|&p| state.dom.get(p).is_some());
         let pos = Vec3::from(frame::affine_of(state.dom.raw_get(root, names.cframe)).translation);
@@ -1126,6 +1144,9 @@ fn sync_controller(engine: &Engine, names: &Names, id: InstanceId, root: Option<
     let walk = if direction == Vec3::ZERO { WalkInput { face, ..WalkInput::default() } } else { WalkInput { direction, strength, face } };
     if !control.borrow_mut().update_input(state, id, root, machine, walk, can_support) {
         let (is_r15, legs) = rig_parts(state, &engine.reflection, names, id);
+        if sampled_before_step && control.borrow().index(id).is_none() {
+            super::physics::humanoid::observe_floor(engine, state, id, root, is_r15, legs);
+        }
         let input = super::physics::humanoid::Input { id, root, state: machine, can_support, walk, legs, is_r15,
             power_mode: state.dom.boolean(id, names.use_jump_power) != Some(false), jump: jump_power(state, names, id) as f32 };
         control.borrow_mut().sync(engine, state, input);
@@ -1597,6 +1618,26 @@ pub(super) fn install(engine: &Rc<Engine>) {
             let hooks = engine.hooks.borrow();
             core::raw_set_unsignalled(&mut engine.state.borrow_mut(), &engine.reflection, &hooks, id, name, value);
             Ok(())
+        }));
+    }
+    if engine.options.physics && let (Some(floor), Some(air)) = (reflection.name_id("FloorMaterial"), reflection.enum_item("Material", "Air")) {
+        let n = names.clone();
+        behaviors.add_getter(humanoid, floor, getter(move |lua, engine, id| {
+            let mut state = engine.state.borrow_mut();
+            // Studio 0.751: two riders created with a new floor in PreSimulation
+            // read Air and Concrete at PostSimulation. Only the first had read
+            // the property before physics. Neither had a suspension force yet.
+            if let Some(k) = state.humanoids.kept.get_mut(&id)
+                && k.placed && k.fresh && !std::mem::replace(&mut k.floor_sampled, true)
+                && state.dom.boolean(id, n.evaluate) != Some(false)
+                && let Some(root) = root_of(&state, &engine.reflection, &n, id)
+            {
+                let (r15, legs) = rig_parts(&state, &engine.reflection, &n, id);
+                super::physics::humanoid::observe_floor(engine, &mut state, id, root, r15, legs);
+            }
+            let material = state.dom.raw_get(id, floor).and_then(Value::as_enum).unwrap_or(air);
+            drop(state);
+            Ok(enum_item_value(lua, engine, material)?)
         }));
     }
     if let Some(root) = reflection.name_id("RootPart") {

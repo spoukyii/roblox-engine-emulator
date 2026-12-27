@@ -177,3 +177,32 @@ fn a_rod_stops_at_its_limit_angle() {
         near(math.deg(math.atan2(b.Position.Y - 40, b.Position.X)), 30, 1.5)
     "#);
 }
+
+/// Studio 0.751, centred two-stud cubes spinning at 2 rad/s. At either attachment the first stop leaves
+/// about 0.79 rad/s of spin and 0.79 studs/s of sideways travel, even when the rod is five times as long.
+#[test]
+fn a_rod_cone_trades_spin_for_tangential_speed_at_either_end() {
+    check(r#"
+        local function spin(length, swap)
+            local a, b, rod, u, v = pair("RodConstraint", true, CFrame.Angles(0, math.pi, 0))
+            b.Position = a.Position + Vector3.xAxis * length
+            if swap then rod.Attachment0, rod.Attachment1 = v, u end
+            rod.Length, rod.LimitsEnabled = length, true
+            rod.LimitAngle0, rod.LimitAngle1 = if swap then 30 else 179, if swap then 179 else 30
+            b.AssemblyAngularVelocity = Vector3.zAxis * 2
+            return function()
+                local along = b.Position - a.Position
+                near(along.Magnitude, length, 0.02)
+                near(b.AssemblyAngularVelocity.Z, 0.79, 0.02)
+                near(b.AssemblyLinearVelocity:Dot(Vector3.zAxis:Cross(along.Unit)), 0.79, 0.02)
+                return math.deg(v.WorldAxis:Angle(-along))
+            end
+        end
+        local short, long, swapped = spin(2, false), spin(10, false), spin(10, true)
+        step(30)
+        local small, large = short(), long()
+        near(small, 31.7, 0.4)
+        near(large, 35.0, 0.6)
+        near(swapped(), large, 0.01)
+    "#);
+}

@@ -6,6 +6,7 @@ use glam::Quat;
 use glam::Vec3;
 use mlua::prelude::*;
 use rbx_dom_weak::types::Variant;
+use crate::world::physics::collide::Pose;
 
 /// The places Player:RequestStreamAroundAsync has the server stream around for `player` now ([`request_focus`])
 #[doc(hidden)]
@@ -209,8 +210,8 @@ pub struct Publication {
 impl Publication {
     #[doc(hidden)]
     pub fn publish(&mut self, state: &mut State, reflection: &Reflection, hooks: &Hooks,
-        setup: &Setup, assembly: (InstanceId, &[InstanceId]), motion: Motion) {
-        publish_motion::<false>(state, reflection, hooks, setup, assembly, motion, Some(self));
+        setup: &Setup, assembly: (InstanceId, &[InstanceId]), motion: Motion, poses: Option<(Pose, &[Pose])>) {
+        publish_motion::<false>(state, reflection, hooks, setup, assembly, motion, Some(self), poses);
     }
 
     fn dispatch(&mut self, state: &State, hooks: &Hooks, setup: &Setup, mode: crate::MotionHooks) -> Dispatch {
@@ -238,18 +239,18 @@ impl Publication {
 #[doc(hidden)]
 pub fn publish(state: &mut State, reflection: &Reflection, hooks: &Hooks, setup: &Setup,
     component: &[InstanceId], part: InstanceId, motion: Motion) {
-    publish_motion::<false>(state, reflection, hooks, setup, (part, component), motion, None);
+    publish_motion::<false>(state, reflection, hooks, setup, (part, component), motion, None, None);
 }
 
 #[doc(hidden)]
 pub fn publish_invalid_rotation(state: &mut State, reflection: &Reflection, hooks: &Hooks, setup: &Setup,
     root: InstanceId, motion: Motion) {
-    publish_motion::<true>(state, reflection, hooks, setup, (root, std::slice::from_ref(&root)), motion, None);
+    publish_motion::<true>(state, reflection, hooks, setup, (root, std::slice::from_ref(&root)), motion, None, None);
 }
 
 fn publish_motion<const INVALID_ROTATION: bool>(state: &mut State, reflection: &Reflection, hooks: &Hooks, setup: &Setup,
-    (part, component): (InstanceId, &[InstanceId]), motion: Motion, publication: Option<&mut Publication>) {
-    let Motion { mut linear, mut omega, moved, single_position, turn, centre } = motion;
+    (part, component): (InstanceId, &[InstanceId]), motion: Motion, publication: Option<&mut Publication>, poses: Option<(Pose, &[Pose])>) {
+    let Motion { mut linear, mut omega, moved, single_pose, turn, centre } = motion;
     if INVALID_ROTATION { linear = Vec3::NAN; omega = Vec3::NAN; }
     // (a step that moves the assembly leaves its parts for a client to work out again at their next placed read: placed_read)
     let moves = INVALID_ROTATION || moved != Vec3::ZERO || turn != Quat::IDENTITY;
@@ -285,7 +286,7 @@ fn publish_motion<const INVALID_ROTATION: bool>(state: &mut State, reflection: &
     let mut previous_unit = None;
     let delta = centre.filter(|_| cache && component.len() > 1).map(|c| crate::dom::assembly_turn(c, moved, turn));
     let mut remaining = component;
-    if dispatch == Dispatch::Quiet && !placing_joints && moves && single_position.is_none()
+    if dispatch == Dispatch::Quiet && !placing_joints && moves && single_pose.is_none() && poses.is_none()
         && let (Some(transform), Some(c), Some(al), Some(aa), Some(rv)) =
             (&delta, centre, setup.assembly_linear, setup.assembly_angular, setup.rot_velocity)
     {
@@ -308,7 +309,15 @@ fn publish_motion<const INVALID_ROTATION: bool>(state: &mut State, reflection: &
             if count < results.len() { break; }
         }
     }
-    for &other in remaining {
+    for (index, &other) in remaining.iter().enumerate() {
+        // Rigid translation preserves each part's offset from the centre.
+        // Accumulating the same displacement at different world positions
+        // can otherwise gradually change the length of the weld.
+        let placement = poses.map(|(body, parts)| {
+            let local = parts[index];
+            let basis = (turn != Quat::IDENTITY).then(|| body.rot * local.rot);
+            (body.pos + body.rot * local.pos, basis)
+        });
         let (mask, velocity) = state.dom.write_part_motion::<INVALID_ROTATION>(
             other,
             setup.cframe,
@@ -317,7 +326,7 @@ fn publish_motion<const INVALID_ROTATION: bool>(state: &mut State, reflection: &
             setup.assembly_angular,
             setup.rot_velocity,
             moved,
-            single_position,
+            placement.or(single_pose),
             turn,
             centre,
             linear,

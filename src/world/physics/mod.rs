@@ -292,7 +292,7 @@ pub mod summaries {
 pub mod terrain;
 
 use std::rc::Rc;
-use glam::{Quat, Vec3};
+use glam::Vec3;
 use crate::{ClassId, Engine, InstanceId, NameId, State};
 use super::{gravity, joints, query};
 use body::Bodies;
@@ -373,7 +373,9 @@ pub struct Names {
     #[doc(hidden)]
     pub spring: Option<ClassId>,
     #[doc(hidden)]
-    pub hinge: Option<ClassId>,
+    pub pivots: [Option<ClassId>; 3],
+    #[doc(hidden)]
+    pub prismatic: Option<ClassId>,
     #[doc(hidden)]
     pub torsion: Option<ClassId>,
     #[doc(hidden)]
@@ -451,6 +453,8 @@ pub struct Physics {
     pub aero: Vec<Option<Rc<crate::world::aero::AeroBody>>>,
     #[doc(hidden)]
     pub broad: Broad,
+    #[doc(hidden)]
+    pub samples: rate::Samples,
     #[doc(hidden)]
     pub sleep: Sleep,
     #[doc(hidden)]
@@ -665,22 +669,31 @@ impl Physics {
             let old = m.clock();
             let velocity = b.velocity.linear[id];
             let want = match m.flight_shape {
-                FlightShape::Cube { speed_cut } => cube_stride(velocity, speed_cut),
+                shape @ (FlightShape::Block { .. } | FlightShape::Cube { .. }) if m.driven_rate.coupled || m.single_pair && m.near =>
+                    shape.stride(velocity, b.velocity.spin[id]),
+                shape @ (FlightShape::Cube { .. } | FlightShape::Ball { .. }) if m.pair_epoch != b.pair_epoch =>
+                    shape.stride(velocity, b.velocity.spin[id]),
+                FlightShape::Cube { speed_cut, .. } => cube_stride(velocity, speed_cut),
                 _ => box_stride(velocity.length(), linear_speed_cut(m.min_edge)),
             };
             let cold = m.first && schedule.slice == 0;
             m.stride = m.driven_rate.select(old, tick, cold, want, limit);
             let clock = m.clock();
             changed |= m.stride != old.stride || clock.rate_change != old.rate_change;
-            if clock.starting(tick).is_none() { continue; }
-            starts = true;
+        }
+        changed |= self.contacts.synchronize(b, &self.driven_bodies, tick, schedule.slice);
+        for &id in &self.driven_bodies {
+            let m = &b.meta[id];
+            if !m.driven_rate.ceiling.is_some_and(|limit| limit > 0) || m.clock().starting(tick).is_none() { continue; }
+            starts |= m.pair_epoch != b.pair_epoch;
             if m.through > schedule.slice {
+                let (position, rotation) = b.intermediate_pose(id, schedule.slice);
+                let m = &mut b.meta[id];
                 let unused = (m.through - schedule.slice) as f32 / 240.0;
                 m.through = schedule.slice;
                 m.last_pose_dt = (m.last_pose_dt - unused).max(0.0);
-                b.pos[id] -= (b.velocity.linear[id] + b.correction.linear[id]) * unused;
-                let spin = b.velocity.spin[id] + b.correction.spin[id];
-                if spin != Vec3::ZERO { b.rotate(id, Quat::from_scaled_axis(-spin * unused)); }
+                b.pos[id] = position;
+                if rotation != b.rot[id] { b.orientation(id, rotation); }
                 b.place_shapes(id);
             }
         }
@@ -701,6 +714,7 @@ impl Physics {
             self.pending.add(body.root);
             self.contacts.invalidate(body.shapes.clone());
             self.broad.remove(body.shapes.clone());
+            self.samples.retire(&self.bodies, id);
             self.bodies.invalidate(id);
             removed = true;
         }

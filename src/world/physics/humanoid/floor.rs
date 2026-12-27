@@ -2,6 +2,7 @@
 //! current substep, including unanchored supports and parts carried by another assembly.
 use glam::{Affine3A, Vec3};
 use crate::{InstanceId, State, world::{convex, query}};
+use super::super::broad::GeometryOwner;
 use super::super::{body::{Collider, FloorGeometry}, collide::{Pose, Shape}, contact::Material, rows::{BodyId, Step}};
 
 #[doc(hidden)]
@@ -58,13 +59,15 @@ impl Footprint {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn sense(&self, step: &Step<'_>, owner: BodyId, sensor: Sensor, facing: Vec3, can_step: bool, sample_walk: bool, sample_ledge: bool) -> Observation {
+    pub fn sense(&self, step: &Step<'_>, owner: impl Into<GeometryOwner>, sensor: Sensor, facing: Vec3, can_step: bool, sample_walk: bool, sample_ledge: bool) -> Observation {
+        let owner = owner.into();
         let mut extent = self.right.abs() * self.half.x + self.back.abs() * self.half.z;
         if sample_ledge { extent = extent.max(self.walk_span().abs()); }
         let leading = facing * (facing.dot(self.right).abs() * self.half.x + facing.dot(self.back).abs() * self.half.z);
         if can_step { extent = extent.max(leading.abs()); }
         let face = self.centre - self.back * self.front;
-        let (body_lo, body_hi) = step.geometry_bounds(owner).unwrap_or((self.centre, self.centre));
+        let bounds = match owner { GeometryOwner::Body(id) => step.geometry_bounds(id), GeometryOwner::World(_) => None };
+        let (body_lo, body_hi) = bounds.unwrap_or((self.centre, self.centre));
         let lo = ((self.centre - extent).min(face) - Vec3::Y * self.reach).min(body_lo);
         let hi = ((self.centre + extent).max(face) + Vec3::Y * self.half.y).max(body_hi);
         let mut hits = [None; SAMPLES.len()];
@@ -81,11 +84,11 @@ impl Footprint {
         // with a two-stud root, and a 2.4-stud step with a four-stud root.
         let min_depth = Self::min_depth(self.half.y);
         step.visit_floor_geometry(owner, lo, hi, |piece| {
+            if !sensor.allows(piece) { return; }
             if clear {
                 let (lo, hi) = step.collider_bounds(piece);
                 clear = !(lo.cmple(body_hi).all() && hi.cmpge(body_lo).all());
             }
-            if !sensor.allows(piece) { return; }
             let Some((pose, surface)) = FloorRay::for_piece(step, piece) else { return };
             let level = tie_level(step, piece);
             let inverse = pose.rot.transpose();
@@ -176,7 +179,7 @@ impl Footprint {
 
     fn walk_span(&self) -> Vec3 { self.back * (1.6 * self.half.z) }
 
-    fn walk_plane(&self, step: &Step<'_>, owner: BodyId, sensor: Sensor, min_depth: f32) -> Option<WalkPlane> {
+    fn walk_plane(&self, step: &Step<'_>, owner: GeometryOwner, sensor: Sensor, min_depth: f32) -> Option<WalkPlane> {
         let span = self.walk_span();
         let radius = span.abs();
         let direction = Vec3::NEG_Y * self.reach;

@@ -57,11 +57,23 @@ pub fn rigid_position(rows: &mut Vec<Row>, mut motion: Axes, error: Vec3, dt: f3
 }
 
 #[doc(hidden)]
-pub fn rotation_error(orientation: Mat3, goal: Mat3) -> Vec3 {
+pub fn rotation_error(orientation: Mat3, goal: Mat3, rigid: bool) -> Vec3 {
     // alignment, 0.747: the world shortest rotation for Rx(30°) Rz(20°) predicted the
     // held-out acceleration within 0.0000122 rad/s² RMS over 28 frames.
     let relative = (Quat::from_mat3(&goal) * Quat::from_mat3(&orientation).conjugate()).normalize();
-    (if relative.w < 0.0 { -relative } else { relative }).to_scaled_axis()
+    let error = (if relative.w < 0.0 { -relative } else { relative }).to_scaled_axis();
+    if rigid { return error; }
+    let angle = error.length();
+    if angle <= 0.01_f32.to_radians() { return Vec3::ZERO; }
+    // Studio 0.751: a 0.04° goal about Y starts spinning about +X, while 0.08° starts
+    // about Y. Close to zero or a half turn, the first usable column of I + R sets the axis.
+    if angle.sin().abs() <= 0.001 {
+        let sum = Mat3::IDENTITY + goal * orientation.transpose();
+        for axis in [sum.x_axis, sum.y_axis, sum.z_axis] {
+            if axis.length_squared() > 1e-6 { return axis.normalize() * angle; }
+        }
+    }
+    error
 }
 
 // Studio 0.747 alignment-gains: four 1/240 s virtual ticks predicted take B at R=5,10,20,40

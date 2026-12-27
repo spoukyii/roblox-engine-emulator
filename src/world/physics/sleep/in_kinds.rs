@@ -8,7 +8,7 @@ use super::*;
 pub const LINEAR: f32 = 0.325;
 #[doc(hidden)]
 pub const RIM: f32 = 0.42;
-// Both 0.747 sleep-speeds takes stop a radius-0.5 ball at 0.5 rad/s. A radius-one ball at 0.3 stays awake.
+// Studio 0.747 sleep-speeds: the supported ball threshold uses the contact radius.
 #[doc(hidden)]
 pub const BALL_RIM: f32 = 0.25;
 #[doc(hidden)]

@@ -19,6 +19,23 @@ pub(crate) fn solve(state: &State, b: &mut Bodies, rows: &mut [Row], tick: Subst
     let mut controls = handle.borrow_mut();
     if crate::testing::on() && let Some((id, name, samples)) = &mut controls.walkers.reads { samples.push(state.dom.part_frame(*id, *name)); }
     solve_rows(&mut controls, b, rows, tick, ordinary);
+    // Use the final spring velocity for the full position interval. A new
+    // contact takes precedence over independent suspension timing.
+    for advance in controls.advances.drain(..) {
+        let i = advance.body;
+        if b.meta[i].contact { continue; }
+        if let Some(velocity) = advance.linear {
+            b.velocity.linear[i] = velocity;
+            b.correction.linear[i] += velocity * (advance.width as f32 - 1.0);
+        }
+        if let Some(yaw) = advance.yaw {
+            // Entering free motion reads the last supported rotation
+            // through a normalized quaternion, once at launch.
+            if advance.launch { b.orientation(i, b.rot[i]); }
+            b.velocity.spin[i] = Vec3::Y * yaw;
+            b.meta[i].yaw_width = Some(advance.width);
+        }
+    }
     let Controllers { rigs, walkers: batch, .. } = &mut *controls;
     if !batch.slices.selected.is_empty() { batch.slices.finish(b, rigs, state.sched.frame, batch.check); }
 }
@@ -82,8 +99,8 @@ pub(crate) trait SpanInMotion: ::core::marker::Sized {
 impl SpanInMotion for Span {
     fn solve(self, b: &Bodies, i: BodyId, rig: &super::super::Rig, rows: &[Row]) -> Option<Solved> {
         // All rows on this endpoint must be this rig's. A motor contains one
-        // support row, up to two traction rows, two upright rows and yaw.
-        if !(4..=6).contains(&self.count) { return None; }
+        // support row, up to two traction rows, optional tilt rows and yaw.
+        if !(2..=6).contains(&self.count) { return None; }
         let block = rows.get(self.start..self.start + self.count)?;
         let support = block[0].bodies[0];
         let inv = b.inv_mass[i];
@@ -110,6 +127,11 @@ impl SpanInMotion for Span {
                 } else { return None; }
             } else if row.bodies == [i, i] && equality && axes < 3 {
                 let j = row.jacobian[0];
+                // The emitter can elide both tilt rows once the principal
+                // axis is exactly upright. A yaw impulse then has no X/Z
+                // response, so both missing targets are still zero.
+                if axes == 0 && j.angular == Vec3::Y && spin.with_y(0.0) == Vec3::ZERO
+                    && b.inv_inertia[i].y_axis.with_y(0.0) == Vec3::ZERO { axes = 2; }
                 if j.linear != Vec3::ZERO || j.angular != [Vec3::X, Vec3::Z, Vec3::Y][axes] { return None; }
                 target[[0, 2, 1][axes]] = row.target;
                 axes += 1;

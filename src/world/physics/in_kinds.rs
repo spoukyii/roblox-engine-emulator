@@ -106,15 +106,20 @@ pub fn box_stride(speed: f32, cut: f32) -> usize {
 /// Methods of `FlightShape` that need what only this crate and those above it have
 #[doc(hidden)]
 pub trait FlightShapeInKinds: ::core::marker::Sized {
-    fn from_part(shape: query::Shape) -> Self;
+    fn from_part(shape: query::Shape, moments: impl FnOnce() -> Vec3) -> Self;
 }
 
 impl FlightShapeInKinds for FlightShape {
-    fn from_part(shape: query::Shape) -> Self {
+    fn from_part(shape: query::Shape, moments: impl FnOnce() -> Vec3) -> Self {
         match shape {
             query::Shape::Box(half) | query::Shape::Truss(half) if half.x == half.y && half.x == half.z =>
-                Self::Cube { speed_cut: box_speed_cut(half) },
-            query::Shape::Ball(_) => Self::Ball,
+                Self::Cube { speed_cut: box_speed_cut(half), moment: moments().x },
+            query::Shape::Box(half) | query::Shape::Truss(half) =>
+                Self::Block { speed_cut: (2.0 * half + Vec3::splat(0.6)) * 30.0, moments: moments() },
+            query::Shape::Ball(r) => Self::Ball { speed_cut: linear_speed_cut(2.0 * r), moment: moments().x },
+            query::Shape::Cylinder(half, r) => Self::Block {
+                speed_cut: (Vec3::new(half, r, r) * 2.0 + Vec3::splat(0.6)) * 30.0, moments: moments(),
+            },
             _ => Self::Other,
         }
     }

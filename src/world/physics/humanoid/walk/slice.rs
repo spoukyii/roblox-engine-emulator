@@ -93,7 +93,9 @@ impl Slices {
             b.meta[i].constrained = true;
             b.meta[w.floor].constrained = true;
             b.velocity.linear[i] = w.linear;
+            if w.width != 1 { b.correction.linear[i] += w.linear * (w.width as f32 - 1.0); }
             b.velocity.spin[i] = w.spin;
+            if w.yaw.is_some() { b.meta[i].yaw_width = Some(w.width); }
         }
     }
 }

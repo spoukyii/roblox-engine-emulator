@@ -273,7 +273,8 @@ fn rigid_physics_parallel_narrowphase_and_broadphase_bit_identical_across_worker
                 bodies.meta[id].contact = true;
                 bodies.meta[id].quiet = 1.0;
             }
-            assert!(sleep.finish(&mut bodies, &mut sleep_islands, 1.0 / 60.0, Vec3::ZERO));
+            let frame = crate::world::physics::rows::Schedule { first: 0, count: 4, slice: 0, frame_dt: 1.0 / 60.0 };
+            assert!(sleep.finish(&mut bodies, &mut sleep_islands, frame, Vec3::ZERO));
             bodies.awake.retain(|&id| !sleep.sleeping(id));
             let mut broad = Broad::default();
             broad.topology(&bodies);

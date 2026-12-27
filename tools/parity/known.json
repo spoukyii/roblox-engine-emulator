@@ -595,12 +595,6 @@
 			"why": "a cost comparison: whether a write in the DataModel takes longer than out of it is measured in real time, so it follows the machine and Studio's own work, not a rule (LEDGER-r-engine C7, the work clock)"
 		}
 	],
-	"docs_climb_controller_balance": [
-		{
-			"line": "BalanceSpeed 0.25 turns at 0",
-			"why": "Studio 0.751's ClimbController with BalanceSpeed 0.25 has stopped turning when the case reads it (the case's docs conflict names the recording); r-engine still turns at 0.25. Open: CLIMB-BALANCE"
-		}
-	],
 	"studio_animation_joint": [
 		{
 			"line": "animation.soft.state true false",
@@ -699,82 +693,6 @@
 			"why": "an AnimationConstraint that is not kinematic reads Active false right after it is attached and true from the first step that drives it, in Studio; r-engine reads false on. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
 		}
 	],
-	"studio_physics_align_axes": [
-		{
-			"line": "the CFrame's ZVector then: 0.1806 -0.0014 -0.2025, written 0.7174 -0.2713 0.6417",
-			"why": "Studio squares AlignOrientation's frame against the world's up or back, whichever PrimaryAxis leans less to; r-engine always takes the world's up. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		}
-	],
-	"studio_physics_constraint_motion": [
-		{
-			"line": "PrimaryAxis then SecondaryAxis: the block ends 0.1 degrees",
-			"why": "Studio's AlignOrientation stops its block a little off the goal: 0.003 to 0.13 degrees at Responsiveness 5 to 200 in a session of our own automation tool, a different amount at each and by no rule we could read from them. r-engine's reaches the goal at Responsiveness 20 and over"
-		}
-	],
-	"studio_physics_controller_rules": [
-		{
-			"line": "a GroundController, GroundOffset 5, no sensor at all, its root 4 over a floor and passing through parts: Active true, its bottom 4.95 over the floor",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController, GroundOffset 5, a ControllerPartSensor in its root that the manager doesn't name, its root 4 over a floor and passing through parts: Active true, its bottom 4.95 over the floor",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController, GroundOffset 2, no sensor at all, its root 4 over a floor and passing through parts: Active true, its bottom 1.98 over the floor",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController without a GroundSensor, GroundOffset 2, no gravity: Active with its root's bottom this far over a floor: 1 true, 3 true, 6 false, 10 false, 20 false, 40 false, 100 false",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController without a GroundSensor, GroundOffset 5, no gravity: Active with its root's bottom this far over a floor: 1 true, 3 true, 6 true, 10 false, 20 false, 40 false, 100 false",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		}
-	],
-	"studio_physics_ground_reach": [
-		{
-			"line": "a GroundController without a GroundSensor, GroundOffset 1, a root 2 x 2 x 1, no gravity: Active with its root's bottom from 0.25 to 1.75 over a floor, of 0.25 to 10.00 in steps of 0.25",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController without a GroundSensor, GroundOffset 2, a root 2 x 2 x 1, no gravity: Active with its root's bottom from 1.25 to 2.50 over a floor, of 1.25 to 11.00 in steps of 0.25",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController without a GroundSensor, GroundOffset 3, a root 2 x 2 x 1, no gravity: Active with its root's bottom from 2.25 to 4.50 over a floor, of 2.25 to 12.00 in steps of 0.25",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController without a GroundSensor, GroundOffset 5, a root 2 x 2 x 1, no gravity: Active with its root's bottom from 4.25 to 7.25 over a floor, of 4.25 to 14.00 in steps of 0.25",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController without a GroundSensor, GroundOffset 8, a root 2 x 2 x 1, no gravity: Active with its root's bottom from 11.50 to 11.50 over a floor, of 7.25 to 17.00 in steps of 0.25",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController without a GroundSensor, GroundOffset 0.5, a root 2 x 4 x 1, no gravity: Active with its root's bottom from 0.25 to 1.25 over a floor, of 0.25 to 9.50 in steps of 0.25",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController without a GroundSensor, GroundOffset 1, a root 2 x 4 x 1, no gravity: Active with its root's bottom from 0.25 to 2.00 over a floor, of 0.25 to 10.00 in steps of 0.25",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController without a GroundSensor, GroundOffset 2, a root 2 x 4 x 1, no gravity: Active with its root's bottom from 1.25 to 3.50 over a floor, of 1.25 to 11.00 in steps of 0.25",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController without a GroundSensor, GroundOffset 3, a root 2 x 4 x 1, no gravity: Active with its root's bottom from 2.25 to 4.75 over a floor, of 2.25 to 12.00 in steps of 0.25",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		},
-		{
-			"line": "a GroundController without a GroundSensor, GroundOffset 8, a root 2 x 4 x 1, no gravity: Active with its root's bottom from 7.25 to 11.75 over a floor, of 7.25 to 17.00 in steps of 0.25",
-			"why": "a GroundController whose ControllerManager names no sensor finds its own floor in Studio, and never does in r-engine. The change to r-engine is written and follows these recordings (recording 2026-12-23)"
-		}
-	],
 	"studio_scaling_joint_owner": [
 		{
 			"line": "motor-all-attached-BodyHeightScale 1 2.40000081 2 -0.700000763 -0.700000763 2 3.40000081 3.40000093 3.40000117 100",
@@ -833,18 +751,6 @@
 			"why": "the last float32 digit of a scaled R15 body's HipHeight, and of the hip height and half the root the line adds up: 2.40000081 in Studio 0.751, 2.40000105 in r-engine. Every rig of the probe whose legs are all scaled has it; the order Roblox adds the leg's lengths in is worked out (studio_hip_height_sums) and not in r-engine yet"
 		}
 	],
-	"docs_swim_controller": [
-		{
-			"line": "a tenth of BaseTurnSpeed 5: pitch 0.5 roll 0",
-			"why": "r-engine's turn closes in on its goal as a spring and still turns at 0.003 radians a second when the case reads it; Studio 0.751 has stopped (the case's docs conflict names the recording). Open: SWIM-SETTLE"
-		}
-	],
-	"docs_rod_limit_angles": [
-		{
-			"line": "LimitsEnabled true at attachment 1 reaches 25: true passes 30: true",
-			"why": "Studio 0.751 lets the spinning block pass LimitAngle1 at Attachment1 (the case's docs conflict names the recording); r-engine holds it at the limit, as the reference says. Open: LEFT.md of the physics lane, ROD-LIMIT1"
-		}
-	],
 	"studio_hip_root_anchor": [
 		{
 			"line": "long-right-high-tall-torsoInRoot 0 -1.05000305 0 1 0 0 0 1 0 0 0 1",
@@ -854,18 +760,6 @@
 	"studio_leg_correction": [
 		{
 			"line": "motor-none-short-LeftFoot 1 0.225000009 1 / 1 0.300000012 1 / -0.5 -2.84999657 0",
-			"why": "where the body stands or falls when the line is read, against the root's own height in the world: r-engine's humanoid floor physics, which lane ENG-FLOOR works on; the leg lengths, pivots and HipHeight beside it match"
-		},
-		{
-			"line": "constraint-all-restored-LeftFoot 1 0.360000432 1 / 1 0.300000012 1 / -0.5 -4.83000183 0",
-			"why": "where the body stands or falls when the line is read, against the root's own height in the world: r-engine's humanoid floor physics, which lane ENG-FLOOR works on; the leg lengths, pivots and HipHeight beside it match"
-		},
-		{
-			"line": "constraint-all-restored-RightLowerLeg 1 1.25 1 / 1 1.25 1 / 0.5 -3.71250153 0",
-			"why": "where the body stands or falls when the line is read, against the root's own height in the world: r-engine's humanoid floor physics, which lane ENG-FLOOR works on; the leg lengths, pivots and HipHeight beside it match"
-		},
-		{
-			"line": "constraint-all-restored-RightFoot 1 0.300000012 1 / 1 0.300000012 1 / 0.5 -4.87500381 0",
 			"why": "where the body stands or falls when the line is read, against the root's own height in the world: r-engine's humanoid floor physics, which lane ENG-FLOOR works on; the leg lengths, pivots and HipHeight beside it match"
 		}
 	],

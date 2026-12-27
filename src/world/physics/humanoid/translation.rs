@@ -10,6 +10,52 @@ use in_kinds::FastWalk;
 #[doc(hidden)]
 pub use in_kinds::Opening;
 
+#[doc(hidden)]
+pub const FINE_SPEED: f32 = 21.0;
+
+#[doc(hidden)]
+pub fn paired_width(tick: usize) -> usize {
+    if tick.is_multiple_of(2) { 2 } else { 0 }
+}
+
+/// The speed request is sampled before projecting the movement onto the
+/// floor. A change back to slow walking takes effect after this frame's
+/// first tick, on the first even boundary outside the minimum fine period.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct Rate {
+    #[doc(hidden)]
+    pub until: Option<usize>,
+    /// An impulse can still contribute after its first motor sample.
+    #[doc(hidden)]
+    pub impulse_frame: Option<u64>,
+    /// Last error at the start of a supported Running update. A skipped
+    /// tick has no new position from which to observe it.
+    #[doc(hidden)]
+    pub lift: f32,
+    #[doc(hidden)]
+    pub fine: bool,
+    #[doc(hidden)]
+    pub brake: bool,
+    /// Gravity captured before a Workspace edit, pending one physical start.
+    #[doc(hidden)]
+    pub gravity: Option<f32>,
+    requested: bool,
+}
+
+impl Rate {
+    #[doc(hidden)]
+    pub fn width(&mut self, tick: usize, request: bool) -> usize {
+        let released = std::mem::replace(&mut self.requested, request) && !request;
+        if request { self.until.get_or_insert(tick + 60); }
+        if let Some(until) = self.until {
+            if tick < until || request || released || !tick.is_multiple_of(2) { return 1; }
+            self.until = None;
+        }
+        paired_width(tick)
+    }
+}
+
 #[derive(Default)]
 #[doc(hidden)]
 pub struct Groups {
@@ -39,10 +85,14 @@ pub struct Rider {
 }
 
 impl Groups {
-    /// On for the own character of a client's player, which Roblox steps so (0.751 client readings of 2026-12-23 over steps of 0.3
-    /// to 2 studs). A rig that a client's script made is no player's, and Roblox's frames with such rigs took odd numbers of ticks
-    /// (measure-humanoid/client/traction-inertia, perf-baseline/client/walk-050).
-    /// `R_ENGINE_HUMANOID_PAIRED_TRANSLATION=0` turns it off and `=1` on for every Humanoid.
+    /// The local character can reserve whole pairs for input prediction.
+    /// Script-created riders can take independent pairs on odd frames.
+    #[doc(hidden)]
+    pub fn adaptive(&self) -> bool { !self.enabled }
+
+    /// Whole-pair scheduling for the client's own character (0.751
+    /// readings over steps of 0.3 to 2 studs). The setting forces that
+    /// frame policy off or applies it to every Humanoid.
     pub fn new(engine: &crate::Engine) -> Self {
         let own = engine.options.run_context == crate::RunContext::Client && engine.options.local_player;
         let (enabled, own_only) = match crate::env_track::var(crate::env_track::Key::R_ENGINE_HUMANOID_PAIRED_TRANSLATION).as_deref() {
@@ -132,7 +182,6 @@ impl Rider {
         let starts_pair = step.starts_translation_pair(body);
         // At WalkSpeed 21 the axis and diagonal goals reached 21, while the
         // normalized 26.565-degree goal rounded below it (walking-rate-endpoints).
-        const FINE_SPEED: f32 = 21.0;
         // Going up steps of 0.3 to 2 studs at 16 studs/s, pairs held up to 5.26 studs/s of rise. The frames that began at 7.41 or
         // more had single advances, for at least 48 ticks.
         const FINE_RISE: f32 = 7.0;

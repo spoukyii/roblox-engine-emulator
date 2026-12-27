@@ -97,6 +97,8 @@ pub struct Runner {
     #[doc(hidden)]
     pub acceleration: f32,
     #[doc(hidden)]
+    pub rising: bool,
+    #[doc(hidden)]
     pub region: Bounds,
     /// The part of `region` the collision shape sweeps.
     #[doc(hidden)]

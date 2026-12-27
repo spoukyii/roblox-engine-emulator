@@ -42,7 +42,10 @@ impl Alignment {
                     _ => AlignType::All,
                 };
                 let frame = props.cframe();
-                Goal::Orientation { world: frame.matrix3.into(), kind: mode, look_at: frame.translation.into() }
+                // The secondary setter can leave a non-orthogonal ZVector. Only X and Y are goals.
+                let mut world = Mat3::from(frame.matrix3);
+                world.z_axis = world.x_axis.cross(world.y_axis);
+                Goal::Orientation { world, kind: mode, look_at: frame.translation.into() }
             }
             _ => Goal::Position { world: props.vector(k.position), centre: old || props.boolean(k.centre), parent: old },
         };
@@ -83,7 +86,7 @@ impl Alignment {
             Goal::Orientation { world, kind, look_at } => {
                 let goal = target.map_or(world, |b| b.pose.rot);
                 if kind == AlignType::All {
-                    (rotation_error(a.pose.rot, goal), At::Angular, Mat3::IDENTITY, 3, 1.0)
+                    (rotation_error(a.pose.rot, goal, self.rigid), At::Angular, Mat3::IDENTITY, 3, 1.0)
                 } else {
                     let x = a.pose.rot.x_axis.normalize_or_zero();
                     let aim = if kind == AlignType::LookAt { target.map_or(look_at, |b| b.pose.pos) - a.pose.pos } else { goal.x_axis };
@@ -128,7 +131,11 @@ impl Alignment {
         // At R = 150 and 200, two physical steps per frame predicted the measured
         // position acceleration to 0.00034% and 0.00009% RMS in the held-out take.
         let ticks = ((dt * 240.0).round() as usize).max(1);
-        let wanted = if matches!(at, At::LineOfSight(_)) {
+        let wanted = if matches!(at, At::Angular) && dimensions == 3 {
+            // The spring acts along the selected turn axis. Brake both transverse components.
+            let axis = error.normalize_or_zero();
+            controller(error, axis * relative.dot(axis), self.p, self.d, sign, dt / ticks as f32, ticks)
+        } else if matches!(at, At::LineOfSight(_)) {
             // Studio 0.747 control-edge-cases: one P,D update per physical step predicts
             // the 36 held-out Adaptive intervals to 0.000112 rad/s². Four Fixed steps
             // reproduce the other clock. Spin about the sightline remains free.

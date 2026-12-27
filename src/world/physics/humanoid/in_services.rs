@@ -52,7 +52,7 @@ impl FeedbackInServices for Feedback {
             // (GettingUp ends by where the root stands: world/humanoid.rs STANDS)
             JUMPING => FREEFALL,
             FREEFALL if self.ground => LANDED,
-            LANDED if self.age >= 1.0 / 30.0 - 1e-6 => RUNNING,
+            LANDED if self.landing <= 0.0 => RUNNING,
             RUNNING if self.sampled && !self.ground && self.airborne >= 0.1 => FREEFALL,
             FLYING if self.ground => RUNNING,
             SWIMMING if !self.water => GETTING_UP,

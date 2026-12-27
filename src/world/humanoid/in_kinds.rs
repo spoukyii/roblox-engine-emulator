@@ -20,6 +20,9 @@ pub struct Kept {
     /// Not stepped with a root since it came into the Workspace
     #[doc(hidden)]
     pub fresh: bool,
+    /// First FloorMaterial read before the state machine has stepped.
+    #[doc(hidden)]
+    pub floor_sampled: bool,
     /// This side moves it (module documentation)
     #[doc(hidden)]
     pub owned: bool,
@@ -69,7 +72,7 @@ pub struct Kept {
 
 impl Default for Kept {
     fn default() -> Self {
-        Kept { placed: false, state: RUNNING, fresh: true, owned: false, healthy: [false; 2], asked: None, lived: false, neck: false, necked: false, root: None, joint: None, unevaluated: None, disabled: 0, walk: None, jump: false, jump_sent: false, left_seat: false, moving: false, move_fraction: 1.0 }
+        Kept { placed: false, state: RUNNING, fresh: true, floor_sampled: false, owned: false, healthy: [false; 2], asked: None, lived: false, neck: false, necked: false, root: None, joint: None, unevaluated: None, disabled: 0, walk: None, jump: false, jump_sent: false, left_seat: false, moving: false, move_fraction: 1.0 }
     }
 }
 

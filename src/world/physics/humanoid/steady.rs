@@ -19,6 +19,9 @@ pub struct Rider {
     pub size: Vec3,
     #[doc(hidden)]
     pub reach: f32,
+    /// Number of fine ticks integrated by the first update.
+    #[doc(hidden)]
+    pub width: usize,
     #[doc(hidden)]
     pub turning: Option<usize>,
 }

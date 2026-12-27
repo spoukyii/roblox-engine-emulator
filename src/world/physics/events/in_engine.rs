@@ -216,26 +216,55 @@ impl Events {
             let sensor = !a.collidable || !b.collidable || !a.allows(b) || broad.exclusions.contains(first_part, second_part);
             // Studio 0.747 welded glider: the 60 Hz body already overlaps on fine ticks
             // 313–315, but the first Touched and contact solve both use tick 316.
-            if !sensor && tick.is_some_and(|t| t.pair(bodies, [a.body, b.body]).is_none()) { continue; }
-            let depth = pieces.iter().map(|p| {
+            if tick.is_some_and(|t| t.pair(bodies, [a.body, b.body]).is_none()) { continue; }
+            let mut depth = f32::NEG_INFINITY;
+            let touching = pieces.iter().any(|p| {
                 let (a, b) = (&bodies.shapes[p.0], &bodies.shapes[p.1]);
-                if collide::collide(&a.shape, &a.pose, &b.shape, &b.pose, 0.0, &mut manifold) {
-                    manifold.points[..manifold.len as usize].iter().map(|p| p.depth).fold(f32::NEG_INFINITY, f32::max)
-                } else { f32::NEG_INFINITY }
-            }).fold(f32::NEG_INFINITY, f32::max);
-            let touching = depth > 0.0 || !sensor && depth == 0.0;
+                if !collide::collide(&a.shape, &a.pose, &b.shape, &b.pose, 0.0, &mut manifold) { return false; }
+                // At tangency test approach along this piece's normal. The
+                // next pair of a compound shape can have a different normal.
+                manifold.points[..manifold.len as usize].iter().any(|point| {
+                    depth = depth.max(point.depth);
+                    point.depth > 0.0 || point.depth == 0.0 && (!sensor || tick.is_some()
+                        && (bodies.velocity.linear[b.body] - bodies.velocity.linear[a.body]).dot(manifold.normal) < 0.0)
+                })
+            });
             let pair = (first_part, second_part);
             if touching {
+                // A placement can have no physical start in this callback.
+                let sample = if sensor && sample == TouchSample::Published
+                    && bodies.velocity.linear[a.body] == bodies.velocity.linear[b.body]
+                    && bodies.velocity.spin[a.body] == glam::Vec3::ZERO && bodies.velocity.spin[b.body] == glam::Vec3::ZERO {
+                    TouchSample::Start
+                } else { sample };
                 self.touches.observe(pair, frame, sensor, can_report, sample);
-            } else if sensor || self.touches.early_end_frame == Some(frame) {
+            } else if sensor {
+                self.touches.gap(pair, depth, frame, sensor, can_report, sample);
+            } else if tick.is_some() {
+                // A rebounding or rotating part can already be touching
+                // again at publication. Record the gap at the actual start.
+                self.touches.gap(pair, depth, frame, false, can_report, TouchSample::Step);
+            } else if self.touches.early_end_frame == Some(frame) {
                 // In events/touch-impact a placed overlap can first clear the floor at writeback.
-                self.touches.gap(pair, depth, frame, sensor, can_report);
+                self.touches.gap(pair, depth, frame, false, can_report, TouchSample::Published);
             }
         }
     }
 
-    pub fn finish(&mut self, state: &mut State, bodies: &Bodies, sleep: &Sleep) {
+    pub fn finish(&mut self, state: &mut State, bodies: &Bodies, sleep: &Sleep, schedule: super::super::rows::Schedule) {
         if self.touches.check.is_empty() { return; }
+        // An airborne pair can leave the broadphase during a callback
+        // without any physical start (first-impact-and-rest). Its exit is
+        // observable at the next start, even if that is in the next frame.
+        if schedule.count < 4 {
+            self.touches.hold_unstepped(state.sched.frame, |parts| {
+                let [Some(i), Some(j)] = parts.map(|part| bodies.find(part)) else { return false };
+                let moving = if bodies.inv_mass[i] == 0.0 { j } else if bodies.inv_mass[j] == 0.0 { i } else { return false };
+                let m = &bodies.meta[moving];
+                !m.reframe && !sleep.sleeping(moving)
+                    && m.clock().intervals(schedule.first, schedule.count).iter().all(|&(_, n)| n == 0)
+            });
+        }
         self.touches.finish(state.sched.frame, |part| bodies.find(part).is_some_and(|id| bodies.inv_mass[id] > 0.0 && !sleep.sleeping(id)));
         let Some(names) = self.names else { return };
         let reporting = reports::reporting(state);

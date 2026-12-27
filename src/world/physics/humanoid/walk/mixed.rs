@@ -107,7 +107,7 @@ pub(in crate::world::physics) fn start(scene: &mut Physics, state: &State, frame
     let mixed = &mut batch.mixed;
     mixed.reset(b.meta.len());
     batch.results.clear();
-    let mut step = Step { state, b, frame, decay: motion::turn_decay(H), platform: None, turned: batch.turned };
+    let mut step = Step { state, b, frame, decay: motion::turn_decay(H), platform: None, turned: batch.turned, adaptive: alone && translation.adaptive() };
     for (index, r) in rigs.iter().enumerate() {
         if r.drive.state == super::super::DEAD { continue; }
         let Some((_, i, part)) = b.slot(r.drive.root) else { return };
@@ -143,7 +143,10 @@ pub(in crate::world::physics) fn start(scene: &mut Physics, state: &State, frame
     for (i, m) in b.meta.iter().enumerate() {
         if !m.valid || m.anchored || mixed.floors[i].is_some() { continue; }
         if m.held || m.invalid_rotation || m.visual_parts != 0 || m.board.is_some() { return; }
-        if !m.prepared && (m.refresh || b.velocity.linear[i] != Vec3::ZERO || b.velocity.spin[i] != Vec3::ZERO) { return; }
+        // A sleeping rider may publish a nonzero suspension velocity below
+        // one position ulp. Its obstacle stays still until the sleep group wakes.
+        if !m.prepared && (m.refresh || !scene.sleep.sleeping(i)
+            && (b.velocity.linear[i] != Vec3::ZERO || b.velocity.spin[i] != Vec3::ZERO)) { return; }
         if mixed.sensors[i].is_some() || b.shapes[m.shapes.clone()].iter().any(|c| c.collidable) { mixed.obstacles.push(i); }
     }
     mixed.block(b, frame, 0..mixed.obstacles.len());

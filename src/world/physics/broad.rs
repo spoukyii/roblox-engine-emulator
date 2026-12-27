@@ -8,6 +8,28 @@ use in_solver::{BroadChunk, MovingGeometry, NONE, Proxy};
 #[doc(hidden)]
 pub use in_solver::{Bounds, Node, Pair, Tree};
 
+/// A sensor may run between insertion into the Workspace and construction
+/// of its assembly. In that interval only already published geometry exists.
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub enum GeometryOwner {
+    Body(BodyId),
+    World(crate::InstanceId),
+}
+
+impl From<BodyId> for GeometryOwner {
+    fn from(id: BodyId) -> Self { Self::Body(id) }
+}
+
+impl GeometryOwner {
+    fn accepts(self, bodies: &Bodies, body: BodyId) -> bool {
+        match self {
+            Self::Body(owner) => body != owner && bodies.meta[body].world == bodies.meta[owner].world,
+            Self::World(world) => bodies.meta[body].world == world,
+        }
+    }
+}
+
 #[derive(Default)]
 #[doc(hidden)]
 pub struct Broad {
@@ -28,6 +50,10 @@ pub struct Broad {
     pub last_chunks: usize,
     #[doc(hidden)]
     pub pairs: Vec<Pair>,
+    /// A projected encounter with a sleeping body, before a common
+    /// simulation start can see the shapes touching.
+    #[doc(hidden)]
+    pub deferred: Vec<Pair>,
     /// Solid pairs between the two parts of an enabled pivot. They get no contact rows and no Touched, but their
     /// overlap still counts where a contact pair's would: the stepping rate and the bodies' near state. Studio 0.747
     /// steps the hinged links of chain-start-collidable at 240 Hz from f2, as a touching pair; without them, 60 Hz.
@@ -106,11 +132,12 @@ impl Broad {
         (bounds.lo, bounds.hi)
     }
 
-    pub fn visit_geometry(&self, bodies: &Bodies, owner: BodyId, lo: Vec3, hi: Vec3, mut visit: impl FnMut(&Collider)) {
+    pub fn visit_geometry(&self, bodies: &Bodies, owner: impl Into<GeometryOwner>, lo: Vec3, hi: Vec3, mut visit: impl FnMut(&Collider)) {
+        let owner = owner.into();
         let bounds = Bounds { lo, hi };
         let mut found = |index: usize| {
             let shape = &bodies.shapes[index];
-            if shape.collidable && shape.body != owner && bodies.meta[shape.body].world == bodies.meta[owner].world { visit(shape); }
+            if shape.collidable && owner.accepts(bodies, shape.body) { visit(shape); }
         };
         self.fixed.overlaps(bounds, &mut found);
         self.resting.overlaps(bounds, &mut found);
@@ -118,7 +145,8 @@ impl Broad {
         moving.tree.overlaps(bounds, |slot| found(moving.slots[slot]));
     }
 
-    pub fn visit_floor_geometry(&self, bodies: &Bodies, owner: BodyId, lo: Vec3, hi: Vec3, mut visit: impl FnMut(&Collider)) {
+    pub fn visit_floor_geometry(&self, bodies: &Bodies, owner: impl Into<GeometryOwner>, lo: Vec3, hi: Vec3, mut visit: impl FnMut(&Collider)) {
+        let owner = owner.into();
         if self.moving_geometry.borrow().mesh_floors.root == NONE {
             self.visit_geometry(bodies, owner, lo, hi, visit);
             return;
@@ -128,7 +156,7 @@ impl Broad {
         });
         self.moving_geometry.borrow().mesh_floors.overlaps(Bounds { lo, hi }, |index| {
             let piece = &bodies.shapes[index];
-            if piece.collidable && piece.body != owner && bodies.live(piece.body) && bodies.meta[piece.body].world == bodies.meta[owner].world {
+            if piece.collidable && bodies.live(piece.body) && owner.accepts(bodies, piece.body) {
                 visit(piece);
             }
         });
@@ -298,7 +326,13 @@ impl Broad {
             Some(g) => ((bodies.velocity.linear[id] + g * dt) * dt, bodies.velocity.spin[id]),
             None => (meta.predicted.moved, meta.predicted.omega),
         };
-        Some((moved, meta.radius * (spin.length() * dt).min(2.0)))
+        // Rotation leaves a sphere centred at its assembly origin unchanged.
+        // Including its surface speed here creates contacts up to a whole
+        // rolling interval in front of the ball (marble-release-line).
+        let turn = if matches!(meta.flight_shape, super::FlightShape::Ball { .. }) {
+            0.0
+        } else { meta.radius * (spin.length() * dt).min(2.0) };
+        Some((moved, turn))
     }
 
     pub fn find(&mut self, bodies: &Bodies, dt: f32, margin: f32, gravity: Option<Vec3>, touch_groups: Option<bool>) {
@@ -343,6 +377,7 @@ impl Broad {
     // Choose once per sweep so unwatched worlds never read either collider's touch flags.
     fn collect_pairs<const WATCHED: bool>(&mut self, bodies: &Bodies, respect_groups: bool) {
         self.pairs.clear();
+        self.deferred.clear();
         self.held.clear();
         self.touch_pairs.clear();
         self.wake.clear();

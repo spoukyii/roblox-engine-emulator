@@ -9,10 +9,15 @@ fn play(source: &str) {
 }
 
 fn play_with_stepping(source: &str, fixed: bool) {
+    play_ticks(source, fixed, 4);
+}
+
+fn play_ticks(source: &str, fixed: bool, ticks: u8) {
     let options = Options { physics: true, mode: "play".into(), run_context: crate::RunContext::Server, ..Options::default() };
     let engine = Engine::new(options).unwrap();
     let lua = mlua::Lua::new();
     crate::lua::start(&lua, &engine).unwrap();
+    engine.state.borrow_mut().sched.frame_duration = f64::from(ticks) / 240.0;
     if fixed {
         let saved = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).join("tests/data/physics-fixed.rbxlx");
         crate::project::load_snapshot(&engine, &saved, engine.world().game).unwrap();
@@ -479,7 +484,7 @@ fn movers_rigid_position_uses_the_midpoint_and_the_body_inertia() {
 
 #[test]
 fn movers_rigid_goal_edit_caps_travel_at_the_physical_step_duration() {
-    play(r#"
+    let source = r#"
         local arms = {}
         for i, gap in {3, 24} do
             local p, a = body(V(0,128,8*i))
@@ -506,17 +511,29 @@ fn movers_rigid_goal_edit_caps_travel_at_the_physical_step_duration() {
             local goal = arm.part.Position + X*arm.gap
             if arm.anchor then arm.anchor.Position = goal else arm.drive.Position = goal end
         end
-        step:Wait()
-        -- In both rigid-goal-edit takes axial spin and angle identified one coarse start.
-        for i, distance in {1.19826245, 1.16527486} do
+        -- Studio 0.751, aligned start. One tick publishes the coarse result.
+        -- With four ticks, the correction promotes both arms after that first
+        -- start. The coarse kick survives, followed by three fine kicks.
+        local ticks = math.round(step:Wait()*240)
+        assert(ticks == expectedTicks)
+        local distances = if ticks == 1 then {1.19826245, 1.16527486} else {1.19840503, 1.16644704}
+        for i, distance in distances do
             local arm = arms[i]
             local spin = arm.spin*(0.95^(1/60)) + 3/60
+            local angle = if ticks == 1 then spin/60 else spin/240
+            for _=2,ticks do
+                spin = spin*(0.95^(1/240)) + 3/240
+                angle += spin/240
+            end
             near(arm.part.Position - arm.before.Position, X*distance, 0.00001)
             near(arm.part.AssemblyLinearVelocity, Vector3.zero)
             near(arm.part.AssemblyAngularVelocity, X*spin, 0.00001)
-            near(arm.before:ToObjectSpace(arm.part.CFrame).UpVector, CFrame.Angles(spin/60,0,0).UpVector, 0.00001)
+            near(arm.before:ToObjectSpace(arm.part.CFrame).UpVector, CFrame.Angles(angle,0,0).UpVector, 0.00001)
         end
-    "#);
+    "#;
+    for ticks in [1, 4] {
+        play_ticks(&format!("local expectedTicks = {ticks}\n{source}"), false, ticks);
+    }
 }
 
 #[test]
@@ -662,6 +679,70 @@ fn movers_compound_alignment_tracks_the_shortest_world_rotation() {
         for i=1,4 do e,w = e+h*w,w+h*(25*e-10*w) end
         step:Wait()
         near(p.AssemblyAngularVelocity,axis*w,0.0001)
+    "#);
+}
+
+/// Studio 0.751 (studio_physics_align_axes): writing the second axis stores the cross of
+/// the old and new secondary axes in Z. An Attachment has its own, orthogonal frame rule.
+#[test]
+fn movers_orientation_stores_the_two_written_directions() {
+    play(r#"
+        local c = Instance.new("AlignOrientation")
+        local position = V(1, 2, 3)
+        c.CFrame = CFrame.new(position)
+        c.PrimaryAxis = V(1, 2, 1)
+        near(c.PrimaryAxis, V(1, 2, 1).Unit)
+        near(c.SecondaryAxis, V(-2, 1, 0).Unit)
+        local before = c.SecondaryAxis
+        c.SecondaryAxis = Y
+        near(c.CFrame.ZVector, before:Cross(c.SecondaryAxis))
+        near(c.CFrame.Position, position)
+        c.CFrame = CFrame.identity
+        c.SecondaryAxis = 2 * Y
+        near(c.CFrame.ZVector, Vector3.zero)
+        c.SecondaryAxis = X + Z * 0.0001
+        near(c.SecondaryAxis, Y)
+        c.SecondaryAxis = X + Z * 0.0002
+        near(c.SecondaryAxis, Z)
+        near(c.CFrame.ZVector, X)
+        local attachment = Instance.new("Attachment")
+        attachment.SecondaryAxis = Z
+        near(attachment.CFrame.ZVector, -Y)
+    "#);
+}
+
+/// A shallow rotation about Y starts about X below the measured 0.001 sine threshold.
+/// Keep the roots moving to distinguish the small-angle brake from sleep.
+#[test]
+fn movers_orientation_resolves_tiny_turns_and_uses_both_goal_axes() {
+    play(r#"
+        local function drive(goal, byAxes)
+            local p, a = body()
+            p.AssemblyLinearVelocity = X * 2
+            local c = Instance.new("AlignOrientation")
+            c.Mode, c.Attachment0 = Enum.OrientationAlignmentMode.OneAttachment, a
+            c.MaxTorque, c.Responsiveness = 1e6, 50
+            if byAxes then
+                c.PrimaryAxis, c.SecondaryAxis = goal.XVector, goal.YVector
+            else
+                c.CFrame = goal
+            end
+            c.Parent = p
+            return p
+        end
+        local small = drive(CFrame.Angles(0, math.rad(0.008), 0))
+        local nearY = drive(CFrame.Angles(0, math.rad(0.04), 0))
+        local turns = drive(CFrame.Angles(0, math.rad(0.08), 0))
+        local goal = CFrame.Angles(0.4, 0.8, -0.3)
+        local direct, axes = drive(goal), drive(goal, true)
+        step:Wait()
+        near(small.AssemblyAngularVelocity, Vector3.zero, 1e-5)
+        assert(nearY.AssemblyAngularVelocity.X > 0.001 and math.abs(nearY.AssemblyAngularVelocity.Y) < 0.0001)
+        assert(turns.AssemblyAngularVelocity.Y > 0.001)
+        near(direct.AssemblyAngularVelocity, axes.AssemblyAngularVelocity)
+        for _ = 1, 60 do step:Wait() end
+        near(axes.CFrame.XVector, goal.XVector, 0.002)
+        near(axes.CFrame.YVector, goal.YVector, 0.002)
     "#);
 }
 

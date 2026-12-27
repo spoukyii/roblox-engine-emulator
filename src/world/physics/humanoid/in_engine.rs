@@ -59,6 +59,10 @@ pub struct Rig {
     #[doc(hidden)]
     pub pair_speed: Option<f32>,
     #[doc(hidden)]
+    pub rise: Option<usize>,
+    #[doc(hidden)]
+    pub rate: translation::Rate,
+    #[doc(hidden)]
     pub turning: motion::Turning,
     #[doc(hidden)]
     pub settings_dirty: bool,
@@ -88,6 +92,7 @@ impl Rig {
     pub fn change_state(&mut self, next: u8) {
         self.feedback.age = 0.0;
         self.launch_pending = next == JUMPING;
+        self.rise = None;
         self.jumped_from_climb = self.drive.state == CLIMBING && next == JUMPING;
         self.turning.reset();
         // (entering the water fires Swimming with 0 and says the speed from there: world/humanoid.rs state_events)
@@ -115,6 +120,17 @@ impl Rig {
     }
 }
 
+/// Uncoupled motor result. A later contact or a second controller
+/// invalidates it and leaves the ordinary constraint solve in charge.
+#[doc(hidden)]
+pub struct Advance {
+    pub body: usize,
+    pub width: usize,
+    pub linear: Option<Vec3>,
+    pub yaw: Option<f32>,
+    pub launch: bool,
+}
+
 #[doc(hidden)]
 pub struct Controllers {
     #[doc(hidden)]
@@ -133,6 +149,9 @@ pub struct Controllers {
     pub walkers: walk::Batch,
     #[doc(hidden)]
     pub translation: translation::Groups,
+    /// Independent motor steps whose position update spans zero or two fine ticks.
+    #[doc(hidden)]
+    pub advances: Vec<Advance>,
     #[doc(hidden)]
     pub changed: Vec<InstanceId>,
     /// The swimmers a Jump pushed in this frame.
@@ -145,15 +164,6 @@ impl Controllers {
     pub fn index(&self, id: InstanceId) -> Option<usize> {
         let i = *self.slots.get(id.index as usize)?;
         self.rigs.get(i).filter(|r| r.id == id).map(|_| i)
-    }
-
-    #[doc(hidden)]
-    pub fn feedback(&mut self, id: InstanceId, delta: f32, water: bool) -> Option<Feedback> {
-        let i = self.index(id)?;
-        let r = &mut self.rigs[i];
-        r.feedback.age += delta;
-        r.feedback.water = water;
-        Some(r.feedback)
     }
 
     /// The swimmers a Jump pushed in this frame, each said once.
@@ -196,6 +206,10 @@ impl Controllers {
     pub fn update_input(&mut self, state: &mut State, id: InstanceId, root: InstanceId, machine: u8, walk: WalkInput, can_support: bool) -> bool {
         let Some(index) = self.index(id) else { return false };
         let rig = &mut self.rigs[index];
+        // The locomotion step samples an anchored conveyor before scripts
+        // run at PreSimulation. A later write moves the surface immediately
+        // but becomes the rider's velocity target on the following frame.
+        rig.planar_floor_velocity = -rig.relative_velocity(state, &self.names, Vec3::ZERO);
         if rig.settings_dirty || rig.drive.root != root || state.dom.at(id).parent != Some(rig.holder) { return false; }
         rig.onset = false;
         rig.pair_speed = None;

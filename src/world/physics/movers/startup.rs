@@ -4,30 +4,63 @@ use super::super::rows::{Row, Step};
 
 #[doc(hidden)]
 pub use r_engine_kinds::world::physics::movers::startup::in_kinds;
-use in_kinds::{DRIVE_GAIN, INITIAL_RELAXATION, sweep_count};
+use in_kinds::sweep_count;
 #[doc(hidden)]
 pub use in_kinds::initial_gyro_increment;
 
-/// Studio 0.747 movers/velocity-first-steps and velocity-startup-cadence. A newly
-/// attached drive acquires its impulse history on physical starts, even on an old body.
+// Studio velocity-first-steps and velocity-startup-cadence distinguish
+// a new drive from a drive whose target changes on an old body. Each
+// equation remembers how well its last three forces predicted its next.
+#[derive(Clone, Copy)]
+struct History {
+    force: f32,
+    difference: f32,
+    second: f32,
+    confidence: f32,
+    relaxation: f32,
+    retention: f32,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self { force: 0.0, difference: 0.0, second: 0.0, confidence: 0.0, relaxation: 1.9, retention: 1.0 }
+    }
+}
+
+impl History {
+    fn observe(&mut self, force: f64) -> f64 {
+        let predicted = self.force + self.difference + self.second;
+        let raw = force as f32;
+        let error = self.confidence * (raw - predicted).abs() / (raw.abs().max(predicted.abs()) + 1e-5);
+        let blend = |current: f32, target: f32, rise: f32, fall: f32| {
+            let alpha = if target > current { rise } else { fall };
+            (1.0 - alpha) * current + alpha * target
+        };
+        let t = ((error - 0.01) / 0.99).clamp(0.0, 1.0);
+        self.relaxation = blend(self.relaxation, (1.0 - t) * 1.5 + t * 0.75, 0.0001, 0.2);
+        let t = ((error - 0.5) / 1.5).clamp(0.0, 1.0);
+        self.retention = blend(self.retention, (1.0 - t) * 0.99 + t * 0.93, 0.0002, 0.01);
+        let retained = force * f64::from(self.retention);
+        let difference = retained as f32 - self.force;
+        self.second = difference - self.difference;
+        self.difference = difference;
+        self.force = retained as f32;
+        self.confidence += 0.1 * (1.0 - self.confidence);
+        retained
+    }
+}
+
 #[derive(Default)]
 #[doc(hidden)]
 pub struct Startup {
-    #[doc(hidden)]
-    pub starts: u8,
+    history: [History; 3],
     dt: f32,
-    impulse: Vec3,
+    force: glam::DVec3,
 }
 
 impl Startup {
-    pub fn from_starts(starts: u8) -> Self { Self { starts, ..Self::default() } }
-
     pub fn apply(&mut self, step: &Step<'_>, pair: Pair, dt: f32, rows: &mut [Row], velocity_drive: bool) -> bool {
-        // At the ninth start the fine-step residual weight is below 3 × 10^-12.
-        if self.starts >= 8 { return false; }
-        let age = self.starts;
-        self.starts += 1;
-        let previous = std::mem::take(&mut self.impulse);
+        let previous = std::mem::take(&mut self.force);
         if pair.reference.is_some() || rows.is_empty() || rows.len() > 3 { return false; }
 
         let body = pair.driven;
@@ -36,7 +69,6 @@ impl Startup {
         let mut warm = Vec3::ZERO;
         let mut caps = Vec3::splat(f32::INFINITY);
         let mut current = Vec3::ZERO;
-        let ratio = if self.dt > 0.0 { dt / self.dt } else { 0.0 };
         for (i, row) in rows.iter().enumerate() {
             let j = row.jacobian[0];
             let axis = if j.angular == Vec3::ZERO {
@@ -65,32 +97,31 @@ impl Startup {
                 j.linear
             } else { return false; };
             requested[i] = (row.target - current[i]) * mass[i];
-            warm[i] = previous.dot(axis) * ratio;
+            warm[i] = (previous.dot(axis.as_dvec3()) * f64::from(dt)) as f32;
             caps[i] = row.max_impulse;
         }
         if !requested.is_finite() || !warm.is_finite() { return false; }
 
         // At 240/120/60 Hz the first free endpoint reaches .878443/.935401/.981754
-        // of a unit request. Caps 84 through 180 distinguish projection inside the
-        // first iteration. The saved quantity scales with the new physical duration.
-        // The signed 0.747 velocity-first-steps launch from +3 to -2 identifies
-        // the third and fourth factors. On the independent six-tick unit drive,
-        // the third start then gives 1.00000715 studs/s. BodyPosition's changing
-        // request follows the original weights on its 1- and 8-stud controls.
-        let rho = match (velocity_drive, age) {
-            (true, 2) => 0.743133,
-            (true, 3) => 0.6674,
-            _ => INITIAL_RELAXATION - 0.08 * f32::from(age),
-        };
+        // of a unit request. Solve the first projected sweep, then sum the
+        // geometric tail of the remaining relaxed updates per equation.
+        let omega = Vec3::from_array(self.history.map(|row| row.relaxation));
+        let rho = (omega - Vec3::ONE) / 1.00001;
+        let gain = omega / (omega + Vec3::splat(0.00001));
+        let equilibrium = gain * requested;
         let count = sweep_count(dt);
-        let equilibrium = DRIVE_GAIN * requested;
         let sphere = rows[0].magnitude_axes > 1;
+        self.dt = dt;
+        // At a shared magnitude cap the direction depends on all external
+        // loads, including impulses not yet applied (movers/loaded-platform).
+        // Leave the vector projection to the coupled solver.
+        if sphere && equilibrium.length_squared() >= caps.x * caps.x { return true; }
         let project = |value: Vec3| if sphere { value.clamp_length_max(caps.x) } else { value.clamp(-caps, caps) };
         let warm = project(warm);
         let trial = equilibrium + rho * (equilibrium - warm);
         let first = project(trial);
-        let tail = rho.powi(count - 1);
-        let fraction = DRIVE_GAIN * (1.0 - rho * tail);
+        let tail = Vec3::from_array(rho.to_array().map(|r| r.powi(count - 1)));
+        let fraction = gain * (Vec3::ONE - rho * tail);
         let mut delivered = project(equilibrium - tail * (first - equilibrium));
         if sphere && first != trial && warm.cross(requested).length_squared() > 0.0 {
             // With a non-collinear warm impulse the disk/sphere can change the
@@ -98,34 +129,28 @@ impl Startup {
             delivered = first;
             for _ in 1..count { delivered = project(equilibrium + rho * (equilibrium - delivered)); }
         }
-        // Fully saturated rows keep their authored target and the solver's joint
-        // force projection. Replacing just one rounded component changes its direction.
-        let saturated = sphere && equilibrium.length_squared() >= caps.x * caps.x
-            && delivered.distance_squared(project(requested)) <= (8.0 * f32::EPSILON * caps.x).powi(2);
         for (i, row) in rows.iter_mut().enumerate() {
-            if saturated || !sphere && equilibrium[i].abs() >= caps[i] { continue; }
+            if !sphere && equilibrium[i].abs() >= caps[i] { continue; }
             if first[i] == trial[i] && (!sphere || first == trial) {
                 // This writes the equivalent compliance, so gravity and competing
                 // rows still contribute through the velocity the solver actually sees.
-                row.compliance = fraction.recip() - 1.0;
-                row.target += warm[i] * (rho * tail / fraction) / mass[i];
+                row.compliance = fraction[i].recip() - 1.0;
+                row.target += warm[i] * (rho[i] * tail[i] / fraction[i]) / mass[i];
             } else {
                 row.target = current[i] + delivered[i] / mass[i];
                 row.compliance = 0.0;
             }
         }
-        self.dt = dt;
         true
     }
 
     pub fn solved(&mut self, rows: &[Row]) {
-        self.impulse = rows.iter().map(|row| {
+        self.force = rows.iter().zip(&mut self.history).map(|(row, history)| {
             let j = row.jacobian[0];
-            // Both 0.747 line-startup-mirror takes reflect exactly across XY.
-            // A point drive saves its linear impulse along the line. Its moment
-            // arm contributes to point speed and effective mass on the next solve.
+            // Save force in world axes. The next solve can have a different
+            // line direction or physical duration (line-startup-mirror).
             let axis = if j.linear != Vec3::ZERO { j.linear } else { j.angular };
-            axis * row.impulse
+            axis.as_dvec3() * history.observe(f64::from(row.impulse) / f64::from(self.dt))
         }).sum();
     }
 }

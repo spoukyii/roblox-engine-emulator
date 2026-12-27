@@ -128,7 +128,6 @@ impl Joint {
         self.warm.begin(output.len() - base);
         let [Some(a), Some(b)] = self.bodies else { return };
         let Some(pair) = Pair::new(step, [a, b], self.ends.map(|end| end.part), self.ends.map(|end| end.local)) else { return };
-        self.active = true;
         let mut rows = Rows { output, warm: &mut self.warm };
         match self.settings {
             Settings::Hinge(j) => j.emit(&pair, &mut rows),
@@ -261,9 +260,11 @@ impl Registry {
             }
             let valid = matches!(bodies, [Some(a), Some(b)] if a != b &&
                 (step.inverse_mass(a) > 0.0 || step.inverse_mass(b) > 0.0));
-            joint.active &= valid;
             let running = valid && matches!(bodies, [Some(a), Some(b)] if
                 (self.awake.get(a) == Some(&true) || self.awake.get(b) == Some(&true) || step.awake(a) || step.awake(b)));
+            // Registration precedes the first solver row. A three-slot callback can contain
+            // no coarse start at all (Studio 0.751 joint-coordinate-reads, reenabled-next).
+            joint.active = valid && (joint.active || running);
             self.set_running(slot, running);
         }
         self.binding = pending;

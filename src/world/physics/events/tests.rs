@@ -33,6 +33,23 @@ fn rigid_physics_reports_a_coarse_impact_on_the_pairs_next_physical_start() {
     assert!(events.touches.transitions.is_empty());
     events.sample(&bodies, &broad, 79, TouchSample::Start, tick(316));
     assert_eq!(events.touches.transitions, [(true, (part(1), part(2)), BOTH_ENDS)]);
+
+    // A clipped, spinning pair can separate for a whole physical step
+    // and land again before the callback publishes its last pose.
+    events.sample(&bodies, &broad, 79, TouchSample::Published, None);
+    events.touches.finish(79, |_| true);
+    events.touches.transitions.clear();
+    bodies.velocity.spin[1] = Vec3::Z;
+    bodies.shapes[1].pose.pos.y = 1.125;
+    events.sample(&bodies, &broad, 80, TouchSample::Start, tick(319));
+    assert!(events.touches.transitions.is_empty());
+    events.sample(&bodies, &broad, 80, TouchSample::Step, tick(320));
+    bodies.shapes[1].pose.pos.y = 0.95;
+    events.sample(&bodies, &broad, 80, TouchSample::Published, None);
+    events.touches.finish(80, |_| true);
+    assert_eq!(events.touches.transitions, [(false, (part(1), part(2)), BOTH_ENDS)]);
+    events.sample(&bodies, &broad, 81, TouchSample::Start, tick(324));
+    assert_eq!(events.touches.transitions[1], (true, (part(1), part(2)), BOTH_ENDS));
 }
 
 #[test]
@@ -40,7 +57,7 @@ fn rigid_physics_distinguishes_a_placed_overlap_from_an_incoming_impact() {
     let pair = (InstanceId { index: 4, generation: 1 }, InstanceId { index: 5, generation: 1 });
     let mut touches = TouchPairs::default();
     touches.observe(pair, 1, false, true, TouchSample::Start);
-    touches.gap(pair, -0.1, 1, false, true);
+    touches.gap(pair, -0.1, 1, false, true, TouchSample::Published);
     touches.finish(1, |_| true);
     assert_eq!(touches.transitions, [(true, pair, BOTH_ENDS), (false, pair, BOTH_ENDS)]);
 
@@ -49,7 +66,7 @@ fn rigid_physics_distinguishes_a_placed_overlap_from_an_incoming_impact() {
     touches.finish(4, |_| true);
     assert!(touches.transitions.is_empty());
     touches.observe(pair, 5, false, true, TouchSample::Start);
-    touches.gap(pair, -0.1, 5, false, true);
+    touches.gap(pair, -0.1, 5, false, true, TouchSample::Published);
     touches.finish(5, |_| true);
     assert_eq!(touches.transitions, [(true, pair, BOTH_ENDS)]);
     touches.finish(6, |_| false);
@@ -65,6 +82,56 @@ fn rigid_physics_distinguishes_a_placed_overlap_from_an_incoming_impact() {
     touches.observe(pair, 10, false, true, TouchSample::Published);
     touches.finish(10, |_| true);
     assert_eq!(touches.transitions, [(true, pair, BOTH_ENDS)]);
+}
+
+#[test]
+fn a_sensor_exit_at_another_physical_start_precedes_publication() {
+    let pair = (InstanceId { index: 4, generation: 1 }, InstanceId { index: 5, generation: 1 });
+    for sample in [TouchSample::Step, TouchSample::Published] {
+        let mut touches = TouchPairs::default();
+        touches.observe(pair, 10, true, true, TouchSample::Start);
+        touches.finish(10, |_| true);
+        touches.transitions.clear();
+        touches.observe(pair, 11, true, true, TouchSample::Start);
+        touches.gap(pair, -0.1, 11, true, true, sample);
+        touches.finish(11, |_| true);
+        if sample == TouchSample::Published {
+            assert!(touches.transitions.is_empty());
+            touches.gap(pair, -0.2, 12, true, true, TouchSample::Start);
+            touches.finish(12, |_| true);
+        }
+        assert_eq!(touches.transitions, [(false, pair, BOTH_ENDS)]);
+    }
+}
+
+#[test]
+fn a_rebound_can_separate_before_its_next_published_overlap() {
+    let pair = (InstanceId { index: 2, generation: 1 }, InstanceId { index: 3, generation: 1 });
+    let mut touches = TouchPairs::default();
+    touches.observe(pair, 9, false, true, TouchSample::Step);
+    touches.observe(pair, 9, false, true, TouchSample::Published);
+    touches.finish(9, |_| true);
+    touches.transitions.clear();
+    touches.gap(pair, -f32::EPSILON, 10, false, true, TouchSample::Step);
+    touches.observe(pair, 10, false, true, TouchSample::Published);
+    touches.finish(10, |_| true);
+    assert_eq!(touches.transitions, [(false, pair, BOTH_ENDS)]);
+    touches.observe(pair, 11, false, true, TouchSample::Step);
+    assert_eq!(touches.transitions.last(), Some(&(true, pair, BOTH_ENDS)));
+}
+
+#[test]
+fn a_held_solid_contact_exits_at_the_next_physical_start() {
+    let pair = (InstanceId { index: 2, generation: 1 }, InstanceId { index: 3, generation: 1 });
+    let mut touches = TouchPairs::default();
+    touches.observe(pair, 31, false, true, TouchSample::Step);
+    touches.finish(31, |_| true);
+    touches.transitions.clear();
+    touches.hold_unstepped(32, |_| true);
+    touches.finish(32, |_| true);
+    assert!(touches.transitions.is_empty());
+    touches.finish(33, |_| true);
+    assert_eq!(touches.transitions, [(false, pair, BOTH_ENDS)]);
 }
 
 #[test]
