@@ -1,0 +1,7 @@
+# source: docs https://create.roblox.com/docs/reference/engine/enums/CollisionFidelity
+# source: docs https://create.roblox.com/docs/reference/engine/datatypes/Enum
+Enum.CollisionFidelity.Default 0 true
+Enum.CollisionFidelity.Hull 1 true
+Enum.CollisionFidelity.Box 2 true
+Enum.CollisionFidelity.PreciseConvexDecomposition 3 true
+Enum.CollisionFidelity.Tunable 4 true

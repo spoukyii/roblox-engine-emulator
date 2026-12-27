@@ -6,6 +6,8 @@ New expected output comes only from a source [CONTRIBUTING.md](../../CONTRIBUTIN
 
 ## Commands
 
+To check the documented physics enum values, run `node tools/parity/run.mjs docs_physics_stepping_methods docs_collision_fidelity_items docs_humanoid_collision_types docs_humanoid_display_modes`. Add `--server` to compare the server outputs. The probes read the stepping and collision type enums without changing place settings or requiring plugin permissions.
+
 ```sh
 node tools/parity/run.mjs                                # Run all client probes and print pass/diff table
 node tools/parity/run.mjs task_order --diff              # Show line-by-line diff (- real engine, + r-engine)
