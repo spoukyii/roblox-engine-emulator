@@ -76,13 +76,21 @@ pub struct Manifold {
 /// Surface midpoints with positive depth for overlap. The normal points from A towards B.
 #[inline]
 pub fn collide(a: &Shape, pa: &Pose, b: &Shape, pb: &Pose, margin: f32, out: &mut Manifold) -> bool {
+    manifold::<false>(a, pa, b, pb, margin, out)
+}
+
+/// Solver starts classify sphere tangency in the box's local frame.
+/// Geometry queries measure against the world-space face.
+#[doc(hidden)]
+#[inline]
+pub fn manifold<const START: bool>(a: &Shape, pa: &Pose, b: &Shape, pb: &Pose, margin: f32, out: &mut Manifold) -> bool {
     out.len = 0;
     match (a, b) {
         _ if !margin.is_finite() || margin < 0.0 || !contacts::valid(a, pa) || !contacts::valid(b, pb) => false,
         (Shape::Ball { r: ra }, Shape::Ball { r: rb }) => sphere::balls(pa.pos, *ra, pb.pos, *rb, margin, out),
-        (Shape::Ball { r }, Shape::Box { half }) => sphere::ball_box(pa.pos, *r, pb, *half, margin, out),
+        (Shape::Ball { r }, Shape::Box { half }) => sphere::box_manifold::<START>(pa.pos, *r, pb, *half, margin, out),
         (Shape::Box { half }, Shape::Ball { r }) => {
-            let hit = sphere::ball_box(pb.pos, *r, pa, *half, margin, out);
+            let hit = sphere::box_manifold::<START>(pb.pos, *r, pa, *half, margin, out);
             if hit { out.normal = -out.normal; }
             hit
         }

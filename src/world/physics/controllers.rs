@@ -23,8 +23,8 @@ pub(crate) use in_engine::{Registry, Shared};
 use in_engine::{Control, Drive, Names, Surface};
 use crate::world::physics::controllers::in_motion::DriveInMotion as _;
 
-/// How much of the missing height a root under its GroundOffset gains in a second.
-const RISE: f32 = 12.0;
+/// A root below its offset rises by up to 0.04163 stud per fine tick, without gaining upward speed.
+const RISE: f32 = 10.0;
 
 /// The share of its GroundOffset a root comes to rest at.
 const REST: f32 = 0.99;
@@ -36,6 +36,9 @@ const GROUND_TURN: Pace = Pace { frequency: 50.0, foresees: 1.0, tips: false };
 const GROUND_BALANCE: Pace = Pace { tips: true, ..GROUND_TURN };
 const AIR_TURN: Pace = Pace { frequency: 20.0, foresees: 1.0, tips: false };
 const AIR_BALANCE: Pace = Pace { foresees: -1.0, ..AIR_TURN };
+// Studio 0.751: with a 20 degree lean, a climber went from 3.642 to 6.516, 5.569 and 3.738 rad/s.
+// At 45 degrees the whole sequence scaled by 45/20 until the angular speed cap intervened.
+const CLIMB_BALANCE: Pace = Pace { frequency: 40.0, ..AIR_BALANCE };
 const SWIM: Pace = Pace { frequency: 10.0, foresees: -1.0, tips: false };
 
 struct Props<'a> { state: &'a State, id: InstanceId }
@@ -73,13 +76,22 @@ fn activated(state: &State, names: &Names, manager: InstanceId) -> Option<(Insta
         && world_root_of(state, &names.r, names.world, manager) == Some(world)).then_some((controller, kind, root))
 }
 
-fn sensed(engine: &Engine, names: &Names, manager: InstanceId, kind: Kind) -> Option<part_sensor::Sensed> {
+fn sensed(engine: &Engine, names: &Names, manager: InstanceId, root: InstanceId, controller: InstanceId, kind: Kind, previous: &[Drive]) -> Option<part_sensor::Sensed> {
     let name = if kind == Kind::Climb { names.climb_sensor } else { names.ground_sensor };
-    let sensor = {
+    let assigned = reference(&engine.state.borrow(), manager, name);
+    if let Some(sensor) = assigned {
+        if engine.state.borrow().dom.at(sensor).class != names.sensor.class() { return None; }
+        return part_sensor::refresh(engine, &names.sensor, sensor);
+    }
+    if kind != Kind::Ground { return None; }
+    let (offset, standing) = {
         let state = engine.state.borrow();
-        reference(&state, manager, name).filter(|&sensor| state.dom.at(sensor).class == names.sensor.class())?
+        let offset = Props { state: &state, id: controller }.limit(names.offset);
+        let standing = previous.iter().any(|drive| drive.manager == manager && drive.root == root
+            && matches!(drive.control, Control::Ground { surface, .. } if state.dom.get(surface.part).is_some()));
+        (offset, standing)
     };
-    part_sensor::refresh(engine, &names.sensor, sensor)
+    part_sensor::ground_below(engine, &names.sensor, root, offset, standing)
 }
 
 /// Reads every manager's properties and sensor for the coming step, and wakes a root whose orders changed.
@@ -104,7 +116,7 @@ pub(super) fn before_step(engine: &Engine) {
         // a GroundController's and a SwimController's go back to false there).
         if kind == Kind::Air && !kept.contains(&controller) { kept.push(controller); }
         let surface = if matches!(kind, Kind::Ground | Kind::Climb) {
-            let Some(hit) = sensed(engine, names, manager, kind) else { continue };
+            let Some(hit) = sensed(engine, names, manager, root, controller, kind, previous) else { continue };
             let at = world_cframe(&engine.state.borrow(), engine, hit.part).inverse();
             Some((hit, Surface { part: hit.part, point: at.transform_point3(hit.point), normal: at.transform_vector3(hit.normal) }))
         } else { None };
@@ -311,10 +323,15 @@ pub(super) fn install(engine: &Rc<Engine>, sensor: Rc<part_sensor::Names>) {
                     let driven = {
                         let state = engine.state.borrow();
                         state.dom.parent_of(id).filter(|&parent| state.dom.at(parent).class == manager)
-                            .and_then(|parent| activated(&state, names, parent).filter(|&(controller, ..)| controller == id).map(|(_, kind, _)| (parent, kind)))
+                            .and_then(|parent| activated(&state, names, parent).filter(|&(controller, ..)| controller == id).map(|(_, kind, root)| (parent, kind, root)))
                     };
-                    (driven.is_some_and(|(parent, kind)| matches!(kind, Kind::Air | Kind::Swim) || sensed(engine, names, parent, kind).is_some()),
-                        driven.is_some_and(|(_, kind)| kind == Kind::Air))
+                    let on = driven.is_some_and(|(parent, kind, root)| {
+                        matches!(kind, Kind::Air | Kind::Swim) || registry.drives.iter().any(|drive| {
+                            drive.manager == parent && drive.root == root && matches!((kind, drive.control),
+                                (Kind::Ground, Control::Ground { .. }) | (Kind::Climb, Control::Climb { .. }))
+                        })
+                    });
+                    (on, driven.is_some_and(|(_, kind, _)| kind == Kind::Air))
                 };
                 if on && air { shared.borrow_mut().kept.push(id); }
                 Ok(mlua::Value::Boolean(on))

@@ -37,6 +37,42 @@ fn check_in(run_context: RunContext, source: &str) {
     check_with(Options { physics: true, mode: "play".into(), run_context, ..Options::default() }, &format!("{setup}\n{source}"), 10.0);
 }
 
+/// Studio 0.751: a two-stud root at offset 2 acquires just below 3.2 studs of clearance,
+/// keeps the floor out to 4, and can rise to its rest height without gaining upward speed.
+#[test]
+fn a_walker_finds_and_keeps_a_floor_without_a_named_sensor() {
+    check(r#"
+            workspace.Gravity = 0
+            local function walker(x, height, size, speed)
+                block(Vector3.new(x, 99, 0), Vector3.new(6, 2, 8), true)
+                local root, manager, moves = rig("GroundController", Vector3.new(x, 100 + size/2 + height, 0))
+                root.CanCollide, root.Size = false, Vector3.new(2, size, 1)
+                root.AssemblyLinearVelocity = Vector3.yAxis * speed
+                moves.GroundOffset, manager.GroundSensor = 2, nil
+                return root, moves
+            end
+            local low, rises = walker(0, 0.5, 2, 0)
+            local high, reaches = walker(10, 3.19, 2, 0)
+            local _, misses = walker(20, 3.21, 2, 0)
+            local _, tall = walker(30, 3.59, 4, 0)
+            local _, fast = walker(40, 4.3, 2, 105)
+            local _, slow = walker(50, 4.3, 2, 99)
+            assert(not reaches.Active)
+            step(1)
+            assert(rises.Active and reaches.Active and not misses.Active and tall.Active)
+            assert(fast.Active and not slow.Active)
+            assert(low.Position.Y > 101.5)
+            near(low.AssemblyLinearVelocity.Y, 0, 0.001)
+            high.Position = Vector3.new(10, 104.99, 0)
+            step(2)
+            assert(reaches.Active)
+            high.Position = Vector3.new(10, 105.01, 0)
+            step(20)
+            assert(not reaches.Active)
+            near(low.Position.Y, 102.98, 0.01)
+        "#);
+}
+
 /// A walker on a floor that moves goes with it, and pushes a floor that is free down with its weight
 #[test]
 fn a_walker_stands_on_a_moving_and_on_a_free_floor() {
@@ -134,6 +170,33 @@ fn a_climber_moves_the_way_its_root_faces() {
             near(speed.Y, 7.88, 0.1)
             near(speed.Z, -0.24, 0.1)
             near(root.CFrame.LookVector.X, -math.sin(math.rad(10)), 0.01)
+        "#);
+}
+
+/// Studio 0.751, a stationary two-stud cube with a 20 degree lean stops after about half a second,
+/// still tilted. A faster one stays awake. The balance speed limits the turn even at a large lean.
+#[test]
+fn a_climber_can_fall_asleep_mid_turn() {
+    check(r#"
+            local function climb(x, angle, speed)
+                local truss = Instance.new("TrussPart")
+                truss.Size, truss.Position, truss.Anchored, truss.Parent = Vector3.new(2, 80, 2), Vector3.new(x, 300, -4), true, workspace
+                local root, manager, moves = rig("ClimbController", Vector3.new(x, 300, -1))
+                root.CFrame *= CFrame.Angles(0, 0, math.rad(angle))
+                local sensor = manager.GroundSensor
+                sensor.SensorMode, sensor.SearchDistance = Enum.SensorMode.Ladder, 6
+                manager.GroundSensor, manager.ClimbSensor = nil, sensor
+                moves.MoveMaxForce, moves.BalanceMaxTorque, moves.BalanceSpeed = 100000, 100000, speed
+                return root
+            end
+            local slow, fast = climb(0, 20, 0.25), climb(20, 45, 0.30)
+            step(15)
+            near(slow.AssemblyAngularVelocity.Z, -0.25, 0.001)
+            near(fast.AssemblyAngularVelocity.Z, -0.30, 0.001)
+            step(27)
+            near(slow.AssemblyAngularVelocity.Magnitude, 0, 1e-5)
+            near(math.deg(slow.CFrame.UpVector:Angle(Vector3.yAxis)), 12.5, 0.5)
+            near(fast.AssemblyAngularVelocity.Z, -0.30, 0.001)
         "#);
 }
 
@@ -374,6 +437,33 @@ fn a_swim_controller_rolls_about_its_length() {
             assert(math.abs(held.CFrame.RightVector.Y) > 0.999, `it rolled with no roll torque: {held.CFrame.RightVector}`)
             assert(turns.CFrame.UpVector.X > 0.999 and free.CFrame.UpVector.X > 0.999, `it did not turn its top: {turns.CFrame.UpVector} {free.CFrame.UpVector}`)
             assert(stays.CFrame.UpVector.Z < -0.999, `it turned its top with no pitch torque: {stays.CFrame.UpVector}`)
+        "#);
+}
+
+/// Studio 0.751: swimming along +Z keeps the roots awake. A 0.08 degree heading error stays put,
+/// a 0.12 degree error starts a turn, and a right-angle turn stops even with a slow roll.
+#[test]
+fn a_swimmer_brakes_inside_the_heading_tolerance_with_available_torque() {
+    check(r#"
+            workspace.Gravity = 0
+            local function swimmer(x, angle, torque)
+                local root, manager, swim = rig("SwimController", Vector3.new(x, 300, 0))
+                root.CFrame *= CFrame.Angles(-math.pi/2, 0, 0)
+                manager.BaseTurnSpeed, manager.MovingDirection = 5, Vector3.zAxis
+                manager.FacingDirection = CFrame.Angles(0, -math.rad(angle), 0).LookVector
+                swim.PitchMaxTorque, swim.PitchSpeedFactor, swim.RollMaxTorque, swim.RollSpeedFactor = torque, 1, 100000, 0.1
+                return root
+            end
+            local inside, outside = swimmer(0, 0.08, 100000), swimmer(10, 0.12, 100000)
+            local turn, coasts = swimmer(20, 90, 100000), swimmer(30, 0.05, 0)
+            coasts.AssemblyAngularVelocity = Vector3.yAxis * 0.1
+            step(2)
+            near(inside.AssemblyAngularVelocity.Magnitude, 0, 1e-5)
+            assert(outside.AssemblyAngularVelocity.Magnitude > 0.001)
+            step(58)
+            assert(turn.CFrame.UpVector.X > 0.999)
+            near(turn.AssemblyAngularVelocity.Magnitude, 0, 1e-5)
+            assert(coasts.AssemblyAngularVelocity.Y > 0.09)
         "#);
 }
 

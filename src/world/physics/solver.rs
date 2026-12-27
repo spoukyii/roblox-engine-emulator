@@ -1,7 +1,10 @@
 use std::cmp::Reverse;
+mod face;
+mod patch;
+mod spheres;
 use glam::{Mat3, Vec3, Vec4};
 use super::ldl::{Direct, SymbolPool};
-use super::{Substep, body::{Bodies, Velocities}, broad::Pair, collide::{Manifold, Shape, collide}, contact::{Cache, Contacts, Impulse}, island::Islands, parallel, rows::{Jacobian, Row}};
+use super::{Substep, body::{Bodies, Velocities}, broad::Pair, collide::{Manifold, Shape}, contact::{Cache, Contacts, Impulse}, island::Islands, parallel, rows::{Jacobian, Row}};
 
 // Changing contact math:
 // Any change to contact setup, restitution, friction, compliance, or PGS update order must stay
@@ -192,7 +195,10 @@ impl ExternalEquation {
         let [first, second] = row.bodies.map(|id| bodies.meta[id].root);
         let root = match mobile { [true, true] => first.min(second), [false, true] => second, _ => first };
         let scales = row.bodies.map(|id| bodies.meta[id].joint_pose_scale);
-        Self { row, response, mass, flags, softness, mobile, root, dt, position_impulse: 0.0, position_response: PositionResponse::Physical(scales) }
+        let mut equation = Self { row, response, mass, flags, softness, mobile, root, dt, position_impulse: 0.0, position_response: PositionResponse::Physical(scales) };
+        // Equality blocks choose their pose mass together in Direct::factor. A one-sided stop solves alone.
+        if equation.row.joint_pose_mass && !equation.bilateral() { equation.use_joint_pose_mass(); }
+        equation
     }
 
     #[inline]
@@ -535,7 +541,10 @@ pub fn condition_midpoint_block(external: &mut [(usize, ExternalEquation)]) {
 // Three standing-stack takes leave the upper cubes in free fall for the first three frames.
 // A fresh, unloaded face acquires a normal impulse only after relative motion compresses it.
 fn unloaded_face(bodies: &Bodies, [a, b]: [usize; 2], manifold: &Manifold) -> bool {
-    if manifold.len != 4 || bodies.meta[a].constrained || bodies.meta[b].constrained { return false; }
+    // A drive on a different body can share this anchored floor. Its
+    // presence cannot load this face, even when the other drive is
+    // emitted as general rows instead of an independent motor.
+    if manifold.len != 4 || [a, b].into_iter().any(|id| bodies.inv_mass[id] > 0.0 && bodies.meta[id].constrained) { return false; }
     let incoming = |id: usize, other: usize| {
         if bodies.inv_mass[other] == 0.0 && bodies.inv_mass[id] > 0.0 && bodies.meta[id].first {
             (bodies.meta[id].last_linear, bodies.meta[id].last_spin)
@@ -545,7 +554,14 @@ fn unloaded_face(bodies: &Bodies, [a, b]: [usize; 2], manifold: &Manifold) -> bo
     };
     let (va, wa) = incoming(a, b);
     let (vb, wb) = incoming(b, a);
-    if va != vb || wa != Vec3::ZERO || wb != Vec3::ZERO { return false; }
+    if wa != Vec3::ZERO || wb != Vec3::ZERO { return false; }
+    if va != vb {
+        // The surface velocity of a conveyor is tangential. It does
+        // not load a newborn block until the first normal approach.
+        let (fixed, part) = if bodies.inv_mass[a] == 0.0 { (a, b) } else { (b, a) };
+        if bodies.inv_mass[fixed] != 0.0 || !bodies.meta[part].first || bodies.meta[part].last_linear != Vec3::ZERO
+            || manifold.normal.y.abs() != 1.0 || (va - vb).dot(manifold.normal) != 0.0 { return false; }
+    }
     let extent = bodies.pos[a].abs().max(bodies.pos[b].abs()).dot(manifold.normal.abs()).max(1.0);
     manifold.points.iter().all(|p| p.depth <= 2.0 * f32::EPSILON * extent)
 }
@@ -2833,7 +2849,7 @@ struct NarrowChunk {
     points: Vec<ContactPoint>,
     pos_pairs: Vec<PosPair>,
     pos_points: Vec<PosPoint>,
-    hits: Vec<(usize, usize)>,
+    hits: Vec<Hit>,
 }
 
 type NarrowWork<'a> = (usize, &'a mut [(Pair, Cache)], &'a mut NarrowChunk);
@@ -2853,6 +2869,9 @@ pub struct NarrowScratch {
 #[doc(hidden)]
 pub struct Solver {
     equations: Equations,
+    spheres: Vec<spheres::Contact>,
+    patches: Vec<patch::Contact>,
+    rails: Vec<(usize, ExternalEquation)>,
     #[doc(hidden)]
     pub narrow: NarrowScratch,
     #[doc(hidden)]
@@ -3129,7 +3148,7 @@ pub fn push_pair_points_general(
 
 struct SpecialContext {
     center: Option<FaceResultant>,
-    queued: [Option<(Vec3, Vec3)>; 2],
+    has_impulse: bool,
     fresh_box_face: bool,
 }
 
@@ -3145,11 +3164,10 @@ fn push_pair_points_special(
     ctx: SpecialContext,
     out: &mut ContactOut<'_>,
 ) {
-    let SpecialContext { center, queued, fresh_box_face } = ctx;
+    let SpecialContext { center, has_impulse, fresh_box_face } = ctx;
     let points = &manifold.points[..cache.len];
     let count = if center.is_some() { 1 } else { points.len() };
     if count == 0 { return; }
-    let has_impulse = queued[0].is_some() || queued[1].is_some();
 
     struct Staged {
         pair: ContactPair,
@@ -3171,11 +3189,7 @@ fn push_pair_points_special(
     for (point, p) in points[..count].iter().enumerate() {
         let at = center.map_or(p.pos, |result| result.at);
         let offsets = [at - bodies.pos[pb.i], at - bodies.pos[pb.j]];
-        let mut incoming = bodies.incoming_at(pb.j, offsets[1]) - bodies.incoming_at(pb.i, offsets[0]);
-        if has_impulse {
-            let change_at = |side: usize| queued[side].map_or(Vec3::ZERO, |(v, w)| v + w.cross(offsets[side]));
-            incoming -= change_at(1) - change_at(0);
-        }
+        let incoming = bodies.incoming_at(pb.j, offsets[1]) - bodies.incoming_at(pb.i, offsets[0]);
         let approach = incoming.dot(pb.normal);
         let impact_axis = if p.depth >= 0.0 && approach <= -BOUNCE_SPEED {
             let slip = pb.normal.cross(incoming.cross(pb.normal));
@@ -3344,6 +3358,38 @@ pub fn push_pair_points(
     push_pair_points_general(pb, bodies, manifold, warm_points, out);
 }
 
+#[derive(Clone, Copy)]
+struct Hit {
+    ends: [usize; 2],
+    rule: Rule,
+}
+
+#[derive(Clone, Copy)]
+enum Rule {
+    General,
+    Support(face::Response),
+    Spheres(spheres::Sample),
+    Patch(patch::Sample),
+}
+
+impl Hit {
+    fn apply(self, bodies: &mut Bodies, islands: &mut Islands, spheres: &mut Vec<spheres::Contact>, patches: &mut Vec<patch::Contact>) {
+        let [i, j] = self.ends;
+        if bodies.inv_mass[i] > 0.0 && bodies.inv_mass[j] > 0.0 { islands.join(i, j); }
+        let level = matches!(self.rule, Rule::Support(s) if s.level_support);
+        bodies.meta[i].level_support = level && bodies.inv_mass[i] > 0.0;
+        bodies.meta[j].level_support = level && bodies.inv_mass[j] > 0.0;
+        match self.rule {
+            Rule::General => {}
+            Rule::Support(response) => response.apply(bodies, if bodies.inv_mass[i] > 0.0 { i } else { j }),
+            Rule::Spheres(contact) => spheres.push(spheres::Contact::new(bodies, self.ends, contact)),
+            Rule::Patch(sample) => sample.append(bodies, patches),
+        }
+        bodies.meta[i].contact = true;
+        bodies.meta[j].contact = true;
+    }
+}
+
 #[inline(always)]
 fn collide_pair(
     bodies: &Bodies,
@@ -3353,23 +3399,61 @@ fn collide_pair(
     step: StepParams,
     manifold: &mut Manifold,
     out: &mut ContactOut<'_>,
-) -> Option<(usize, usize)> {
+) -> Option<Hit> {
     let (a, b) = (&bodies.shapes[pair.0], &bodies.shapes[pair.1]);
     let (i, j) = (a.body, b.body);
     let (stride, dt) = step.tick.pair(bodies, [i, j])?;
     let gravity_step = step.tick.gravity * dt;
-    if !collide(&a.shape, &a.pose, &b.shape, &b.pose, MARGIN, manifold)
+    let mut poses = [&a.pose, &b.pose];
+    let prior;
+    if cache.len != 0 && (bodies.meta[i].driven_rate.interrupted_width != 0 || bodies.meta[j].driven_rate.interrupted_width != 0) {
+        // Reuse world witnesses for the interrupted solve. The incoming
+        // pair is new and uses the intermediate poses instead.
+        prior = [a, b].map(|s| {
+            let m = &bodies.meta[s.body];
+            if m.driven_rate.interrupted_width == 0 { return s.pose; }
+            let (pos, rotation) = m.driven_rate.origin;
+            super::collide::Pose { pos, rot: Mat3::from_quat(rotation) }.compose(s.from_body)
+        });
+        poses = [&prior[0], &prior[1]];
+    }
+    if !bodies.waking.is_empty() && let Ok(k) = bodies.waking.binary_search_by_key(&pair, |row| row.0) {
+        poses[usize::from(bodies.inv_mass[i] > 0.0)] = &bodies.waking[k].1;
+        *cache = bodies.waking[k].2;
+    }
+    if !super::collide::manifold::<true>(&a.shape, poses[0], &b.shape, poses[1], MARGIN, manifold)
         || !manifold.normal.is_finite() || manifold.len == 0
         || manifold.points[..manifold.len as usize].iter().any(|p| !p.pos.is_finite() || !p.depth.is_finite())
     {
         cache.len = 0;
+        cache.face_depth = None;
+        cache.underside = false;
         return None;
     }
     if cache.len == 0 && matches!((&a.shape, &b.shape), (Shape::Box { .. }, Shape::Box { .. }))
         && unloaded_face(bodies, [i, j], manifold)
     {
+        if manifold.normal.y.abs() == 1.0 { cache.face_depth = Some(0.0); }
         return None;
     }
+    let ends = [i, j];
+    if let Some(support) = face::solve(bodies, pair, poses, manifold, cache, stride, dt) {
+        return Some(Hit { ends, rule: Rule::Support(support) });
+    }
+    if let Some(sample) = patch::sample(bodies, pair, pair_index, manifold, cache, stride, dt) {
+        return Some(Hit { ends, rule: Rule::Patch(sample) });
+    }
+    if let Some(contact) = spheres::sample(bodies, pair, pair_index, manifold, cache, stride, dt) {
+        return Some(Hit { ends, rule: Rule::Spheres(contact) });
+    }
+    if cache.face_dt != 0.0 {
+        // A box has a different tangent basis and effective mass. A
+        // sphere's scalar normal impulse remains a valid warm start.
+        if cache.len != 1 { cache.len = 0; }
+        cache.face_dt = 0.0;
+        cache.face_bias = 0.0;
+    }
+    let hit = Hit { ends, rule: Rule::General };
     let (friction, elasticity) = a.material.combine(b.material);
     let normal = manifold.normal;
     let normal_acceleration = match (bodies.inv_mass[i] > 0.0, bodies.inv_mass[j] > 0.0) {
@@ -3393,7 +3477,7 @@ fn collide_pair(
     cache.refresh(manifold, &a.pose, &b.pose, SLOP);
     let len = cache.len;
     if len == 0 {
-        return Some((i, j));
+        return Some(hit);
     }
     let center = if matches!((&a.shape, &b.shape), (Shape::Box { .. }, Shape::Box { .. })) {
         centered_face(bodies, [i, j], manifold)
@@ -3409,8 +3493,7 @@ fn collide_pair(
         recovery,
         (dt, pair_index),
     );
-    let queued = [i, j].map(|id| bodies.drive_samples.at_physical_start(id, bodies.meta[id].root, step.tick.index));
-    let has_impulse = queued[0].is_some() || queued[1].is_some();
+    let has_impulse = ends.iter().any(|&id| bodies.drive_samples.at_physical_start(id, bodies.meta[id].root, step.tick.index).is_some());
 
     if center.is_none() && !has_impulse {
         let pos_i = bodies.pos[i];
@@ -3448,12 +3531,12 @@ fn collide_pair(
                 #[cfg(target_arch = "x86_64")]
                 step.simd,
             );
-            return Some((i, j));
+            return Some(hit);
         }
     }
 
-    push_pair_points_special(&pair_build, bodies, manifold, cache, SpecialContext { center, queued, fresh_box_face }, out);
-    Some((i, j))
+    push_pair_points_special(&pair_build, bodies, manifold, cache, SpecialContext { center, has_impulse, fresh_box_face }, out);
+    Some(hit)
 }
 
 impl Solver {
@@ -3500,13 +3583,13 @@ impl Solver {
                 pos_points: &mut self.equations.pos_points,
             };
             for (pair_index, (pair, cache)) in contacts.current.iter_mut().enumerate() {
-                if let Some((i, j)) = collide_pair(bodies, pair_index, *pair, cache, step, &mut manifold, &mut out) {
-                    if bodies.inv_mass[i] > 0.0 && bodies.inv_mass[j] > 0.0 { islands.join(i, j); }
-                    bodies.meta[i].contact = true;
-                    bodies.meta[j].contact = true;
+                if let Some(hit) = collide_pair(bodies, pair_index, *pair, cache, step, &mut manifold, &mut out) {
+                    hit.apply(bodies, islands, &mut self.spheres, &mut self.patches);
                 }
             }
         }
+        spheres::solve(bodies, contacts, &mut self.spheres);
+        patch::solve(bodies, contacts, &mut self.patches, &mut self.equations.external, &mut self.rails, rows);
         if !self.parallel.solve(
             bodies,
             islands,
@@ -3620,11 +3703,7 @@ impl Solver {
             }
         });
         for chunk in &mut self.narrow.chunks[..actual_chunks] {
-            for &(i, j) in &chunk.hits {
-                if bodies.inv_mass[i] > 0.0 && bodies.inv_mass[j] > 0.0 { islands.join(i, j); }
-                bodies.meta[i].contact = true;
-                bodies.meta[j].contact = true;
-            }
+            for hit in &chunk.hits { hit.apply(bodies, islands, &mut self.spheres, &mut self.patches); }
             let base_pt = self.equations.points.len() as u32;
             self.equations.pairs.extend(chunk.pairs.drain(..).map(|mut p| { p.point_start += base_pt; p }));
             self.equations.pair_save.append(&mut chunk.pair_save);

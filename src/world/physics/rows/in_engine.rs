@@ -7,7 +7,7 @@ use glam::Mat3;
 use glam::Vec3;
 use std::cell::OnceCell;
 use std::cell::RefCell;
-use super::super::broad::Broad;
+use super::super::broad::{Broad, GeometryOwner};
 use super::super::collide::Pose;
 
 /// Read-only state for a solver substep. Keep InstanceIds across frames and resolve them here.
@@ -44,7 +44,22 @@ impl<'a> Step<'a> {
     pub fn world_start(&self) -> bool { self.world_starts().contains(self.schedule.slice) }
     #[doc(hidden)]
     pub fn fine_tick(&self) -> usize { self.schedule.first + self.schedule.slice }
-    pub(crate) fn adaptive_translation(&self) -> bool { !self.world_clock.fixed.get() }
+    #[doc(hidden)]
+    pub fn adaptive_translation(&self) -> bool { !self.world_clock.fixed.get() }
+    #[doc(hidden)]
+    pub fn pairs_rider(&self, id: BodyId) -> bool {
+        self.adaptive_translation() && self.bodies.light_rider(id)
+    }
+    #[doc(hidden)]
+    pub fn first_frame(&self, id: BodyId) -> bool { self.bodies.meta[id].first }
+
+    /// A controller may be registered after a free-flight prefix but
+    /// before that body has taken its first full interval.
+    #[doc(hidden)]
+    pub fn starting_fine(&self, id: BodyId) -> bool {
+        let m = &self.bodies.meta[id];
+        m.first || m.active_since.is_some_and(|t| t / 4 == self.fine_tick() / 4)
+    }
 
     /// Two complete numeric slices on this body's adaptive half-step grid.
     /// A callback or a birth-rate change between those slices keeps the ordinary step.
@@ -83,6 +98,9 @@ impl<'a> Step<'a> {
 
     pub fn centre(&self, id: BodyId) -> Vec3 { self.bodies.pos[id] }
     pub fn inverse_mass(&self, id: BodyId) -> f32 { self.bodies.inv_mass[id] }
+    /// Traction is proportional to the assembly mass. Taking the reciprocal
+    /// of inverse mass can discard a bit on light assemblies.
+    pub fn mass(&self, id: BodyId) -> f32 { self.bodies.meta[id].mass }
     /// World-space inverse inertia at the current orientation. Fixed and retired ends have no response.
     pub fn inverse_inertia(&self, id: BodyId) -> Mat3 {
         if self.bodies.live(id) && self.bodies.inv_mass[id] > 0.0 { self.bodies.inv_inertia[id] } else { Mat3::ZERO }
@@ -108,7 +126,7 @@ impl<'a> Step<'a> {
     }
 
     #[doc(hidden)]
-    pub fn visit_floor_geometry(&self, owner: BodyId, lo: Vec3, hi: Vec3, visit: impl FnMut(&Collider)) {
+    pub fn visit_floor_geometry(&self, owner: GeometryOwner, lo: Vec3, hi: Vec3, visit: impl FnMut(&Collider)) {
         self.geometry_ready.get_or_init(|| self.broad.prepare_geometry(self.bodies));
         self.broad.visit_floor_geometry(self.bodies, owner, lo, hi, visit);
     }

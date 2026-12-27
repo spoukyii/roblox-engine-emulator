@@ -29,22 +29,32 @@ pub(crate) fn after_substep(state: &State, b: &mut Bodies, broad: &Broad, h: f32
             && b.rot[i] == m.start_rot && b.velocity.spin[i].to_array().map(f32::to_bits) == [0; 3]
             && m.last_spin.to_array().map(f32::to_bits) == [0; 3]
             && b.velocity.linear[i] == speed && speed.to_array().map(f32::to_bits) == m.last_linear.to_array().map(f32::to_bits)
-            && b.correction.linear[i] == Vec3::ZERO && b.correction.spin[i] == Vec3::ZERO
+            && b.correction.linear[i] == speed * (rider.width as f32 - 1.0) && b.correction.spin[i] == Vec3::ZERO
     }) { return false; }
+    let rest = |width| match width {
+        0 => (2.0 * h, remaining.div_ceil(2)),
+        2 => (2.0 * h, remaining / 2),
+        _ => (h, remaining),
+    };
     broad.prepare_geometry(b);
-    if !steady.riders.iter().all(|rider| rider.has_runway(b, broad, h, remaining)) { return false; }
+    if !steady.riders.iter().all(|rider| {
+        let (dt, n) = rest(rider.width);
+        rider.has_runway(b, broad, dt, n)
+    }) { return false; }
     if steady.mode == Mode::Verify {
         steady.expected.extend((0..b.pos.len()).map(|i| BodyState::read(b, i)));
         for rider in &steady.riders {
             let body = &mut steady.expected[rider.body];
-            body.position = end_position(body.position, body.linear, h, remaining);
+            let (dt, n) = rest(rider.width);
+            body.position = end_position(body.position, body.linear, dt, n);
         }
         return false;
     }
     for rider in &steady.riders {
         let i = rider.body;
         if let Some(rig) = rider.turning { rigs[rig].turning.skip_straight(remaining); }
-        b.pos[i] = end_position(b.pos[i], b.velocity.linear[i], h, remaining);
+        let (dt, n) = rest(rider.width);
+        b.pos[i] = end_position(b.pos[i], b.velocity.linear[i], dt, n);
         b.meta[i].through = steps;
         b.place_shapes(i);
     }

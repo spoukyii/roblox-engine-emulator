@@ -49,14 +49,17 @@ pub(crate) fn install(engine: &Rc<Engine>, sensor: Option<Rc<super::super::part_
         engine.state.borrow_mut().sched.set_initial_game_time(f64::from(clock.origin) / 240.0);
     }
     engine.state.borrow_mut().physics = Some(Box::new(Physics {
-        names: Names { shape, world_root, part, participation, group, gravity, fixed, fluid: aero_names::Fluid::resolve(r), spring: r.class_id("SpringConstraint"), hinge: r.class_id("HingeConstraint"), torsion: r.class_id("TorsionSpringConstraint"), humanoid: r.class_id("Humanoid"),
+        names: Names { shape, world_root, part, participation, group, gravity, fixed, fluid: aero_names::Fluid::resolve(r), spring: r.class_id("SpringConstraint"),
+            pivots: ["HingeConstraint", "BallSocketConstraint", "UniversalConstraint"].map(|name| r.class_id(name)),
+            prismatic: r.class_id("PrismaticConstraint"),
+            torsion: r.class_id("TorsionSpringConstraint"), humanoid: r.class_id("Humanoid"),
             align_position: r.class_id("AlignPosition").zip(r.name_id("Responsiveness")), skateboard: skateboard::Names::resolve(r),
             linear_velocity: r.class_id("LinearVelocity") }, dirty: true, masks_changed: false, written_groups: 0, exclusions_changed: true,
         pending: Parts::default(), handed: Parts::default(), candidates: Parts::default(), conveyors: Parts::default(), reanchored: Parts::default(), roots: Parts::default(), retiring: Vec::new(), departing: Vec::new(), reserved: Vec::new(), next: Vec::new(), pieces: body::Pieces::default(), members: Vec::new(),
         flights: humanoid::walk::flight::Flights::new(),
         placed: Vec::new(),
         hierarchy_scratch: Vec::new(), reframed: Vec::new(), driven_bodies: Vec::new(), prepared: 0, awake_parts: 0, gravity: 196.2, clock,
-        bodies: Bodies::default(), aero: Vec::new(), broad: Broad::default(), sleep: Sleep::default(), sleep_changed: true,
+        bodies: Bodies::default(), aero: Vec::new(), broad: Broad::default(), samples: Default::default(), sleep: Sleep::default(), sleep_changed: true,
         islands: Islands::default(), contacts: Contacts::default(), events: events::Events::new(r),
         summaries: summaries::Summaries::default(),
         solver: Solver::default(),
@@ -82,7 +85,10 @@ pub(crate) fn install(engine: &Rc<Engine>, sensor: Option<Rc<super::super::part_
         if was && !is && !scene.fallen.stepped.is_empty() {
             scene.hierarchy_scratch.push(id);
             while let Some(node) = scene.hierarchy_scratch.pop() {
-                if scene.fallen.stepped.remove(&node) { scene.fallen.departed.insert(node); }
+                if scene.fallen.stepped.remove(&node) {
+                    let rate = scene.bodies.find(node).and_then(|id| scene.bodies.meta[id].rate_change);
+                    scene.fallen.departed.insert(node, rate);
+                }
                 if let Some(obj) = state.dom.get(node) { obj.children.copy_to(&mut scene.hierarchy_scratch); }
             }
         }
@@ -134,6 +140,7 @@ pub(crate) fn install(engine: &Rc<Engine>, sensor: Option<Rc<super::super::part_
             return;
         };
         if (key == touch || key == query) && participation.enabled(&state.dom, id) { return; }
+        if key == anchored { scene.reanchored.add(id); }
         if Some(key) == group_name {
             scene.events.group_changed(id);
         } else {
@@ -143,6 +150,10 @@ pub(crate) fn install(engine: &Rc<Engine>, sensor: Option<Rc<super::super::part_
         scene.bodies.meta[body].resized_asleep = resized_asleep;
         if key == scene.names.shape.cframe && scene.bodies.meta[body].valid && super::super::frame::affine_of(state.dom.raw_get(id, key)).is_finite() {
             scene.note_pose(body);
+            let m = &mut scene.bodies.meta[body];
+            if !m.first && !m.anchored && !m.constrained && m.root == id && m.clock().starting(scene.clock.next).is_none() {
+                m.rate_change = rows::RateChange::aligned_start(scene.clock.next, m.rate_change);
+            }
         } else if Some(key) != name || scene.bodies.meta[body].parts.len() > 1 {
             scene.pending.add(id);
         }
@@ -165,7 +176,12 @@ pub(crate) fn install(engine: &Rc<Engine>, sensor: Option<Rc<super::super::part_
     hooks.add_property_hook_for(&velocity, Box::new(|state, id, _| {
         if let Some(scene) = &mut state.physics && let Some(body) = scene.bodies.find(id) {
             scene.bodies.drive_samples.discard(body);
+            let asleep = scene.sleep.sleeping(body);
             scene.refresh_motion(body);
+            let m = &mut scene.bodies.meta[body];
+            if !m.first && !m.anchored && (asleep || m.clock().starting(scene.clock.next).is_none()) {
+                m.rate_change = rows::RateChange::aligned_start(scene.clock.next, m.rate_change);
+            }
         }
     }));
     hooks.add_property_hook_for(&[gravity], Box::new(|state, world, _| {
@@ -269,6 +285,48 @@ pub fn angular_stride(m: &mut body::Assembly, spin2: f32, torsion: bool, first: 
 #[doc(hidden)]
 pub fn birth_ticks(raw: &str) -> Option<u8> { raw.parse::<u8>().ok().filter(|&n| n <= 7) }
 
+// The rate arbiter compares the integrated pose with the displacement
+// implied by the outgoing velocity. Rotation is measured as XYZ angles,
+// not the rotation vector. A unit cube tripped the finer rate between
+// 94.38 and 94.39 rad/s about Y, near 189 about X and Z, and near 120
+// about (1,1,0). Even a free spinning cube can interrupt its own step.
+fn promotes(turn: Quat, angular: Vec3, displacement: Vec3, correction: Vec3) -> bool {
+    let distance = displacement.length();
+    let linear = correction.length() / (solver::SLOP + distance);
+    if distance > 0.000005 && linear > 0.6 { return true; }
+    if turn == Quat::IDENTITY && angular == Vec3::ZERO { return false; }
+    // At the XYZ singularity one unit in the sine changes the branch.
+    // Round once after forming the relative basis.
+    let rows = glam::DMat3::from_quat(turn.as_dquat().normalize()).as_mat3().transpose().to_cols_array_2d();
+    let (x, y, z) = lune_roblox::datatypes::types::float32::to_euler("XYZ", &rows);
+    let euler = Vec3::new(x, y, z);
+    let angle = euler.length();
+    angle + distance > 0.000005 && linear + (euler - angular).length() / (solver::SLOP + angle) > 0.6
+}
+
+// Swept bounds can overlap while the objects are still apart. Leave a
+// roundoff allowance when evaluating touching shapes far from the origin.
+fn separated_sphere(a: &Collider, b: &Collider) -> bool {
+    let Shape::Ball { r } = a.shape else { return false };
+    let distance = match b.shape {
+        Shape::Ball { r: other } => (a.pose.pos - b.pose.pos).length() - other,
+        Shape::Box { half } => collide::sphere::box_distance(a.pose.pos, &b.pose, half),
+        _ => return false,
+    };
+    let scale = a.pose.pos.abs().max(b.pose.pos.abs()).max_element().max(r);
+    distance > r + 4.0 * f32::EPSILON * scale
+}
+
+// The pool and bowling recordings leave the struck object motionless
+// through a swept crossing, even if the last published poses overlap.
+// A sleeping assembly rejoins on the coarse grid, without retroactively
+// integrating gravity. Wait for the support and impact to solve together.
+fn wake_start(b: &Bodies, pair: broad::Pair, tick: usize) -> bool {
+    if !tick.is_multiple_of(4) { return false; }
+    let (a, c) = (&b.shapes[pair.0], &b.shapes[pair.1]);
+    !separated_sphere(a, c) && !separated_sphere(c, a)
+}
+
 // Upper boxes in the standing tower continue on the free-flight grid until the
 // impact below them produces relative closing motion. A swept pair alone cannot
 // load two separated or just-touching parallel faces falling with equal velocities.
@@ -290,7 +348,7 @@ fn unloaded_box_faces(bodies: &Bodies, a: &Collider, b: &Collider, down: Vec3) -
 // Check the cargo footprint and relative motion over the proposed 60 Hz interval.
 #[doc(hidden)]
 pub fn on_mobile_support(bodies: &Bodies, cargo: &Collider, base: &Collider, down: Vec3, gravity: Vec3) -> bool {
-    let (Shape::Box { half: cargo_half }, Shape::Box { half }) = (&cargo.shape, &base.shape) else { return false };
+    let Shape::Box { half } = &base.shape else { return false };
     let to_base = base.pose.rot.transpose();
     let up = to_base * -down;
     let axis = up.abs().max_position();
@@ -299,8 +357,19 @@ pub fn on_mobile_support(bodies: &Bodies, cargo: &Collider, base: &Collider, dow
         return false;
     }
 
-    let relative = to_base * cargo.pose.rot;
-    let extent = relative.x_axis.abs() * cargo_half.x + relative.y_axis.abs() * cargo_half.y + relative.z_axis.abs() * cargo_half.z;
+    let (sweep_radius, extent) = match cargo.shape {
+        Shape::Box { half } => {
+            let r = to_base * cargo.pose.rot;
+            (half.length(), r.x_axis.abs() * half.x + r.y_axis.abs() * half.y + r.z_axis.abs() * half.z)
+        }
+        Shape::Ball { r } => {
+            // A mechanism owns its clock even before the first constraint
+            // rows. A loose ball has the same footprint at every spin angle.
+            if [cargo.body, base.body].into_iter().any(|i| bodies.meta[i].driven_rate.ceiling == Some(0)) { return false; }
+            (0.0, Vec3::splat(r))
+        }
+        _ => return false,
+    };
     let offset = to_base * (cargo.pose.pos - base.pose.pos);
     let margin_u = half[u] - offset[u].abs() - extent[u];
     let margin_v = half[v] - offset[v].abs() - extent[v];
@@ -309,15 +378,31 @@ pub fn on_mobile_support(bodies: &Bodies, cargo: &Collider, base: &Collider, dow
 
     let normal = base.pose.rot.col(axis) * up[axis].signum();
     let point = cargo.pose.pos - normal * extent[axis];
-    let velocity_at = |id: body::BodyId| bodies.velocity.linear[id] + bodies.velocity.spin[id].cross(point - bodies.pos[id]);
-    let speed = to_base * (velocity_at(cargo.body) - velocity_at(base.body));
+    let relative_speed = |at: Vec3| {
+        let velocity = |id: body::BodyId| bodies.velocity.linear[id] + bodies.velocity.spin[id].cross(at - bodies.pos[id]);
+        to_base * (velocity(cargo.body) - velocity(base.body))
+    };
+    let speed = relative_speed(point);
     let normal_speed = speed[axis] * up[axis].signum();
     let dt = 1.0 / 60.0;
-    let sweep = (bodies.velocity.spin[cargo.body] - bodies.velocity.spin[base.body]).length() * cargo_half.length() * dt;
+    let spin = bodies.velocity.spin[cargo.body] - bodies.velocity.spin[base.body];
+    let sweep = spin.length() * sweep_radius * dt;
+    let mut reach = speed.abs() * dt + Vec3::splat(sweep);
+    if matches!(cargo.shape, Shape::Ball { .. }) {
+        // With no slip the contact point stands still but the centre rolls.
+        // Other contacts can redirect a roll. Use the same bounding radius
+        // as free flight, excluding twist about the support normal.
+        if bodies.meta[cargo.body].single_pair && bodies.meta[base.body].single_pair {
+            let end = (offset + relative_speed(cargo.pose.pos) * dt).abs() + extent;
+            if end[u] >= half[u] || end[v] >= half[v] { return false; }
+        } else {
+            reach += Vec3::splat(spin.cross(normal).length() * extent.length() * dt);
+        }
+    }
     let fall = (-gravity.dot(normal)).max(0.0) * dt * dt;
     gap <= solver::SLOP + (-normal_speed).max(0.0) * dt + fall + sweep
         && normal_speed.abs() * dt + fall + sweep < 2.0 * half[axis].min(extent[axis])
-        && speed[u].abs() * dt + sweep < margin_u && speed[v].abs() * dt + sweep < margin_v
+        && reach[u] < margin_u && reach[v] < margin_v
 }
 
 fn static_contact_stride(moving: &Collider, wall: &Collider, velocity: Vec3, spin: Vec3, down: Vec3, gravity: Vec3, single: bool) -> usize {
@@ -351,12 +436,14 @@ fn static_contact_stride(moving: &Collider, wall: &Collider, velocity: Vec3, spi
             let dt = stride as f32 / 240.0;
             let approach = velocity.dot(down).max(0.0) * dt;
             if !flat || offset[axis] * local_down[axis] >= 0.0 || gap[axis] < -(solver::SLOP + approach) { return 1; }
-            let vertical = moving.pose.rot.transpose() * down;
-            if vertical.abs().max_element() < 1.0 - 1e-6 { return 1; }
+            let mut vertical = (moving.pose.rot.transpose() * down).abs();
+            let dominant = vertical.max_position();
+            vertical[dominant] = 0.0;
+            if vertical.dot(half) > solver::SLOP { return 1; }
             // In both domino takes the initial upward launch advanced in whole 1/60 s intervals.
-            // Keep the entire footprint over the supporting face during the chosen physical step.
-            let drift = (to_wall * velocity).abs() * dt + Vec3::splat(rim_speed * dt);
-            let edge = offset.abs() + extent + drift;
+            // At the table edge it is the footprint at the start of the
+            // interval that counts (reciprocating-pusher, both PH27s).
+            let edge = offset.abs() + extent;
             if (0..3).all(|i| i == axis || edge[i] <= wall_half[i]) { stride } else { 1 }
         }
         _ => 1,
@@ -430,7 +517,7 @@ fn simulate(engine: &Engine, delta: f64) -> (bool, bool) {
             }
         }
         scene.edits(engine, &mut state, &setup);
-        scene.update_poses(engine, &mut state, &setup);
+        scene.update_poses(engine, &mut state, &setup, schedule.first);
         if !scene.placed.is_empty() {
             // and the place it went to (a body that moves on from there is an obstacle as any moving body is)
             for &id in &scene.reframed {
@@ -487,7 +574,7 @@ pub(crate) trait PhysicsInMotion: ::core::marker::Sized {
     ) -> body::BodyId;
     fn edits(&mut self, engine: &Engine, state: &mut State, setup: &gravity::Setup);
     fn update_masks(&mut self, engine: &Engine, state: &State);
-    fn update_poses(&mut self, engine: &Engine, state: &mut State, setup: &gravity::Setup);
+    fn update_poses(&mut self, engine: &Engine, state: &mut State, setup: &gravity::Setup, tick: usize);
     fn prepare(&mut self, state: &mut State, setup: &gravity::Setup, frame: Frame<'_>);
     fn gather(&mut self, state: &mut State, setup: &gravity::Setup, frame: Frame<'_>, updated: bool);
     fn mechanism_rates(&mut self, state: &State, frame: Frame<'_>);
@@ -525,13 +612,15 @@ impl PhysicsInMotion for Physics {
         let p = &mut self.pieces;
         p.clear();
         p.masses.extend(parts.iter().enumerate().map(|(i, &part)| gravity::local_mass(state, setup, i, part)));
-        let mut mass = if carries_visuals {
+        let rig = (!anchored && assembly.len() > 1 && humanoid::drives_root(state, root))
+            .then(|| gravity::joint_body(state, &engine.reflection, setup, root, &mut gravity::TorqueParts::default()));
+        let mut mass = if let Some(rig) = rig { rig.world } else if carries_visuals {
             // A joint-carried visual can still contribute to its carrier's mass and inertia.
             gravity::body_with_scratch(state, setup, assembly, &mut self.mass_parts, |i, part| gravity::local_mass(state, setup, i, part))
         } else {
             gravity::body_with_scratch(state, setup, parts, &mut self.mass_parts, |i, _| p.masses[i])
         };
-        if welded_mass && !anchored && assembly.len() > 1
+        if rig.is_none() && welded_mass && !anchored && assembly.len() > 1
             && let Some(grouped) = joints::solver_mass(state, &engine.reflection, root, setup) {
             mass.mass = grouped;
         }
@@ -568,7 +657,10 @@ impl PhysicsInMotion for Physics {
         for (index, &member) in parts.iter().enumerate() {
             let solid = query::solid_with(state, &engine.reflection, &names.shape, member);
             if assembly.len() == 1 {
-                flight_shape = FlightShape::from_part(solid.shape);
+                flight_shape = FlightShape::from_part(solid.shape, || {
+                    let inertia = gravity::in_engine::part_body::<true>(state, setup, member).1;
+                    Vec3::new(inertia.x_axis.x, inertia.y_axis.y, inertia.z_axis.z)
+                });
             }
             let edge = 2.0 * solid.half_extents().min_element();
             if edge > 0.0 { min_edge = min_edge.min(edge); }
@@ -586,9 +678,14 @@ impl PhysicsInMotion for Physics {
             }
             if let Some((lo, hi)) = &mut box_bounds {
                 if let query::Shape::Box(half) = solid.shape {
-                    let extent = frame.rot.x_axis.abs() * half.x + frame.rot.y_axis.abs() * half.y + frame.rot.z_axis.abs() * half.z;
-                    *lo = lo.min(frame.pos - extent);
-                    *hi = hi.max(frame.pos + extent);
+                    let (pos, extent) = if let Some(root) = p.poses.first() {
+                        let local = root.rot.transpose();
+                        let rot = local * frame.rot;
+                        let bounds = rot.x_axis.abs() * half.x + rot.y_axis.abs() * half.y + rot.z_axis.abs() * half.z;
+                        (local * (frame.pos - root.pos), bounds)
+                    } else { (Vec3::ZERO, half) };
+                    *lo = lo.min(pos - extent);
+                    *hi = hi.max(pos + extent);
                 } else { box_bounds = None; }
             }
             radius = radius.max(frame.pos.length() + rim(&solid.shape, solid.half_extents()));
@@ -631,7 +728,14 @@ impl PhysicsInMotion for Physics {
         let board = if !anchored && valid && assembly.len() == 1 && parts.len() == 1 { skateboard::Board::of(state, names.skateboard, root, p.poses[0].rot) } else { None };
         let b = &mut self.bodies;
         let fixed = anchored || super::super::ownership::remote(engine, state, root);
+        let changed_members = reuse.is_some_and(|id| {
+            let old = &b.meta[id];
+            !old.constrained && !old.contact && old.support.is_none() && b.parts[old.parts.clone()] != *parts
+        });
         let id = b.install(reuse, world, parts, mass, fixed.then_some(root), p);
+        if let Some(rig) = rig {
+            b.joint_frame(id, rig.axes, rig.centre, rig.inertia, gravity::inverse_inertia(rig.inertia));
+        }
         if has_deferred {
             b.meta[id].has_deferred = true;
             b.deferred_count += 1;
@@ -644,14 +748,29 @@ impl PhysicsInMotion for Physics {
         // the client's first owned frame is one frame of travel, the server's next frame holds that pose).
         let handed = reuse.is_some() && assembly.iter().any(|&part| self.handed.contains(part));
         let b = &mut self.bodies;
-        if !anchored && b.meta[id].first && b.meta[id].rate_change.is_none() && !handed {
+        if !fixed && !handed {
             let start = self.clock.frame_first;
-            let prefix = rows::FineClock::birth_prefix(state.sched.game_time, start);
-            b.meta[id].rate_change = Some(rows::RateChange { tick: start + prefix, before: 1 });
+            let m = &mut b.meta[id];
+            if !m.first && assembly.iter().any(|&part| self.reanchored.contains(part)) {
+                // Anchoring then releasing the root in the same edit still
+                // discards its clock (events/awake-membership-writes).
+                m.first = true;
+                m.rate_change = None;
+            }
+            if let Some(previous) = self.fallen.departed.remove(&root) {
+                m.rate_change = rows::RateChange::aligned_start(start, previous);
+            } else if m.first && m.rate_change.is_none() {
+                let prefix = rows::FineClock::birth_prefix(state.sched.game_time, start);
+                m.rate_change = Some(rows::RateChange { tick: start + prefix, before: 1 });
+            } else if changed_members && !m.first {
+                // events/touch-weld-rebuild: the original moving root
+                // restarts on its grid when a member detaches or rejoins.
+                m.rate_change = rows::RateChange::aligned_start(start, m.rate_change);
+            }
         }
         b.meta[id].radius = radius;
         b.meta[id].flight_shape = if let Some((lo, hi)) = box_bounds {
-            FlightShape::WeldedBoxes { launch_cut: (hi - lo + Vec3::splat(0.6)) * 30.0 }
+            FlightShape::WeldedBoxes { speed_cut: (hi - lo + Vec3::splat(0.6)) * 30.0, centre: (hi + lo) * 0.5 }
         } else { flight_shape };
         b.meta[id].min_edge = min_edge;
         if self.aero.len() <= id { self.aero.resize(id + 1, None); }
@@ -842,7 +961,8 @@ impl PhysicsInMotion for Physics {
         self.contacts.finish_edits();
     }
 
-    fn update_poses(&mut self, engine: &Engine, state: &mut State, setup: &gravity::Setup) {
+    fn update_poses(&mut self, engine: &Engine, state: &mut State, setup: &gravity::Setup, tick: usize) {
+        self.bodies.waking.clear();
         if self.reframed.is_empty() { return; }
         if self.sleep_changed {
             self.broad.sleeping_changed(&self.bodies, &mut self.sleep);
@@ -862,18 +982,24 @@ impl PhysicsInMotion for Physics {
         let b = &mut self.bodies;
         for &id in &self.reframed {
             b.endpoints.mark_root(b.meta[id].root);
+            let first = self.broad.wake.len();
+            let fixed = b.meta[id].shapes.start;
+            let old = (b.inv_mass[id] == 0.0 && b.meta[id].shapes.len() == 1).then(|| b.shapes[fixed].pose);
             self.broad.wake_neighbours(b, id);
             self.sleep_changed |= self.sleep.wake(b, id, &mut self.events);
             let range = b.meta[id].parts.clone();
             let parts = &b.parts[range.clone()];
             let masses = &b.part_mass[range.clone()];
-            let mut body = if b.meta[id].visual_parts != 0 && !b.meta[id].anchored {
+            let root = b.meta[id].root;
+            let rig = (!b.meta[id].anchored && (parts.len() > 1 || b.meta[id].visual_parts != 0) && humanoid::drives_root(state, root))
+                .then(|| gravity::joint_body(state, &engine.reflection, setup, root, &mut gravity::TorqueParts::default()));
+            let mut body = if let Some(rig) = rig { rig.world } else if b.meta[id].visual_parts != 0 && !b.meta[id].anchored {
                 let assembly = joints::assembly_parts(state, &engine.reflection, b.meta[id].root);
                 gravity::body_with_scratch(state, setup, &assembly, &mut self.mass_parts, |i, part| gravity::local_mass(state, setup, i, part))
             } else {
                 gravity::body_with_scratch(state, setup, parts, &mut self.mass_parts, |i, _| masses[i])
             };
-            if welded_mass && !b.meta[id].anchored && (b.meta[id].visual_parts != 0 || parts.len() > 1)
+            if rig.is_none() && welded_mass && !b.meta[id].anchored && (b.meta[id].visual_parts != 0 || parts.len() > 1)
                 && let Some(grouped) = joints::solver_mass(state, &engine.reflection, b.meta[id].root, setup) {
                 body.mass = grouped;
             }
@@ -907,11 +1033,41 @@ impl PhysicsInMotion for Physics {
                 }
             }
             b.meta[id].radius = radius;
+            if let Some(rig) = rig {
+                b.joint_frame(id, rig.axes, rig.centre, rig.inertia, gravity::inverse_inertia(rig.inertia));
+            }
             b.place_shapes(id);
             if b.inv_mass[id] == 0.0 { self.broad.fixed_body(b, id); }
+            if let Some(old) = old {
+                let floor = &b.shapes[fixed];
+                if old.rot != floor.pose.rot {
+                    self.contacts.invalidate(b.meta[id].shapes.clone());
+                } else if matches!(floor.shape, Shape::Box { .. }) && old.rot.y_axis == Vec3::Y {
+                    // A sleeping rider starts against its previous support
+                    // once, provided the new floor still shares a cell.
+                    // At height 19 the boundary is 4.3 studs down. Raising
+                    // the same scene to 21 moves it to 6.3 (Studio 0.751).
+                    let cells = broad::Bounds::of(floor).cells();
+                    for &rider in &self.broad.wake[first..] {
+                        let m = &b.meta[rider];
+                        if !m.level_support || m.shapes.len() != 1 || m.reframe { continue; }
+                        let moving = m.shapes.start;
+                        let shape = &b.shapes[moving];
+                        if matches!(shape.shape, Shape::Box { .. }) && shape.pose.pos.y > old.pos.y
+                            && cells.overlaps(broad::Bounds::of(shape).cells()) {
+                            let pair = broad::Pair(fixed.min(moving), fixed.max(moving));
+                            let cache = m.sleeping_face.as_deref().filter(|(p, _)| *p == pair).map(|(_, c)| *c).unwrap_or_default();
+                            b.waking.push((pair, old, cache));
+                        }
+                    }
+                }
+            }
             self.broad.wake_neighbours(b, id);
         }
-        for &id in &self.broad.wake { self.sleep_changed |= self.sleep.wake(b, id, &mut self.events); }
+        b.waking.sort_unstable_by_key(|row| row.0);
+        for &id in &self.broad.wake {
+            self.sleep_changed |= self.sleep.wake_contact(b, id, &mut self.events, tick);
+        }
         self.contacts.finish_edits();
         self.contacts.discard_reframed(b);
         for &id in &self.reframed { b.meta[id].reframe = false; }
@@ -923,12 +1079,16 @@ impl PhysicsInMotion for Physics {
         let skateboards = self.names.skateboard;
         let welded_mass = self.legacy_welded_mass;
         let b = &mut self.bodies;
-        for &id in &b.awake[self.prepared..] {
+        for slot in self.prepared..b.awake.len() {
+            let id = b.awake[slot];
             let m = &mut b.meta[id];
             m.prepared = true;
+            m.sleeping_face = None;
             m.near = false;
             m.stride = 1;
             m.driven_rate.ceiling = None;
+            m.driven_rate.coupled = false;
+            m.driven_rate.slider = false;
             m.through = schedule.slice;
             m.contact = false;
             m.constrained = false;
@@ -940,6 +1100,7 @@ impl PhysicsInMotion for Physics {
             let wrote = m.refresh;
             let mut input = if m.refresh {
                 m.refresh = false;
+                m.sleep_rim = 0.0;
                 motion_input(gravity::take_motion::<true>(state, setup, parts, m.root))
             } else {
                 Input { linear: b.velocity.linear[id], spin: b.velocity.spin[id], first: m.first, ..Input::default() }
@@ -950,7 +1111,16 @@ impl PhysicsInMotion for Physics {
             m.start = b.pos[id];
             m.start_rot = b.rot[id];
             let aero_body = air.and(self.aero.get(id).cloned().flatten());
-            let mut body = if input.blast_twist != Vec3::ZERO {
+            let turning = input.spin != Vec3::ZERO || input.twist != Vec3::ZERO || input.blast_twist != Vec3::ZERO;
+            let shape = m.flight_shape;
+            // Only the free-body predictor can carry uninterrupted angular
+            // momentum. Contact and drive impulses use the coupled integrator.
+            let isolated = !fixed && input.blast_twist == Vec3::ZERO && aero_body.is_none() && m.board.is_none()
+                && !matches!(shape, FlightShape::Other)
+                && !b.shapes[m.shapes.clone()].iter().any(|shape| shape.collidable);
+            let scaled = (isolated && turning && parts.len() == 1)
+                .then(|| gravity::in_engine::part_body::<true>(state, setup, m.root));
+            let mut body = if input.blast_twist != Vec3::ZERO || isolated && turning && parts.len() > 1 {
                 let assembly;
                 let members = if m.visual_parts == 0 { parts } else {
                     assembly = joints::assembly_parts(state, frame.reflection, m.root);
@@ -963,7 +1133,7 @@ impl PhysicsInMotion for Physics {
                     Some(b.world_body(id))
                 } else {
                     let masses = &b.part_mass[m.parts.clone()];
-                    Some(gravity::body_with_scratch(state, setup, parts, &mut self.mass_parts, |i, _| masses[i]))
+                    Some(gravity::body_with_scratch(state, setup, parts, &mut self.mass_parts, |i, _| scaled.unwrap_or(masses[i])))
                 }
             } else { None };
             let board = b.meta[id].board.map(|board| (board, b.rot_mat[id], b.meta[id].mass));
@@ -979,29 +1149,42 @@ impl PhysicsInMotion for Physics {
             let single = if m.visual_parts == 0 && let [(mass, inertia, _)] = &b.part_mass[m.parts.clone()] {
                 let isotropic = input.blast_twist == Vec3::ZERO && *inertia == Mat3::from_diagonal(Vec3::splat(inertia.x_axis.x));
                 Some(gravity::SinglePartFlight {
-                    centre: m.start, mass: *mass, isotropic,
+                    centre: m.start, mass: *mass, isotropic_moment: isotropic.then(|| scaled.map_or(*inertia, |s| s.1).x_axis.x),
+                    basis: (isotropic && turning && (isolated || g == Vec3::ZERO) && aero_body.is_none() && board.is_none())
+                        .then(|| Mat3::from(crate::world::frame::affine_of(state.dom.raw_get(m.root, setup.cframe)).matrix3)),
+                    principal: scaled.filter(|_| !isotropic).map(|(_, i, _)| {
+                        (Vec3::new(i.x_axis.x, i.y_axis.y, i.z_axis.z), b.rot_mat[id] * b.part_pose[m.parts.start].rot)
+                    }),
                     centred: b.part_pose[m.parts.start].pos == Vec3::ZERO,
                 })
             } else { None };
-            let turning = input.spin != Vec3::ZERO || input.twist != Vec3::ZERO || input.blast_twist != Vec3::ZERO;
-            let single_cut = match m.flight_shape {
-                FlightShape::Cube { speed_cut } if single.is_some() => Some(Vec3::splat(speed_cut)),
-                _ => None,
-            };
             let velocity = input.linear + input.push * b.inv_mass[id];
-            let (flight_shape, born) = (m.flight_shape, m.first);
-            let stride_of = |velocity: Vec3| {
-                let rate = if fixed {
-                    // All 410 measured Fixed airborne intervals fit 240 Hz in Studio 0.747 step-flight.
-                    Some(240.0)
-                } else if let Some(cut) = single_cut {
-                    Some(240.0 / swept_box_stride(velocity, cut) as f32)
-                } else if matches!(flight_shape, FlightShape::WeldedBoxes { .. }) && turning {
-                    None
-                } else { flight_shape.rate(velocity, born) };
-                if fixed { 1 } else { rate.map_or(4, |r| (240.0 / r) as usize) }
+            // A vertical box drop can acquire a small sideways reaction on
+            // landing. Keep filtering the fall through subsequent rebounds.
+            let straight = !turning && velocity.with_y(0.0) == Vec3::ZERO;
+            let vertical = !fixed && aero_body.is_none() && m.parts.len() == 1 && m.shapes.len() == 1
+                && b.shapes[m.shapes.start].collidable && match shape {
+                    FlightShape::Ball { .. } => straight,
+                    FlightShape::Block { .. } | FlightShape::Cube { .. } =>
+                        g.y < 0.0 && (straight && velocity.y <= -1.0 && m.start_rot * Vec3::Y == Vec3::Y
+                            || m.activity.vertical().is_some() && !wrote),
+                    _ => false,
+                };
+            // Leaving a contact doesn't cancel the temporary increase in
+            // step frequency. The hold expires on the same world grid.
+            let rolling = matches!(shape, FlightShape::Ball { .. } | FlightShape::Cube { .. } | FlightShape::Block { .. }) && !fixed && !isolated && !wrote
+                && m.driven_rate.continuing(schedule.first + schedule.slice);
+            let mut free_rate = (vertical && matches!(shape, FlightShape::Ball { .. }) || rolling).then_some(m.driven_rate);
+            if let Some(rate) = &mut free_rate { rate.ceiling = Some(4); }
+            let adaptive = isolated || vertical || rolling || matches!(shape, FlightShape::Cube { .. })
+                || !turning && matches!(shape, FlightShape::Block { .. });
+            let stride_of = |velocity, spin| {
+                if fixed { 1 }
+                else if isolated || rolling { shape.stride(velocity, spin) }
+                else if adaptive || (!turning && m.first) { shape.stride(velocity, Vec3::ZERO) }
+                else { 4 }
             };
-            let flight_stride = stride_of(velocity);
+            let flight_stride = stride_of(velocity, input.spin);
             m.stride = flight_stride;
             let first = schedule.first + schedule.slice;
             let clock = rows::Clock::new(flight_stride, m.rate_change);
@@ -1009,7 +1192,10 @@ impl PhysicsInMotion for Physics {
                 m.early_half_step = !fixed && flight_stride == 2 && clock.rate_change.is_some_and(|c| c.tick.saturating_sub(first) > 2);
             }
             let launch = m.early_half_step && clock.rate_change.is_some_and(|c| first < c.tick);
+            // Gravity is sampled one physical start ahead in free flight. Keep the sample
+            // across callbacks without starts (Studio 0.751, gravity-off-midflight).
             let sample_gravity = |turn: Quat, linear: Vec3| {
+                let g = m.flight_gravity.replace(g).unwrap_or(g);
                 match board {
                     Some((board, rotation, mass)) => {
                         let rotation = if turn == Quat::IDENTITY { rotation } else { Mat3::from_quat(turn) * rotation };
@@ -1018,47 +1204,86 @@ impl PhysicsInMotion for Physics {
                     None => g,
                 }
             };
-            let clocked = !fixed && (single_cut.is_some() || launch);
+            let clocked = !fixed && (adaptive || launch || turning && matches!(shape, FlightShape::Ball { .. }));
+            if vertical {
+                m.activity.fall(wrote);
+            } else if clocked && g == Vec3::ZERO && single.is_some() && board.is_none() && aero_body.is_none() {
+                let radius = if matches!(shape, FlightShape::Ball { .. }) { m.radius * 3.0_f32.sqrt() } else { m.radius };
+                m.activity.coast(wrote, first, m.start, m.start_rot, radius);
+            } else { m.activity.clear(); }
             let waits = self.flights.rides(id) && !wrote && !m.first && !clocked && single.is_none() && aero_body.is_none()
                 && board.is_none() && m.visual_parts == 0 && parts.len() > 1;
+            // Integrate an unpowered weld at its centre, in world coordinates.
+            // Adding a frame's combined displacement loses intervening f32
+            // roundoff at off-origin positions (events/touch-weld-rebuild).
+            let origin = if !turning && !waits && !input.steering && single.is_none() && aero_body.is_none() {
+                m.start
+            } else { Vec3::ZERO };
             let waiting = body.filter(|_| waits).and_then(|body| {
                 let count = schedule.count - schedule.slice;
                 self.flights.wait((id, body), input, m.radius, clock.intervals(first, count), [frame.dt, count as f32 * FINE_DT], g)
             });
             let prediction = if let Some(waiting) = waiting {
-                m.flight_end = 0;
                 waiting
             } else if clocked {
                 let mut tick = first;
                 let end = schedule.first + schedule.count;
-                let mut previous_end = m.flight_end;
-                let result = gravity::flight_steps::<true>(input, body, (sample_gravity, steer), single, &mut m.flight_drift, flight, |velocity, _| {
-                    let stride = single_cut.map_or(clock.stride, |cut| swept_box_stride(velocity, cut));
+                // A change of stride can overlap a span started here, never a pose already
+                // published by an earlier callback (Studio 0.751, gravity/shared-clock-sizes).
+                let mut previous_end = first;
+                if wrote { m.flight_width = flight_stride; }
+                let mut last_solve = None;
+                let mut previous_turn = Quat::IDENTITY;
+                let mut previous_width = 0;
+                let compact = matches!(shape, FlightShape::Cube { .. } | FlightShape::Ball { .. });
+                let interpolate = isolated || compact && input.spin.length_squared() > 60.0 * 60.0;
+                let mut drift = gravity::FlightDrift { start: origin, rotation: interpolate.then_some(Quat::IDENTITY), dt: 0.0 };
+                gravity::flight_steps::<true>(input, body, (sample_gravity, steer), single, &mut drift, flight, |velocity, spin, position, turn| {
+                    if let Some((at, width, before)) = last_solve.take() {
+                        if let Some(history) = m.activity.vertical_mut() {
+                            history.free.observe(at, width, before, velocity.y, position.y, g != Vec3::ZERO, false);
+                        } else if let Some(rest) = m.activity.free_mut() {
+                            rest.observe(at, width, position, (turn * m.start_rot).normalize());
+                        }
+                    }
+                    if m.activity.free().is_some_and(|h| h.ready.is_some()) { return None; }
+                    if compact && previous_width > 1 && spin.length_squared() > 60.0 * 60.0
+                        && promotes(turn * previous_turn.conjugate(), spin * (previous_width as f32 / 240.0), Vec3::ZERO, Vec3::ZERO) {
+                        m.spin_until = tick.saturating_add(60);
+                    }
+                    let stride = stride_of(velocity, spin);
                     let clock = rows::Clock { stride, ..clock };
                     while tick < end {
                         let at = tick;
                         tick += 1;
-                        let width = match clock.flight_start(at, launch) {
-                            Some(width) => width,
-                            None => continue,
-                        };
-                        // Studio 0.749 gravity-off-midflight PH25: the last published
-                        // coarse pose stays in place. Only rewind a span begun in this callback.
+                        let half = launch || !m.first && stride == 2;
+                        let width = if let Some(rate) = &mut free_rate {
+                            let stride = rate.select(clock, at, m.first && at == first, stride, 4);
+                            rate.clock(rows::Clock { stride, ..clock }).starting(at)
+                        } else if at < m.spin_until { Some(1) }
+                        else { clock.flight_start(at, half, m.flight_width) };
+                        let Some(width) = width else { continue };
+                        previous_turn = turn;
+                        previous_width = width;
+                        if single.is_some() { self.samples.record(slot, at, width, position, turn * m.start_rot); }
+                        if vertical || m.activity.free().is_some() { last_solve = Some((at, width, velocity.y)); }
                         let overlap = previous_end.saturating_sub(at);
+                        m.flight_width = width;
                         previous_end = at + width;
                         return Some((width as f32 / 240.0, overlap as f32 / 240.0));
                     }
                     None
-                });
-                m.flight_end = previous_end;
-                result
+                })
             } else {
-                m.flight_end = 0;
-                let intervals = clock.intervals(first, schedule.count - schedule.slice);
-                let mut ticks = intervals.into_iter().flat_map(|(stride, count)| std::iter::repeat_n(stride, count));
-                gravity::flight_steps::<true>(input, body, (sample_gravity, steer), single, &mut gravity::FlightDrift::default(), flight,
-                    |_, _| ticks.next().map(|width| (width as f32 / 240.0, 0.0)))
+                let mut ticks = (first..schedule.first + schedule.count).filter_map(|at| clock.starting(at).map(|width| (at, width)));
+                let mut drift = gravity::FlightDrift { start: origin, ..Default::default() };
+                gravity::flight_steps::<true>(input, body, (sample_gravity, steer), single, &mut drift, flight,
+                    |_, _, position, turn| ticks.next().map(|(at, width)| {
+                        if single.is_some() { self.samples.record(slot, at, width, position, turn * m.start_rot); }
+                        (width as f32 / 240.0, 0.0)
+                    }))
             };
+            if let Some(rate) = free_rate { self.samples.predict(id, m.driven_rate.proxy_stride, rate); }
             m.board_flight = flight_board;
             (m.predicted, b.velocity.linear[id], b.velocity.spin[id]) = prediction;
             let angular_impulse = input.twist != Vec3::ZERO || input.blast_twist != Vec3::ZERO;
@@ -1104,23 +1329,62 @@ impl PhysicsInMotion for Physics {
                     break;
                 }
             }
+            if !frame.fixed && !self.broad.wake.is_empty() {
+                let b = &self.bodies;
+                let tick = frame.schedule.first + frame.schedule.slice;
+                let broad = &mut self.broad;
+                broad.wake.clear();
+                broad.pairs.retain(|&pair| {
+                    let (a, c) = (&b.shapes[pair.0], &b.shapes[pair.1]);
+                    if b.inv_mass[a.body] == 0.0 || b.inv_mass[c.body] == 0.0 { return true; }
+                    let rest = if self.sleep.sleeping(a.body) { a.body }
+                        else if self.sleep.sleeping(c.body) { c.body }
+                        else { return true };
+                    if (matches!(a.shape, Shape::Ball { .. }) || matches!(c.shape, Shape::Ball { .. }))
+                        && [a, c].into_iter().all(|p| matches!(p.shape, Shape::Ball { .. } | Shape::Box { .. })
+                            && b.meta[p.body].parts.len() == 1 && b.meta[p.body].shapes.len() == 1)
+                        && !wake_start(b, pair, tick) {
+                        broad.deferred.push(pair);
+                        return false;
+                    }
+                    broad.wake.push(rest);
+                    true
+                });
+                if !broad.deferred.is_empty() {
+                    broad.touch_pairs.retain(|p| broad.deferred.binary_search(p).is_err());
+                }
+            }
             if self.broad.wake.is_empty() { break; }
             for &id in &self.broad.wake { self.sleep_changed |= self.sleep.wake(&mut self.bodies, id, &mut self.events); }
         }
         let b = &mut self.bodies;
+        if !b.waking.is_empty() {
+            self.broad.pairs.extend(b.waking.iter().map(|row| row.0));
+            self.broad.pairs.sort_unstable();
+            self.broad.pairs.dedup();
+        }
         self.contacts.pairs(&self.broad.pairs);
         self.sources.world_clock.reset(frame.fixed);
         b.pair_epoch += 1;
+        for pair in &self.broad.deferred {
+            for id in [b.shapes[pair.0].body, b.shapes[pair.1].body] {
+                if !self.sleep.sleeping(id) { b.meta[id].near = true; }
+            }
+        }
         for pair in self.broad.pairs.iter().chain(&self.broad.held) {
             for id in [b.shapes[pair.0].body, b.shapes[pair.1].body] {
                 b.meta[id].near = true;
+                b.meta[id].single_pair = b.meta[id].pair_epoch != b.pair_epoch;
                 b.meta[id].pair_epoch = b.pair_epoch;
             }
         }
         for pair in &self.broad.touch_pairs {
-            for id in [b.shapes[pair.0].body, b.shapes[pair.1].body] {
-                if b.meta[id].pair_epoch != b.pair_epoch {
-                    b.meta[id].near = true;
+            let (a, c) = (&b.shapes[pair.0], &b.shapes[pair.1]);
+            for id in [a.body, c.body] {
+                b.meta[id].near = true;
+                // A sensor observes a body's own starts. Only a potentially
+                // solid approach needs fine steps before it has a contact row.
+                if b.meta[id].pair_epoch != b.pair_epoch && a.collidable && c.collidable && a.allows(c) {
                     b.meta[id].stride = 1;
                 }
             }
@@ -1130,9 +1394,22 @@ impl PhysicsInMotion for Physics {
     fn mechanism_rates(&mut self, state: &State, frame: Frame<'_>) {
         self.driven_bodies.clear();
         self.islands.begin(self.bodies.meta.len(), &self.bodies.awake);
-        let b = &self.bodies;
+        let b = &mut self.bodies;
         let islands = &mut self.islands;
-        for [a, c] in self.sources.connections.iter().map(|edge| edge.bodies).chain(self.sources.rows.iter().map(|r| r.bodies)) {
+        for ([a, c], owner) in self.sources.connections.iter().map(|edge| (edge.bodies, Some(edge.owner)))
+            .chain(self.sources.rows.iter().map(|r| (r.bodies, r.mechanism))) {
+            // A bob approaching another mechanism shares its constraint
+            // clock even before the two shapes touch.
+            for (id, other) in [(a, c), (c, a)] {
+                if !b.live(id) || b.meta[id].pair_epoch != b.pair_epoch || b.inv_mass[id] == 0.0 { continue; }
+                let rate = &mut b.meta[id].driven_rate;
+                if !frame.fixed && b.inv_mass.get(other) == Some(&0.0)
+                    && owner.and_then(|owner| state.dom.get(owner)).is_some_and(|o| Some(o.class) == self.names.prismatic) {
+                    rate.slider = true;
+                } else {
+                    rate.ceiling = Some(0);
+                }
+            }
             if b.live(a) && b.live(c) && b.meta[a].prepared && b.meta[c].prepared && b.meta[a].world == b.meta[c].world {
                 islands.join(a, c);
             }
@@ -1157,10 +1434,10 @@ impl PhysicsInMotion for Physics {
             for id in connection.bodies {
                 if !b.live(id) || !b.meta[id].prepared { continue; }
                 let m = &mut b.meta[id];
-                // The articulated tip took four fine birth intervals alongside a free witness
-                // advancing six or seven. Both single and multi-link hinged controls share this start.
-                let hinge_birth = m.first && body != partner && Some(obj.class) == self.names.hinge;
-                let mut limit = if hinge_birth { 1 } else { stride };
+                // The pivot takes each fine interval in its first callback, even beside a free
+                // witness advancing six or seven (Studio 0.751, fuzz socket-52 and universal-279).
+                let pivot_birth = m.first && body != partner && self.names.pivots.contains(&Some(obj.class));
+                let mut limit = if pivot_birth { 1 } else { stride };
                 let stride = m.stride.min(limit);
                 // The spring joins its own half-step grid at birth. In springs-and-lengths it
                 // starts [1,2] beside a three-tick free body and [1,1,2] beside a six-tick body.
@@ -1171,16 +1448,25 @@ impl PhysicsInMotion for Physics {
                     change.tick = frame.schedule.first + 1 + ((left - 1) & (stride - 1));
                 }
                 let torsion = Some(obj.class) == self.names.torsion;
-                if stride > 1 {
+                // Free and independently driven cubes share the same swept
+                // volume rule. The rim-speed estimate for links makes a cube
+                // running at 18 rad/s split its step (torque-start).
+                let other = if id == body { partner } else { body };
+                let fixed_goal = self.names.align_position.is_some_and(|(class, _)| obj.class == class)
+                    && b.inv_mass.get(other) == Some(&0.0);
+                let independent = (body == partner || fixed_goal) && m.pair_epoch != b.pair_epoch && !m.held && b.inv_mass[id] > 0.0
+                    && matches!(m.flight_shape, FlightShape::Cube { .. } | FlightShape::Ball { .. });
+                if stride > 1 && !independent {
                     limit = limit.min(angular_stride(m, b.velocity.spin[id].length_squared(), torsion, frame.schedule.first));
                 }
                 m.stride = m.stride.min(limit);
                 // Coupled bodies keep the mechanism/contact clock selected above. An
                 // independent drive can change the speed grade at the next world slot.
-                if body != partner {
+                if m.driven_rate.coupled && m.driven_rate.slider {
+                    m.driven_rate.ceiling = Some(limit);
+                } else if body != partner && !fixed_goal || m.pair_epoch == b.pair_epoch {
                     m.driven_rate.ceiling = Some(0);
-                } else if !frame.fixed && m.pair_epoch != b.pair_epoch && !m.held && b.inv_mass[id] > 0.0
-                    && matches!(m.flight_shape, FlightShape::Cube { .. } | FlightShape::Ball) {
+                } else if !frame.fixed && independent {
                     if m.driven_rate.ceiling.is_none() { self.driven_bodies.push(id); }
                     m.driven_rate.ceiling = Some(m.driven_rate.ceiling.unwrap_or(4).min(limit));
                 }
@@ -1209,10 +1495,12 @@ impl PhysicsInMotion for Physics {
         if frame.fixed { return; }
         let bodies = &mut self.bodies;
         let down = frame.gravity.normalize_or_zero();
+        self.contacts.couple(bodies, &mut self.driven_bodies);
         let check_drives = !self.sources.connections.is_empty();
         for pair in self.broad.pairs.iter().chain(&self.broad.held) {
             let (a, b) = (&bodies.shapes[pair.0], &bodies.shapes[pair.1]);
             let (i, j) = (a.body, b.body);
+            if bodies.meta[i].driven_rate.coupled || bodies.meta[j].driven_rate.coupled { continue; }
             // A newborn mobile pair keeps its birth clock. In rocket-contact-start the
             // touching and free controls took the same fine prefix and final coarse step.
             if bodies.inv_mass[i] > 0.0 && bodies.inv_mass[j] > 0.0 && bodies.meta[i].first && bodies.meta[j].first {
@@ -1232,7 +1520,52 @@ impl PhysicsInMotion for Physics {
             }
             for (moving, other) in [(a, b), (b, a)] {
                 let id = moving.body;
-                if bodies.inv_mass[id] == 0.0 || bodies.meta[id].stride == 1 { continue; }
+                // A projected broadphase overlap is not a contact. Keep a
+                // sphere's speed grade up to its first impulse, including on
+                // a slope or the edge of a box (drop/ball-corner-high).
+                let m = &bodies.meta[id];
+                let linear = bodies.velocity.linear[id];
+                // A rolling sphere keeps its last rate up to the first
+                // overlapping start. An approaching mechanism can already
+                // require finer steps on the other side of the pair.
+                if bodies.inv_mass[other.body] > 0.0 && bodies.inv_mass[id] > 0.0
+                    && m.driven_rate.ceiling != Some(0) && bodies.meta[other.body].driven_rate.ceiling != Some(0)
+                    && separated_sphere(moving, other) { continue; }
+                // A partial footprint changes the contact polygon. An
+                // independent part keeps its grade until a correction
+                // at the edge or at landing interrupts its coarse step.
+                let by_slab = m.single_pair && !m.constrained && matches!(m.flight_shape, FlightShape::Cube { .. } | FlightShape::Block { .. })
+                    && matches!(moving.shape, Shape::Box { .. }) && other.pose.rot.y_axis == Vec3::Y
+                    && matches!(other.shape, Shape::Box { half } if half.y < half.x.min(half.z));
+                let dropping = matches!(moving.shape, Shape::Box { .. }) && m.single_pair
+                    && other.pose.rot.y_axis == Vec3::Y && moving.pose.pos.y > other.pose.pos.y
+                    && (m.activity.vertical().is_some() || (linear.y <= -1.0 && linear.with_y(0.0) == Vec3::ZERO
+                        && bodies.velocity.spin[id] == Vec3::ZERO && moving.pose.rot.y_axis == Vec3::Y)
+                        || m.level_support && m.driven_rate.continuing(frame.schedule.first + frame.schedule.slice));
+                let rolling = matches!(moving.shape, Shape::Ball { .. }) && matches!(other.shape, Shape::Box { .. } | Shape::Ball { .. });
+                // The approaching marbles in peg-board keep their
+                // individual speed grades through the first common
+                // impact. Neither forces the other to 240 Hz.
+                let peer = bodies.inv_mass[other.body] > 0.0 && matches!(other.shape, Shape::Ball { .. })
+                    && bodies.meta[other.body].parts.len() == 1 && bodies.meta[other.body].shapes.len() == 1
+                    && other.pose.pos == bodies.pos[other.body] && bodies.meta[other.body].driven_rate.ceiling != Some(0);
+                let still = bodies.inv_mass[other.body] == 0.0 && bodies.velocity.spin[other.body] == Vec3::ZERO
+                    && bodies.velocity.linear[other.body] == Vec3::ZERO;
+                if (rolling || dropping && matches!(other.shape, Shape::Box { .. }))
+                    && bodies.meta[id].parts.len() == 1
+                    && bodies.meta[id].shapes.len() == 1 && moving.pose.pos == bodies.pos[id]
+                    && bodies.inv_mass[id] > 0.0 && (still || rolling && peer)
+                    || by_slab && bodies.inv_mass[id] > 0.0 && bodies.inv_mass[other.body] == 0.0
+                        && bodies.velocity.spin[other.body] == Vec3::ZERO && bodies.velocity.linear[other.body].y == 0.0 {
+                    if bodies.meta[id].driven_rate.ceiling.is_none() {
+                        bodies.meta[id].driven_rate.ceiling = Some(4);
+                        self.driven_bodies.push(id);
+                    }
+                    continue;
+                }
+                if bodies.inv_mass[id] == 0.0 { continue; }
+                if matches!(moving.shape, Shape::Ball { .. }) { bodies.meta[id].driven_rate.ceiling = Some(0); }
+                if bodies.meta[id].stride == 1 { continue; }
                 let m = &mut bodies.meta[id];
                 let stride = if bodies.inv_mass[other.body] == 0.0 {
                     let spin = bodies.velocity.spin[id];
@@ -1271,7 +1604,7 @@ impl PhysicsInMotion for Physics {
         let fixed = self.fixed(state, workspace);
         if self.bodies.awake.is_empty() {
             self.sources.notify(state, &mut self.bodies, &self.broad, schedule);
-            self.events.finish(state, &self.bodies, &self.sleep);
+            self.events.finish(state, &self.bodies, &self.sleep, schedule);
             return;
         }
         let steps = schedule.count;
@@ -1279,6 +1612,7 @@ impl PhysicsInMotion for Physics {
         let h = FINE_DT;
         let air = self.names.fluid.air(state, workspace);
         let frame = Frame { reflection: &engine.reflection, workspace, gravity: g, stream, dt, fixed, schedule, air };
+        self.samples.begin(!fixed && steps >= 2);
         self.flights.expect(state, &self.bodies, walk_scene && air.is_none());
         self.prepare(state, setup, frame);
         self.flights.expect(state, &self.bodies, false);
@@ -1308,7 +1642,8 @@ impl PhysicsInMotion for Physics {
             for &id in &self.bodies.awake[before..] { self.islands.activate(id); }
         }
         let mut emit_mask = self.sources.emission_mask(&self.bodies, schedule);
-        if !self.broad.pairs.is_empty() || !self.broad.held.is_empty() || !self.broad.touch_pairs.is_empty() || emit_mask != 0
+        if !self.broad.pairs.is_empty() || !self.broad.held.is_empty() || !self.broad.touch_pairs.is_empty()
+            || !self.broad.deferred.is_empty() || emit_mask != 0
             || !self.sources.invalid_rotations.get_mut().is_empty() {
             // Studio 0.747 roll-spin: the decay of a sphere spinning against a plane was 0.0512949 to 0.0512953 per second.
             let decay = gravity::physical_spin_damping(h);
@@ -1329,12 +1664,20 @@ impl PhysicsInMotion for Physics {
                     emit_mask = self.sources.emission_mask(&self.bodies, schedule);
                 }
                 let driven = substep != 0 && self.driven_starts(schedule);
+                if substep != 0 && tick.index.is_multiple_of(4) {
+                    escaped |= self.broad.deferred.iter().any(|&pair| wake_start(&self.bodies, pair, tick.index));
+                }
                 if substep != 0 { humanoid::walk::mixed::guard(self, state, remaining); }
                 let emit = driven || emit_mask & (1 << (tick.index & 3)) != 0;
                 if substep != 0 && !emit { self.sources.clear_rows(); }
                 if substep != 0 && (emit || escaped) {
                     let already_awake = self.bodies.awake.len();
-                    if escaped { self.gather(state, setup, remaining, true); }
+                    if escaped {
+                        self.gather(state, setup, remaining, true);
+                        if !fixed {
+                            self.contacts.couple(&mut self.bodies, &mut self.driven_bodies);
+                        }
+                    }
                     if emit {
                         self.sources.notify(state, &mut self.bodies, &self.broad, schedule);
                         // Emission consumes the turn phase. Take the snapshot before that happens.
@@ -1358,6 +1701,7 @@ impl PhysicsInMotion for Physics {
                 escaped = false;
                 let b = &mut self.bodies;
                 humanoid::walk::mixed::park(b, state, &self.sources, emit_mask, remaining.schedule.count - remaining.schedule.slice);
+                let mut count_contacts = false;
                 for i in 0..b.awake.len() {
                     let id = b.awake[i];
                     if !b.meta[id].near { continue; }
@@ -1371,21 +1715,37 @@ impl PhysicsInMotion for Physics {
                         for missed in b.meta[id].through..substep {
                             if let Some(stride) = clock.starting(schedule.first + missed) {
                                 let elapsed = h * stride as f32;
+                                let before = b.velocity.linear[id].y;
                                 b.apply_gravity(id, b.own_gravity(id, g), elapsed);
                                 let steer = b.steer(id, elapsed);
                                 b.velocity.spin[id] *= damping(stride);
                                 b.add_steer(id, steer);
                                 b.integrate_pose(id, elapsed);
+                                if let Some(history) = b.meta[id].activity.vertical_mut() {
+                                    history.solved.observe(schedule.first + missed, stride, before,
+                                        b.velocity.linear[id].y, b.pos[id].y, g != Vec3::ZERO, false);
+                                }
                             }
                         }
                     }
-                    if b.meta[id].pair_epoch == b.pair_epoch {
-                        b.before_contact_forces.linear[id] = b.velocity.linear[id];
-                        b.before_contact_forces.spin[id] = b.velocity.spin[id];
+                    // An ascending sphere can leave the broadphase within
+                    // this callback. Its remaining free steps still count
+                    // toward the same velocity history as the rebound.
+                    let impulse = b.drive_samples.at_physical_start(id, b.meta[id].root, tick.index);
+                    if b.meta[id].pair_epoch == b.pair_epoch || b.meta[id].activity.vertical().is_some() {
+                        b.meta[id].driven_rate.contacts = 0;
+                        count_contacts |= !b.meta[id].single_pair && b.meta[id].driven_rate.ceiling == Some(4);
+                        // A script impulse participates in the solve, but
+                        // cannot create restitution on a resting contact.
+                        let (push, twist) = impulse.unwrap_or_default();
+                        b.before_contact_forces.linear[id] = b.velocity.linear[id] - push;
+                        b.before_contact_forces.spin[id] = b.velocity.spin[id] - twist;
                     }
                     b.apply_gravity(id, b.own_gravity(id, g), dt);
                     let steer = b.steer(id, dt);
-                    b.velocity.spin[id] *= damping(stride);
+                    if let Some((_, twist)) = impulse {
+                        b.velocity.spin[id] = (b.velocity.spin[id] - twist) * damping(stride) + twist;
+                    } else { b.velocity.spin[id] *= damping(stride); }
                     b.add_steer(id, steer);
                     b.correction.linear[id] = Vec3::ZERO;
                     b.correction.spin[id] = Vec3::ZERO;
@@ -1399,20 +1759,58 @@ impl PhysicsInMotion for Physics {
                     let time = state.sched.time() - (steps - 1 - substep) as f64 * f64::from(h);
                     self.summaries.record(b, &self.contacts, &self.sleep, tick, time);
                 }
+                if count_contacts {
+                    for (pair, _) in &self.contacts.current {
+                        let (a, c) = (&b.shapes[pair.0], &b.shapes[pair.1]);
+                        for (moving, other) in [(a, c), (c, a)] {
+                            let m = &mut b.meta[moving.body];
+                            if !m.single_pair && m.driven_rate.ceiling == Some(4) && !separated_sphere(moving, other) {
+                                m.driven_rate.contacts = m.driven_rate.contacts.saturating_add(1);
+                            }
+                        }
+                    }
+                }
                 humanoid::walk::tick::solve(state, b, &mut self.sources.rows, tick, |b, rows| {
                     self.solver.step(b, &mut self.contacts, &mut self.islands, rows, &self.sources.point_starts, tick);
                 });
+                b.waking.clear();
                 if emit || substep == 0 { self.sources.solved(); }
                 for i in 0..b.awake.len() {
                     let id = b.awake[i];
                     if !b.meta[id].near { continue; }
                     let clock = b.meta[id].clock();
                     let Some((stride, dt)) = tick.duration(clock) else { continue };
+                    // A resize or gravity change rechecks the old sleeping
+                    // pose. It must test the full reaction to the new load.
+                    if !b.meta[id].recheck && b.meta[id].level_support && b.meta[id].contact && !b.meta[id].constrained
+                        && b.correction.linear[id].length_squared() <= super::sleep::in_kinds::LINEAR.powi(2)
+                        && super::sleep::level_settled(b.meta[id].quiet, substep) { continue; }
+                    if b.meta[id].contact || b.meta[id].constrained {
+                        self.samples.record(i, tick.index, stride, b.pos[id], b.rot[id]);
+                    }
                     if pair_translations && stride == 1 && b.meta[id].pair_epoch != b.pair_epoch
                         && let Some(origin) = humanoid::translation::completed(state, id, tick.index) {
                         b.integrate_pose_from(id, origin, 2.0 * dt, dt);
                     } else { b.integrate_pose(id, dt); }
-                    b.meta[id].through = substep + stride;
+                    if b.meta[id].driven_rate.ceiling.is_some_and(|limit| limit > 0) {
+                        let delta = b.rot[id] * b.meta[id].driven_rate.origin.1.conjugate();
+                        let correction = b.correction.linear[id] * dt;
+                        b.meta[id].driven_rate.promote |= promotes(delta, b.velocity.spin[id] * dt,
+                            (b.velocity.linear[id] + b.correction.linear[id]) * dt, correction);
+                    }
+                    // On the first interrupted start the full velocity
+                    // solve uses the borrowed width. A further start in
+                    // this callback samples the pose on its original grid.
+                    let width = usize::from(b.meta[id].driven_rate.interrupted_width).max(stride);
+                    b.meta[id].through = substep + width;
+                    if width != stride { b.meta[id].last_pose_dt = h * width as f32; }
+                    if !b.meta[id].constrained && b.meta[id].activity.vertical().is_some() {
+                        let contact = b.meta[id].contact;
+                        if let Some(history) = b.meta[id].activity.vertical_mut() {
+                            history.solved.observe(tick.index, stride, b.before_contact_forces.linear[id].y,
+                                b.velocity.linear[id].y, b.pos[id].y, g != Vec3::ZERO, contact);
+                        }
+                    }
                     if !escaped && substep + stride < steps && (b.meta[id].contact || b.meta[id].constrained) {
                         escaped = self.broad.escaped(b, id, dt, g);
                     }
@@ -1442,9 +1840,44 @@ impl PhysicsInMotion for Physics {
         for i in 0..b.awake.len() {
             let id = b.awake[i];
             let m = &mut b.meta[id];
+            // A short callback can fall between two starts on the same
+            // supporting face. No new manifold was sampled in that case.
+            if m.level_support && !m.contact {
+                m.level_support = m.near && m.single_pair && !m.constrained
+                    && m.clock().intervals(frame.schedule.first, frame.schedule.count).iter().all(|&(_, n)| n == 0);
+                m.contact = m.level_support;
+            }
             if m.held || m.contact || m.constrained {
-                m.flight_end = 0;
+                let lost_axis = if matches!(m.flight_shape, FlightShape::Ball { .. }) {
+                    b.velocity.spin[id] != Vec3::ZERO || b.velocity.linear[id].with_y(0.0) != Vec3::ZERO
+                } else {
+                    !m.level_support || b.velocity.spin[id].length() * m.radius >= super::sleep::in_kinds::RIM
+                        || b.velocity.linear[id].with_y(0.0).length() >= super::sleep::in_kinds::LINEAR
+                };
+                if m.held || m.constrained || !m.single_pair || m.driven_rate.ceiling != Some(4) || lost_axis || m.activity.vertical().is_none() {
+                    m.activity.clear();
+                }
+                m.flight_gravity = None;
+                m.flight_width = 4;
+                m.spin_until = 0;
+                if !m.recheck && let Some((_, y, speed)) = m.activity.vertical().and_then(|h| h.solved.resting) {
+                    // Rest can start inside a callback. Publish and sample
+                    // touches from that pose, even before the speed clears.
+                    b.velocity.linear[id].y = speed;
+                    if b.pos[id].y != y {
+                        b.pos[id].y = y;
+                        b.place_shapes(id);
+                    }
+                }
                 continue;
+            }
+            if let Some(history) = m.activity.vertical_mut() {
+                history.solved = history.free;
+                if let Some((_, y, speed)) = history.solved.resting {
+                    m.predicted.single_pose = Some((m.start.with_y(y), None));
+                    m.predicted.moved = Vec3::Y * (y - m.start.y);
+                    m.predicted.linear.y = speed;
+                }
             }
             if b.meta[id].near {
                 // Swept bounds may intersect even when the shapes miss. Publish the exact free-flight trajectory.
@@ -1454,12 +1887,13 @@ impl PhysicsInMotion for Physics {
             }
             let moved = b.meta[id].predicted;
             if let Some(board) = b.meta[id].board_flight { b.meta[id].board = Some(board); }
-            b.pos[id] = moved.single_position.unwrap_or_else(|| b.pos[id] + moved.moved);
+            b.pos[id] = moved.single_pose.map_or_else(|| b.pos[id] + moved.moved, |(p, _)| p);
             b.rotate(id, moved.turn);
             b.velocity.linear[id] = moved.linear;
             b.velocity.spin[id] = moved.omega;
             b.place_shapes(id);
         }
+        self.samples.publish(b, frame.schedule.first + frame.schedule.count.saturating_sub(1));
         if !self.broad.touch_pairs.is_empty() {
             self.events.sample(b, &self.broad, state.sched.frame, events::TouchSample::Published, None);
         }
@@ -1470,8 +1904,22 @@ impl PhysicsInMotion for Physics {
         }
         if emitted { self.sources.record_support(b); }
         self.sources.keep_carried_awake(b);
-        self.sleep_changed |= self.sleep.finish(b, &mut self.islands, dt, g);
-        self.events.finish(state, b, &self.sleep);
+        if self.sleep.finish(b, &mut self.islands, frame.schedule, g) {
+            self.sleep_changed = true;
+            // Retire the active solve even when the last awake part
+            // sleeps and no sweep will replace the pair list. Only a
+            // translated support can reuse the sleeping face.
+            self.contacts.current.retain(|(pair, cache)| {
+                let ids = [b.shapes[pair.0].body, b.shapes[pair.1].body];
+                let Some(id) = ids.into_iter().find(|&i| self.sleep.sleeping(i)) else { return true };
+                let m = &mut b.meta[id];
+                if cache.len == 4 && cache.face_dt > 0.0 && m.level_support && m.single_pair {
+                    m.sleeping_face = Some(Box::new((*pair, *cache)));
+                }
+                false
+            });
+        }
+        self.events.finish(state, b, &self.sleep, frame.schedule);
         let height = self.fallen.height(state, workspace);
         let hooks = engine.hooks.borrow();
         let mut publication = gravity::Publication::default();
@@ -1489,11 +1937,12 @@ impl PhysicsInMotion for Physics {
                 b.place_shapes(id);
                 continue;
             }
-            if self.sleep.sleeping(id) && !b.meta[id].contact && !b.meta[id].constrained {
+            if self.sleep.sleeping(id) && !b.meta[id].contact && !b.meta[id].constrained
+                && b.meta[id].activity.vertical().is_none() && b.meta[id].activity.free().is_none() {
                 // The first zero-velocity sample of sleep-free had no additional displacement.
                 b.pos[id] = b.meta[id].start;
                 if b.rot[id] != b.meta[id].start_rot { b.orientation(id, b.meta[id].start_rot); }
-                b.meta[id].predicted = Motion { moved: Vec3::ZERO, single_position: None, turn: Quat::IDENTITY, centre: None, linear: Vec3::ZERO, omega: Vec3::ZERO };
+                b.meta[id].predicted = Motion { moved: Vec3::ZERO, single_pose: None, turn: Quat::IDENTITY, centre: None, linear: Vec3::ZERO, omega: Vec3::ZERO };
                 b.place_shapes(id);
             }
             let below = height.is_some_and(|height| b.meta[id].world == workspace && !b.meta[id].held && fallen::below_height(b, id, height));
@@ -1502,7 +1951,7 @@ impl PhysicsInMotion for Physics {
             if m.held { continue; }
             let mut motion = if m.near {
                 let turn = if m.start_rot == b.rot[id] { Quat::IDENTITY } else { (b.rot[id] * m.start_rot.conjugate()).normalize() };
-                Motion { linear: b.velocity.linear[id], omega: b.velocity.spin[id], moved: b.pos[id] - m.start, single_position: None, turn,
+                Motion { linear: b.velocity.linear[id], omega: b.velocity.spin[id], moved: b.pos[id] - m.start, single_pose: None, turn,
                     centre: (turn != Quat::IDENTITY || b.velocity.spin[id] != Vec3::ZERO).then_some(m.start) }
             } else { m.predicted };
             motion.linear = b.velocity.linear[id];
@@ -1528,7 +1977,22 @@ impl PhysicsInMotion for Physics {
                 } else if !m.settled && !m.anchored && !m.constrained && parts.len() == 1 && !self.sleep.sleeping(id) {
                     m.settled = gravity::settle_rotation(state, setup, m.root, (dt * 240.0).round().max(1.0) as usize);
                 }
-                publication.publish(state, &engine.reflection, &hooks, setup, (m.root, parts), motion);
+                let translation = motion.turn == Quat::IDENTITY && motion.moved != Vec3::ZERO && (!m.near || m.support.is_some());
+                let upright = m.constrained && !m.contact && motion.turn != Quat::IDENTITY && b.rot_mat[id].y_axis == Vec3::Y;
+                let mut poses = (m.visual_parts == 0 && parts.len() > 1 && (translation || upright))
+                    .then(|| (Pose { pos: b.pos[id], rot: b.rot_mat[id] }, &b.part_pose[m.parts.clone()]));
+                if let Some((body, local)) = poses && !state.joints.attachments_of.is_empty() {
+                    let root = body.compose(local[0]);
+                    let at = glam::Affine3A::from_mat3_translation(root.rot, root.pos);
+                    let placed = &mut self.pieces.poses;
+                    placed.clear();
+                    if joints::place_attached(state, &engine.reflection, parts, at, |pose| {
+                        placed.push(Pose { pos: pose.translation.into(), rot: Mat3::from(pose.matrix3) });
+                    }) {
+                        poses = Some((Pose::IDENTITY, placed));
+                    }
+                }
+                publication.publish(state, &engine.reflection, &hooks, setup, (m.root, parts), motion, poses);
             }
             if m.first && !m.anchored {
                 self.fallen.departed.remove(&m.root);

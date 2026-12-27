@@ -981,6 +981,21 @@ fn tree_for_frames(state: &mut State, reflection: &Reflection, part: InstanceId)
     Some((setup, tree))
 }
 
+/// Publish kinematic chains in the same parent order as a root write.
+/// An offset rounded at the previous world height can differ by a float
+/// step after the assembly crosses a power of two (studio_leg_correction).
+#[doc(hidden)]
+pub fn place_attached(state: &mut State, reflection: &Reflection, parts: &[InstanceId], root: Affine3A,
+    mut emit: impl FnMut(Affine3A)) -> bool {
+    let Some((setup, tree)) = tree_for_frames(state, reflection, parts[0]) else { return false };
+    let Some((assembly, ..)) = tree.of(parts[0]) else { return false };
+    if !assembly.nodes.iter().any(|node| node.parent.as_ref().is_some_and(|e| matches!(e.kind, in_kinds::EdgeKind::Attached)))
+        || !assembly.nodes.iter().map(|node| node.part).eq(parts.iter().copied()) { return false; }
+    let placed = placed_from(state, &setup, assembly, root);
+    for i in 0..parts.len() { emit(placed[i]); }
+    true
+}
+
 /// Visits each member with its parent's index and the child frame relative to that parent.
 /// The root is first and has no edge. Siblings follow the order of the parent's joint list.
 #[doc(hidden)]

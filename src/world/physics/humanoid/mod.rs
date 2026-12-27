@@ -23,7 +23,7 @@ pub mod motion {
     pub use r_engine_services::world::physics::humanoid::motion::in_services;
     pub use crate::world::physics::humanoid::motion::in_motion::{clearance, touchdown_speed, drive_speed, AIR_ACCELERATION, walk_velocity, launch_speed};
     #[allow(unused_imports)]
-    pub(crate) use crate::world::physics::humanoid::motion::in_motion::{traction, turn_decay, lowering_speed, pulls_down, upright_speed};
+    pub(crate) use crate::world::physics::humanoid::motion::in_motion::{traction, turn_decay, lowering_speed, pulls_down, upright_speed, planar_step, spring_step};
     #[allow(unused_imports)]
     pub(crate) use r_engine_services::world::physics::humanoid::motion::in_services::{SUPPORT_SLOP, REST_SPEED};
 }
@@ -70,7 +70,7 @@ use crate::world::{frame, humanoid as state_machine};
 use super::rows::{self, BodyId, Jacobian, Row, Step};
 use super::collide::Pose;
 use floor::{Footprint, Sensor, Surface};
-use state_machine::{CLIMBING, DEAD, FREEFALL, JUMPING, LANDED, RUNNING, SWIMMING};
+use state_machine::{CLIMBING, DEAD, FLYING, FREEFALL, GETTING_UP, JUMPING, LANDED, RAGDOLL, RUNNING, SWIMMING};
 
 #[doc(hidden)]
 pub use r_engine_kinds::world::physics::humanoid::in_kinds;
@@ -99,6 +99,14 @@ struct Motors {
     // belong to an earlier step, including sleeping mechanisms and destroyed parts.
     uses: Vec<(u64, u8)>,
     generation: u64,
+}
+
+pub(super) fn drives_root(state: &State, root: InstanceId) -> bool {
+    let Some(handle) = &state.humanoids.control else { return false };
+    let Some(holder) = state.dom.at(root).parent else { return false };
+    let controls = handle.borrow();
+    controls.holders.get(holder.index as usize).is_some_and(|&n| n != 0)
+        && state.dom.at(holder).children.iter().any(|&id| controls.index(id).is_some_and(|i| controls.rigs[i].drive.root == root))
 }
 
 fn count_drive(uses: &mut Vec<(u64, u8)>, generation: u64, body: BodyId) {
@@ -160,7 +168,8 @@ impl rows::Source for Motors {
         let start = rows.len();
         let mut controls = self.controls.borrow_mut();
         controls.bind(step);
-        let Controllers { names, rigs, slots, activity, changed, steady, translation, walkers, pushes, .. } = &mut *controls;
+        let Controllers { names, rigs, slots, activity, changed, steady, translation, walkers, pushes, advances, .. } = &mut *controls;
+        advances.clear();
         let trial = translation.enabled && translation.prepare(step, activity, slots, rigs);
         let first = steady.first_emission(step.state.sched.frame);
         let decay = motion::turn_decay(step.dt);
@@ -184,6 +193,7 @@ impl rows::Source for Motors {
             let drive = r.drive;
             let (v, spin) = step.velocities(body);
             let incoming = step.incoming_impulse(body);
+            if incoming.is_some() { r.rate.impulse_frame = Some(step.state.sched.frame); }
             let (drive_v, drive_spin) = if incoming.is_some() { step.drive_velocities(body) } else { (v, spin) };
             let reach = drive.material_reach(true).max(drive.clearance);
             r.parts_frame = Some(step.state.sched.frame);
@@ -191,7 +201,8 @@ impl rows::Source for Motors {
             let (observation, ladder) = r.first_observation.take().unwrap_or_else(|| r.observe(step, body, pose));
             // slopes-steps: at each pavement/ramp crossing the same blend
             // drove every tick in the frame, including after a ray crossed the seam.
-            if r.material_frame != Some(step.state.sched.frame) { r.walk_plane = observation.walk_plane; }
+            let new_sample = r.material_frame != Some(step.state.sched.frame);
+            if new_sample { r.walk_plane = observation.walk_plane; }
             if verify {
                 let (expected, climb) = r.observe(step, body, pose);
                 let bits = |s: floor::Surface| (s.body, s.part, s.point.to_array().map(f32::to_bits), s.height.to_bits(),
@@ -218,6 +229,14 @@ impl rows::Source for Motors {
                 height + drive.clearance - support_y
             });
             let lift = r.sampled_lift(incoming, floor, lift);
+            // At birth a light, upright rider on a fixed floor starts on the
+            // fine grid. A rig arriving after the state step already spent
+            // that prefix in free fall before it acquired a controller.
+            if !r.feedback.sampled && drive.state == RUNNING && step.pairs_rider(body)
+                && lift != 0.0 && pose.rot.y_axis == Vec3::Y {
+                let start = if step.starting_fine(body) { (step.fine_tick() + 1).next_multiple_of(2) } else { 0 };
+                r.rise = Some(start);
+            }
             let previous_floor = r.floor;
             let gap = floor.map_or(f32::INFINITY, |s| pose.pos.y - s.height);
             let sensed = gap <= drive.material_reach(r.in_range);
@@ -231,7 +250,7 @@ impl rows::Source for Motors {
                 // impulse-transfer: 40 free-plate endpoints fit the velocity at
                 // the root's vertical projection, held for this frame. Refreshing
                 // it every tick missed the rider speed by up to 0.749 stud/s.
-                if mobile && (r.material_frame != Some(step.state.sched.frame) || r.floor_part != Some(s.part)) {
+                if mobile && new_sample || r.floor_part != Some(s.part) {
                     r.planar_floor_velocity = r.floor_velocity;
                 }
             }
@@ -262,13 +281,13 @@ impl rows::Source for Motors {
             // state-transitions/disable-Landed sensed Brick in Freefall and fell
             // below 1.7 studs of clearance. The other two disabled-state controls
             // settled at three studs in Running or Landed on the same catch floor.
-            let suspended = if above_target { lowering } else {
+            let suspended = !matches!(drive.state, FREEFALL | GETTING_UP | FLYING) && if above_target { lowering } else {
                 drive.can_support && floor.is_some() && (lift >= -motion::SUPPORT_SLOP || lowering || retained && loaded) && !r.launch_pending && drive.state != JUMPING
                     && (loaded || drive_relative.y <= motion::REST_SPEED || r.support_speed.is_some_and(|last| drive_relative.y <= last + motion::REST_SPEED) || lowering && r.onset)
             };
             // In rig-comparison both roles expose the material for the root's
             // starting height on the frame, including on the way up through a jump.
-            if r.material_frame != Some(step.state.sched.frame) {
+            if new_sample {
                 r.material_frame = Some(step.state.sched.frame);
                 let material_floor = observation.floor.filter(|s| pose.pos.y - s.height <= drive.material_reach(previous_floor.is_some()));
                 r.sensed_floor = material_floor.map(|s| s.part);
@@ -285,18 +304,33 @@ impl rows::Source for Motors {
             if previous_floor != r.floor && !r.changed { changed.push(r.id); r.changed = true; }
             r.feedback.sampled = true;
             r.feedback.seat = floor.filter(|s| suspended && [names.seat, names.vehicle_seat].contains(&step.state.dom.at(s.part).class)).map(|s| s.part);
-            r.feedback.ground = sensed && (suspended || r.relative.y <= motion::REST_SPEED);
+            // A flight can enter this frame descending and leave it rebounding.
+            // Remember the approach until the state step can see the exit speed.
+            if drive.state != FLYING || new_sample {
+                r.feedback.ground = sensed && (suspended || r.relative.y <= motion::REST_SPEED);
+                // The state step reads the completed position. The sensor
+                // used by this motor still has the start-of-tick pose.
+                if drive.state == FREEFALL && !sensed && r.relative.y < 0.0
+                    && floor.is_some_and(|s| s.normal == Vec3::Y && step.inverse_mass(s.body) == 0.0) {
+                    let end = gap + (drive_v.y - drive.gravity * step.dt) * step.dt;
+                    r.feedback.ground = end <= drive.material_reach(false);
+                }
+            }
             // external-forces/impulse-ledge lost Concrete at PH51 and entered
             // Freefall at PH57. Its spring had already let go at PH49.
             r.feedback.airborne = if sensed || suspended { 0.0 } else { r.feedback.airborne + step.dt };
-            r.feedback.speed = v.length();
-            r.feedback.spin = spin.length();
+            // Ragdoll recovery samples the incoming speed. A contact later in
+            // this interval can already have stopped the falling limbs.
+            if drive.state != RAGDOLL || new_sample {
+                r.feedback.speed = v.length();
+                r.feedback.spin = spin.length();
+            }
             if !drive.driven() {
                 r.support_speed = None;
                 continue;
             }
-            let mass = step.inverse_mass(body).recip();
-            if !mass.is_finite() { continue; }
+            if step.inverse_mass(body) == 0.0 { continue; }
+            let mass = step.mass(body);
             if r.swims() {
                 r.support_speed = None;
                 r.root_arm = pose.rot.transpose() * (pose.pos - step.centre(body));
@@ -362,14 +396,38 @@ impl rows::Source for Motors {
                     continue;
                 }
             }
-            let ground = floor.filter(|_| suspended && !walking_off);
+            // On descent the foot rays can acquire an anchored floor a
+            // pair before the root reaches its target clearance. The
+            // unloaded spring still chooses when to integrate gravity.
+            let landing = (drive.state == LANDED || drive.state == RUNNING && r.rate.until.is_some()) && drive_relative.y < 0.0
+                && lift < 0.0 && sensed && step.uncoupled(body) && observation.clear && incoming.is_none()
+                && floor.is_some_and(|s| s.normal == Vec3::Y && step.inverse_mass(s.body) == 0.0);
+            let ground = floor.filter(|_| (suspended || landing) && !walking_off);
             // external-forces: at PH50 both idle and ledge rigs were rising at
             // +10.095 with vx 21.7542. Four ticks later the broad Concrete floor
             // braked to 5.59034, the lost ledge to 19.37087. Both still read Running.
-            let traction = ground.or_else(|| floor.filter(|_| (drive.state == RUNNING || walking_off) && sensed));
+            // Box-jump: traction resumes on the first Landed sample,
+            // before the descending root compresses the suspension.
+            let traction = ground.or_else(|| floor.filter(|_| (matches!(drive.state, RUNNING | LANDED) || walking_off) && sensed));
             let level = ground.is_some_and(|s| s.normal == Vec3::Y && step.velocities(s.body).1 == Vec3::ZERO);
             let isolated = incoming.is_none() && step.uncoupled(body) && observation.clear && level && ground.is_some_and(|s| step.inverse_mass(s.body) == 0.0);
+            let conveyor = isolated && (r.floor_velocity != Vec3::ZERO || r.planar_floor_velocity != Vec3::ZERO);
             let mobile_floor = traction.filter(|s| step.inverse_mass(s.body) != 0.0);
+            let mut width = 1;
+            let mut motor = None;
+            let fast = drive.walk.velocity(drive.speed).length() >= translation::FINE_SPEED;
+            if new_sample {
+                // The last Running spring sample determines next frame's
+                // rate. R15 promotes after a large lift even at 4.90 studs/s,
+                // while jump-gravity stays paired at 5.51 with less compression.
+                let airborne = drive.state != RUNNING || r.floor.is_none();
+                r.rate.fine = airborne || fast || r.rate.lift > 0.2;
+                r.rate.brake = !r.onset && drive.state == RUNNING && lift > 0.06;
+                if airborne { r.rate.lift = 0.0; }
+            }
+            if ground.is_none() && r.rate.fine && step.pairs_rider(body) {
+                r.rate.width(step.fine_tick(), true);
+            }
             if let Some(s) = mobile_floor { count_drive(&mut self.uses, self.generation, s.body); }
             if let Some(s) = ground {
                 let next_speed = |v: f32| if lowering {
@@ -382,7 +440,28 @@ impl rows::Source for Motors {
                     // lost at most 0.4 per four ticks, even while the floor was sensed.
                     if isolated_floor && !ledge && lift >= 0.0 { speed.max(v - drive.gravity * step.dt) } else { speed }
                 };
-                let target = if r.onset && !isolated_floor {
+                if !isolated || isolated_floor || ledge
+                    || !step.pairs_rider(body)
+                    || drive.state != RUNNING || r.floor_velocity != Vec3::ZERO
+                    || lift == 0.0 && drive_relative.y.abs() <= motion::REST_SPEED {
+                    r.rise = None;
+                }
+                let walking = isolated && (translation.adaptive() || conveyor || r.rise.is_some()) && !ledge && !isolated_floor
+                    && matches!(drive.state, RUNNING | LANDED) && step.pairs_rider(body)
+                    && r.rate.impulse_frame != Some(step.state.sched.frame)
+                    && (lift != 0.0 || r.rate.gravity.is_some() || r.rise.is_some() || r.rate.until.is_some() || drive.walk.scaled() != Vec3::ZERO
+                        || drive_v.with_y(0.0) != Vec3::ZERO || conveyor || r.lowering.is_some()) && r.floor_velocity.y == 0.0;
+                let target = if walking {
+                    let yaw_pair = !drive.rotates || r.turning.walk_in_pairs(step.state.sched.frame, -pose.rot.z_axis, drive.walk.direction);
+                    if yaw_pair && step.fine_tick() >= r.rise.unwrap_or(0) {
+                        width = r.rate.width(step.fine_tick(), r.rate.fine);
+                    }
+                    if width != 0 && drive.state == RUNNING { r.rate.lift = lift; }
+                    let gravity = if width == 0 { drive.gravity } else { r.rate.gravity.take().unwrap_or(drive.gravity) };
+                    let speed = motion::spring_step(lift, drive_relative.y, drive, mass, step.dt, width, r.rate.brake, gravity);
+                    motor = Some(speed);
+                    speed
+                } else if r.onset && !isolated_floor && step.pairs_rider(body) {
                     // standing-onset: hold position for two velocity ticks and integrate
                     // their final speed over both intervals, on the first moving frame only.
                     r.pair_speed.take().unwrap_or_else(|| {
@@ -407,7 +486,11 @@ impl rows::Source for Motors {
                 } else { target };
                 rows.push(floor_row(step, body, s, Vec3::Y, target, limits));
                 self.supports.push((body, s.body));
-            } else { r.support_speed = None; }
+            } else {
+                r.rate.gravity = None;
+                r.support_speed = None;
+                r.rise = None;
+            }
             if r.launch_pending {
                 if r.jumped_from_climb {
                     // truss-release: 84 launches on two faces preserved the tangent
@@ -421,21 +504,34 @@ impl rows::Source for Motors {
                     rows.push(single_linear(body, axis, target, [impulse, impulse]));
                     r.launch_pending = false;
                 } else {
-                    rows.push(single_linear(body, Vec3::Y, drive.launch + r.floor_velocity.y + (v.y - drive_v.y), [0.0, f32::INFINITY]));
-                    r.launch_pending = false;
+                    // A force rounded just below the requested launch can
+                    // leave a second upward impulse. Once the target is met,
+                    // gravity must not re-arm the jump on the following tick.
+                    let gap = drive.launch + r.floor_velocity.y - drive_v.y;
+                    r.launch_pending = gap > 1e-6;
+                    if r.launch_pending {
+                        let weight = drive.gravity * mass;
+                        let lift = (gap / step.dt + weight / mass) * mass;
+                        let target = v.y + ((lift - weight) * step.dt) * step.inverse_mass(body);
+                        rows.push(single_linear(body, Vec3::Y, target, [0.0, f32::INFINITY]));
+                    }
                 }
             }
             let walk_normal = traction.map_or(Vec3::Y, |s| r.walk_plane.map_or(s.normal, |p| p.normal));
             let desired = motion::walk_velocity(drive.walk, drive.speed, walk_normal, drive.slope_cos);
-            let relative = if mobile_floor.is_some() { drive_v - r.planar_floor_velocity }
+            let relative = if conveyor { drive_v } else if mobile_floor.is_some() { drive_v - r.planar_floor_velocity }
                 else if traction.is_some() { drive_relative } else { drive_v };
             let current = Vec3::new(relative.x, 0.0, relative.z);
             let flat = Vec3::new(desired.x, 0.0, desired.z);
+            let goal = if conveyor { flat + r.planar_floor_velocity.with_y(0.0) } else { flat };
             // traction-inertia: horizontal acceleration scales with assembly mass and
             // mixed friction, with the same coefficient at all three Workspace gravities.
             let acceleration = traction.map_or(motion::AIR_ACCELERATION, |s| motion::traction(s.friction, mass));
-            let target = motion::drive_speed(current, flat, acceleration, step.dt);
-            let cap = mass * acceleration * step.dt;
+            let target = if walk_normal == Vec3::Y && incoming.is_none() && mobile_floor.is_none() && !contact {
+                motion::planar_step(current, goal, acceleration, mass, step.dt, width)
+            } else { (0..width).fold(current, |v, _| motion::drive_speed(v, flat, acceleration, step.dt)) };
+            let cap = mass * acceleration * step.dt * width as f32;
+            let linear = motor.map(|speed| target.with_y(speed));
             let planar_axes: &[Vec3] = if r.jumped_from_climb { &[] } else { &[Vec3::X, Vec3::Z] };
             for &axis in planar_axes {
                 let speed = target.dot(axis);
@@ -453,6 +549,7 @@ impl rows::Source for Motors {
                     [effort.min(0.0), effort.max(0.0)]
                 } else { [-cap, cap] };
                 rows.push(match traction {
+                    Some(_) if conveyor => single_linear(body, axis, speed, limits),
                     Some(s) => {
                         let mut row = floor_row(step, body, s, axis, speed, limits);
                         // impulse-transfer: across 40 free-plate samples with
@@ -472,26 +569,49 @@ impl rows::Source for Motors {
             let restore = motion::upright_speed(tilt, drive_spin, supported, step.dt, decay[0]);
             let upright = isolated && tilt == Vec3::ZERO && spin.x == 0.0 && spin.z == 0.0 && step.upright_principal_axis(body);
             let heading = flat.normalize_or_zero();
+            let servo = drive.rotates && drive.walk.face.is_none() && translation.adaptive()
+                && (motor.is_some() || matches!(drive.state, JUMPING | FREEFALL | LANDED) && step.uncoupled(body) && incoming.is_none())
+                && motion::upright_axis(pose.rot.y_axis, drive_spin, step.inverse_inertia(body).y_axis);
+            let mut direct_yaw = None;
             let (yaw, yaw_rest) = if drive.state == JUMPING {
                 // In both matched-rig jumps the launch frame retained its prior spin,
                 // subject only to CORE's free angular decay. The air motor resumed one frame later.
+                if servo && drive_spin.y != 0.0 {
+                    let moment = step.angular_impulse(body, Vec3::Y).y;
+                    let inverse = step.inverse_inertia(body).y_axis.y;
+                    let spin = if new_sample { (drive_spin.y * moment) * inverse } else { drive_spin.y };
+                    direct_yaw = Some(spin * ((0.95_f32.powf(step.dt) * inverse) * moment));
+                }
                 (None, false)
             } else if let Some(turn) = drive.walk.face.filter(|_| drive.rotates) {
                 let angle = motion::camera_turn(turn, supported);
                 let target = r.turning.speed(step.state.sched.frame, angle, drive_spin.y, step.dt, false, decay);
                 (Some(target), angle == 0.0 && r.turning.can_skip_straight())
+            } else if servo && (heading != Vec3::ZERO || drive_spin.y != 0.0 && r.turning.has_heading()) {
+                let angle = motion::heading_error(-pose.rot.z_axis, drive.walk.direction);
+                let angle = if drive.state == FREEFALL { angle.clamp(-1.0, 1.0) } else { angle };
+                let inertia = (step.angular_impulse(body, Vec3::Y).y, step.inverse_inertia(body).y_axis.y);
+                let speed = r.turning.motor(step.state.sched.frame, angle, drive_spin.y, (width, step.dt), inertia);
+                direct_yaw = Some(speed);
+                (Some(speed), angle == 0.0 && r.turning.can_skip_straight())
             } else if drive.rotates && (heading != Vec3::ZERO || walk_pairs.is_some() && r.turning.has_heading() && drive_spin.y != 0.0) {
                 let forward = -pose.rot.z_axis;
                 // speed-change-and-height-return: with no further heading request,
                 // yaw decayed from -2.566746 to -0.296766 over four fine ticks.
                 let angle = if heading == Vec3::ZERO { 0.0 } else { forward.cross(heading).y.atan2(forward.dot(heading)) };
-                let paired = walk_pairs.unwrap_or(drive.state == RUNNING && level && r.relative.y.abs() <= motion::REST_SPEED && !r.onset);
+                let paired = walk_pairs.unwrap_or(width != 1 || drive.state == RUNNING && level && r.relative.y.abs() <= motion::REST_SPEED && !r.onset);
                 let target = r.turning.speed(step.state.sched.frame, angle, drive_spin.y, step.dt, paired, decay);
                 (Some(target), angle == 0.0 && r.turning.can_skip_straight())
             } else {
                 r.turning.reset();
                 ((drive_spin.y != 0.0).then_some(0.0), drive_spin.y == 0.0)
             };
+            // Even when the yaw motor is idle, an upright suspension
+            // publishes its root after each nonempty velocity group.
+            if linear.is_some() && upright && yaw_rest && spin.y == 0.0 && direct_yaw.is_none() { direct_yaw = Some(0.0); }
+            if linear.is_some() || direct_yaw.is_some() {
+                advances.push(in_engine::Advance { body, width, linear, yaw: direct_yaw, launch: new_sample && drive.state == JUMPING });
+            }
             if contact || incoming.is_some() {
                 contact_torque(rows, step, body, restore, yaw, drive_spin * decay[0]);
             } else {
@@ -507,7 +627,7 @@ impl rows::Source for Motors {
                 && r.support_speed.is_some() && r.lowering.is_none() && !r.onset && r.pair_speed.is_none()
                 && r.feedback.seat.is_none() && ladder.is_none() && drive.walk.face.is_none()
                 && let Some(s) = ground {
-                steady.riders.push(steady::Rider { body, root: drive.root, floor: s.part, size: drive.size, reach,
+                steady.riders.push(steady::Rider { body, root: drive.root, floor: s.part, size: drive.size, reach, width,
                     turning: (drive.rotates && heading != Vec3::ZERO).then_some(slots[id.index as usize]) });
             }
             if walkers.check && let Some(floor) = walkers.mixed.floor(body).or_else(|| walkers.slices.floor(index)) {
@@ -519,6 +639,7 @@ impl rows::Source for Motors {
         // A second humanoid can stand on this rig across a gap, or share its
         // assembly. Retain the complete motor for either form of coupling.
         if first { steady.riders.retain(|r| self.uses[r.body].1 == 1); }
+        advances.retain(|a| self.uses[a.body].1 == 1);
         let can_wake_support = self.supports.iter().any(|&(_, floor)| step.inverse_mass(floor) > 0.0 && !step.awake(floor));
         if !self.redundant.is_empty() && !steady.ordinary_rows() && !can_wake_support {
             let mut candidates = self.redundant.iter().copied().peekable();
@@ -572,7 +693,7 @@ pub(in crate::world) fn install(engine: &Rc<Engine>) -> Option<Handle> {
     seat::install(engine);
     scale::install(engine);
     let controls = Rc::new(RefCell::new(Controllers { names: Names::new(&engine.reflection)?, rigs: Vec::new(), slots: Vec::new(),
-        holders: Vec::new(), activity: activity::Activity::default(), changed: Vec::new(), pushes: Vec::new(),
+        holders: Vec::new(), activity: activity::Activity::default(), changed: Vec::new(), pushes: Vec::new(), advances: Vec::new(),
         walkers: walk::Batch::new(),
         steady: steady::Steady::new(), translation: translation::Groups::new(engine),
     }));
@@ -606,7 +727,12 @@ pub(in crate::world) fn install(engine: &Rc<Engine>) -> Option<Handle> {
         if state.quiet_write || !watched.contains(&name) { return; }
         let mut drivers = cache.borrow_mut();
         if name == gravity {
-            for rig in &mut drivers.rigs { rig.settings_dirty = true; }
+            let current = state.dom.number(id, name).unwrap_or(196.2) as f32;
+            for rig in &mut drivers.rigs {
+                rig.rate.gravity.get_or_insert(rig.drive.gravity);
+                rig.drive.gravity = current;
+                rig.settings_dirty = true;
+            }
         } else if let Some(i) = drivers.index(id) {
             drivers.rigs[i].settings_dirty = true;
         }
@@ -702,7 +828,7 @@ pub(super) fn sensors(state: &State, mut visit: impl FnMut(InstanceId, f32, f32,
 }
 
 /// FloorMaterial is sensed in each world. The server also owns contact seating for remote riders.
-pub(in crate::world) fn observe_replica(engine: &Engine, state: &mut State, id: InstanceId, root: InstanceId,
+pub(in crate::world) fn observe_floor(engine: &Engine, state: &mut State, id: InstanceId, root: InstanceId,
     is_r15: bool, legs: [Option<InstanceId>; 2]) -> Option<InstanceId> {
     let control = state.humanoids.control.clone()?;
     let control = control.borrow();
@@ -720,7 +846,7 @@ pub(in crate::world) fn observe_replica(engine: &Engine, state: &mut State, id: 
     let scene = state.physics.as_deref()?;
     let schedule = rows::Schedule { first: scene.clock.next, count: 0, slice: 0, frame_dt: 0.0 };
     let step = Step::new(state, &scene.bodies, &scene.broad, &scene.sources.world_clock, &scene.sources.invalid_rotations, schedule);
-    let body = step.body(root)?;
+    let body = step.body(root).map_or(super::broad::GeometryOwner::World(engine.world().workspace), super::broad::GeometryOwner::Body);
     let sensor = Sensor { pair_margin: false, group: super::group_index(state, root, names.group).map_or(0, |g| 1 << g),
         material_name: names.material, truss: names.truss };
     let footprint = Footprint::from_pose(pose, root_size, reach, 0.0);

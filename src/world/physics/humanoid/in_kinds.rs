@@ -102,6 +102,9 @@ pub struct Feedback {
     pub airborne: f32,
     #[doc(hidden)]
     pub age: f32,
+    /// Time left in Landed, including the callback that entered it.
+    #[doc(hidden)]
+    pub landing: f32,
     #[doc(hidden)]
     pub speed: f32,
     #[doc(hidden)]

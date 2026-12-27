@@ -50,6 +50,59 @@ pub struct Events {
     pub reports: reports::Reports,
 }
 
+// Can this physical start end an open contact? A deferred gap is
+// checked again when the callback publishes its last pose.
+fn solid_gap(b: &Bodies, pieces: &[Pair], at_start: bool, dt: f32, m: &mut Manifold) -> bool {
+    use super::super::solver::SLOP;
+    let Pair(a, c) = pieces[0];
+    let ids = [b.shapes[a].body, b.shapes[c].body];
+    let guided = ids.iter().any(|&i| b.meta[i].driven_rate.ceiling == Some(0));
+    let independent = ids.iter().any(|&i| {
+        let body = &b.meta[i];
+        body.stride > 1 || body.driven_rate.ceiling.is_some_and(|limit| limit > 0)
+    });
+    if ids.iter().all(|&i| b.inv_mass[i] > 0.0) {
+        // A mechanism can open and close a gap as its other contacts
+        // solve. Wait for the whole assembly before reporting that exit.
+        let shared = ids.iter().all(|&i| !b.meta[i].single_pair);
+        if shared && guided { return false; }
+        if at_start || independent && !shared { return true; }
+
+        // A rotating edge can cross the contact plane between starts.
+        // Count a free rebound when relative translation dominates the
+        // motion of both rims, even if both bodies also hit other parts.
+        let [i, j] = ids;
+        let rim = |id: usize| b.meta[id].radius * b.velocity.spin[id].length();
+        return !guided && (b.velocity.linear[j] - b.velocity.linear[i]).length() > rim(i) + rim(j);
+    }
+    if independent { return true; }
+
+    // The zero-margin pass missed. Only probe an existing pair for the
+    // closest witnesses so the release tolerance cannot create a touch.
+    let mut closest = None;
+    let mut deepest = f32::NEG_INFINITY;
+    for &Pair(i, j) in pieces {
+        let (a, c) = (&b.shapes[i], &b.shapes[j]);
+        if !collide::collide(&a.shape, &a.pose, &c.shape, &c.pose, SLOP, m) { continue; }
+        for p in &m.points[..m.len as usize] {
+            if p.depth > deepest {
+                deepest = p.depth;
+                closest = Some((p.pos, m.normal, a.body, c.body));
+            }
+        }
+    }
+    let Some((point, n, i, j)) = closest else { return true };
+    let velocity = |id: usize| b.velocity.linear[id] + b.velocity.spin[id].cross(point - b.pos[id]);
+    let speed = (velocity(j) - velocity(i)).dot(n);
+    let gap = -deepest;
+    // A rotating corner can recede while the body is still approaching.
+    // A nearly stationary contact can stay within the gap for a whole
+    // tick. Mechanisms resolve on the finer, quarter-frame grid.
+    let close = gap <= if guided { 0.00025 } else { 0.001 };
+    if close { return at_start && (guided || speed.abs() * dt >= gap); }
+    at_start || speed <= 0.0 || (b.velocity.linear[j] - b.velocity.linear[i]).dot(n) >= 0.0
+}
+
 impl Events {
     pub fn new(r: &Reflection) -> Self {
         Self { names: TouchNames::resolve(r), groups: r.name_id("TouchesUseCollisionGroups"),
@@ -216,26 +269,56 @@ impl Events {
             let sensor = !a.collidable || !b.collidable || !a.allows(b) || broad.exclusions.contains(first_part, second_part);
             // Studio 0.747 welded glider: the 60 Hz body already overlaps on fine ticks
             // 313–315, but the first Touched and contact solve both use tick 316.
-            if !sensor && tick.is_some_and(|t| t.pair(bodies, [a.body, b.body]).is_none()) { continue; }
-            let depth = pieces.iter().map(|p| {
+            if tick.is_some_and(|t| t.pair(bodies, [a.body, b.body]).is_none()) { continue; }
+            let mut depth = f32::NEG_INFINITY;
+            let touching = pieces.iter().any(|p| {
                 let (a, b) = (&bodies.shapes[p.0], &bodies.shapes[p.1]);
-                if collide::collide(&a.shape, &a.pose, &b.shape, &b.pose, 0.0, &mut manifold) {
-                    manifold.points[..manifold.len as usize].iter().map(|p| p.depth).fold(f32::NEG_INFINITY, f32::max)
-                } else { f32::NEG_INFINITY }
-            }).fold(f32::NEG_INFINITY, f32::max);
-            let touching = depth > 0.0 || !sensor && depth == 0.0;
+                if !collide::collide(&a.shape, &a.pose, &b.shape, &b.pose, 0.0, &mut manifold) { return false; }
+                // At tangency test approach along this piece's normal. The
+                // next pair of a compound shape can have a different normal.
+                manifold.points[..manifold.len as usize].iter().any(|point| {
+                    depth = depth.max(point.depth);
+                    point.depth > 0.0 || point.depth == 0.0 && (!sensor || tick.is_some()
+                        && (bodies.velocity.linear[b.body] - bodies.velocity.linear[a.body]).dot(manifold.normal) < 0.0)
+                })
+            });
             let pair = (first_part, second_part);
             if touching {
+                // A placement can have no physical start in this callback.
+                let sample = if sensor && sample == TouchSample::Published
+                    && bodies.velocity.linear[a.body] == bodies.velocity.linear[b.body]
+                    && bodies.velocity.spin[a.body] == glam::Vec3::ZERO && bodies.velocity.spin[b.body] == glam::Vec3::ZERO {
+                    TouchSample::Start
+                } else { sample };
                 self.touches.observe(pair, frame, sensor, can_report, sample);
-            } else if sensor || self.touches.early_end_frame == Some(frame) {
-                // In events/touch-impact a placed overlap can first clear the floor at writeback.
-                self.touches.gap(pair, depth, frame, sensor, can_report);
+            } else if sensor {
+                self.touches.gap(pair, depth, frame, sensor, can_report, sample);
+            } else if let Some(step) = tick {
+                let Some(edge) = self.touches.find([first_part, second_part]) else { continue };
+                let touch = &self.touches.edges[edge];
+                if touch.open && solid_gap(bodies, pieces, touch.touching_at_start(frame), step.dt, &mut manifold) {
+                    self.touches.gap(pair, depth, frame, false, can_report, TouchSample::Step);
+                }
+            } else if self.touches.early_end_frame == Some(frame) {
+                self.touches.gap(pair, depth, frame, false, can_report, TouchSample::Published);
             }
         }
     }
 
-    pub fn finish(&mut self, state: &mut State, bodies: &Bodies, sleep: &Sleep) {
+    pub fn finish(&mut self, state: &mut State, bodies: &Bodies, sleep: &Sleep, schedule: super::super::rows::Schedule) {
         if self.touches.check.is_empty() { return; }
+        // An airborne pair can leave the broadphase during a callback
+        // without any physical start (first-impact-and-rest). Its exit is
+        // observable at the next start, even if that is in the next frame.
+        if schedule.count < 4 {
+            self.touches.hold_unstepped(state.sched.frame, |parts| {
+                let [Some(i), Some(j)] = parts.map(|part| bodies.find(part)) else { return false };
+                let moving = if bodies.inv_mass[i] == 0.0 { j } else if bodies.inv_mass[j] == 0.0 { i } else { return false };
+                let m = &bodies.meta[moving];
+                !m.reframe && !sleep.sleeping(moving)
+                    && m.clock().intervals(schedule.first, schedule.count).iter().all(|&(_, n)| n == 0)
+            });
+        }
         self.touches.finish(state.sched.frame, |part| bodies.find(part).is_some_and(|id| bodies.inv_mass[id] > 0.0 && !sleep.sleeping(id)));
         let Some(names) = self.names else { return };
         let reporting = reports::reporting(state);

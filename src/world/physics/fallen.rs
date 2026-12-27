@@ -16,10 +16,10 @@ pub struct FallenParts {
     /// newly unanchored part took the birth interval (1.25 studs).
     #[doc(hidden)]
     pub stepped: rustc_hash::FxHashSet<InstanceId>,
-    /// Stepped roots whose part has left Workspace since. Only these come back without the birth interval: a weld made or
-    /// broken inside Workspace rebuilds the body with its birth interval as before (machines/overhead-pickup).
+    /// A returning root keeps its previous physical clock, even after the
+    /// body slot has been recycled. New and newly unanchored roots start cold.
     #[doc(hidden)]
-    pub departed: rustc_hash::FxHashSet<InstanceId>,
+    pub departed: rustc_hash::FxHashMap<InstanceId, Option<super::rows::RateChange>>,
 }
 
 impl FallenParts {
@@ -29,7 +29,7 @@ impl FallenParts {
             plane: reflection.name_id("FallHeightEnabled").zip(reflection.name_id("FallenPartsDestroyHeight")),
             parts: Vec::new(),
             stepped: rustc_hash::FxHashSet::default(),
-            departed: rustc_hash::FxHashSet::default(),
+            departed: rustc_hash::FxHashMap::default(),
         }
     }
 
@@ -45,7 +45,7 @@ impl FallenParts {
                 // In Studio 0.747 events/invalid-mass-motion, a welded follower keeps
                 // its last published motion if the assembly completed an earlier step.
                 let input = super::motion_input(gravity::take_motion::<true>(state, setup, &parts, root));
-                let motion = gravity::Motion { moved: glam::Vec3::NAN, single_position: None, turn: glam::Quat::IDENTITY,
+                let motion = gravity::Motion { moved: glam::Vec3::NAN, single_pose: None, turn: glam::Quat::IDENTITY,
                     centre: None, linear: glam::Vec3::NAN, omega: input.spin };
                 let affected = if body.first { &parts[..] } else { std::slice::from_ref(&root) };
                 gravity::publish(state, &engine.reflection, &engine.hooks.borrow(), setup, affected, root, motion);
@@ -75,7 +75,7 @@ impl FallenParts {
 }
 
 fn publish_invalid_root(engine: &Engine, state: &mut State, setup: &gravity::Setup, root: InstanceId) {
-    let motion = gravity::Motion { moved: glam::Vec3::NAN, single_position: None, linear: glam::Vec3::NAN,
+    let motion = gravity::Motion { moved: glam::Vec3::NAN, single_pose: None, linear: glam::Vec3::NAN,
         omega: glam::Vec3::NAN, turn: glam::Quat::IDENTITY, centre: None };
     gravity::publish_invalid_rotation(state, &engine.reflection, &engine.hooks.borrow(), setup, root, motion);
 }

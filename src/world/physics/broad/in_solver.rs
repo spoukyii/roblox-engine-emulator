@@ -82,7 +82,17 @@ impl Bounds {
         Self::at(shape.pose, shape.centre, shape.half)
     }
 
-    fn at(pose: Pose, centre: Vec3, half: Vec3) -> Self {
+    /// Spatial cells used by adaptive stepping and wake-up. The upper
+    /// endpoint is open. Unit cubes around 0, 8, 24 and 504 distinguish
+    /// this reciprocal from exact division and from the next lower float.
+    #[doc(hidden)]
+    pub fn cells(self) -> Self {
+        let pad = Vec3::splat(0.3);
+        let rate = 0.125_f32.next_down();
+        Self { lo: ((self.lo - pad) * rate).floor(), hi: ((self.hi + pad) * rate).ceil() - Vec3::ONE }
+    }
+
+    pub(crate) fn at(pose: Pose, centre: Vec3, half: Vec3) -> Self {
         let half = pose.rot.x_axis.abs() * half.x + pose.rot.y_axis.abs() * half.y + pose.rot.z_axis.abs() * half.z;
         let centre = pose.pos + pose.rot * centre;
         Self { lo: centre - half, hi: centre + half }

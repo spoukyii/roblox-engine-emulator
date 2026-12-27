@@ -573,7 +573,7 @@ pub(super) fn material_properties(setup: &Setup, material: EnumItemId) -> [f32; 
 /// At a determinant of 1e-6 or less it is the cofactors alone, not divided by it: a small part's TorqueToAngularAcceleration reads
 /// near nothing (Studio 0.751, client and server alike, tools/parity/probes/shape_torques.luau: undivided up to 2.0e-7, divided from
 /// 7.6e-6 up). A solver's step takes [`finite_inverse_inertia`].
-fn inverse_inertia(inertia: Mat3) -> Mat3 {
+pub(super) fn inverse_inertia(inertia: Mat3) -> Mat3 {
     let cofactors = Mat3::from_cols(
         inertia.y_axis.cross(inertia.z_axis),
         inertia.z_axis.cross(inertia.x_axis),
@@ -615,6 +615,22 @@ pub(super) fn body_for_torque(state: &mut State, reflection: &Reflection, setup:
         return body_properties::<true>(state, &[mass_part(root_frame, part_body::<true>(state, setup, root))]);
     }
 
+    joint_body(state, reflection, setup, root, parts).world
+}
+
+/// The root-local reduction and its world image. Keeping both avoids
+/// recovering an offset by subtracting rounded world points, or
+/// inverting a new rotated inertia tensor every time the rig is rebuilt.
+#[derive(Clone, Copy)]
+pub(super) struct JointBody {
+    pub world: Body,
+    pub axes: Mat3,
+    pub centre: Vec3,
+    pub inertia: Mat3,
+}
+
+pub(super) fn joint_body(state: &mut State, reflection: &Reflection, setup: &Setup, root: InstanceId, parts: &mut TorqueParts) -> JointBody {
+    let root_frame = frame::affine_of(state.dom.raw_get(root, setup.cframe));
     parts.compound.clear();
     parts.tensors.clear();
     joints::visit_assembly_edges(state, reflection, root, |state, part, edge, order| {
@@ -627,7 +643,8 @@ pub(super) fn body_for_torque(state: &mut State, reflection: &Reflection, setup:
     let (mass, centre, _) = parts.compound.reduce();
     let inertia = parts.compound.inertia(&mut parts.tensors);
     let rotation = Mat3::from(root_frame.matrix3);
-    Body { mass, centre: root_frame.transform_point3(centre), inertia: rotation * inertia * rotation.transpose() }
+    let world = Body { mass, centre: root_frame.transform_point3(centre), inertia: rotation * inertia * rotation.transpose() };
+    JointBody { world, axes: rotation, centre, inertia }
 }
 
 pub(super) fn body_for_blast(state: &State, setup: &Setup, assembly: &[InstanceId], parts: &mut MassParts) -> Body {
@@ -746,7 +763,7 @@ pub(super) fn receive_motion(engine: &Engine, state: &mut State, root: InstanceI
     let centre = Vec3::from(before.translation) + offset;
     let moved = Vec3::from(target.translation - before.translation) + (turn * offset - offset);
     publish(state, &engine.reflection, &engine.hooks.borrow(), &setup, &parts, root,
-        Motion { linear, omega, moved, single_position: None, turn, centre: (turn != Quat::IDENTITY || omega != Vec3::ZERO).then_some(centre) });
+        Motion { linear, omega, moved, single_pose: None, turn, centre: (turn != Quat::IDENTITY || omega != Vec3::ZERO).then_some(centre) });
     if let Some(scene) = &mut state.physics { scene.motion_changed(root); }
 }
 
@@ -792,7 +809,7 @@ fn fly(state: &mut State, reflection: &Reflection, hooks: &Hooks, setup: &Setup,
 fn free_flight(input: Input, body: Option<Body>, g: Vec3, dt: f32) -> (Motion, Vec3, Vec3) {
     let steps = if input.first { 4 } else { 1 };
     let mut ticks = std::iter::repeat_n(dt / steps as f32, steps);
-    flight_steps::<false>(input, body, (|_, _| g, |_, _, _| None), None, &mut FlightDrift::default(), None, |_, _| ticks.next().map(|dt| (dt, 0.0)))
+    flight_steps::<false>(input, body, (|_, _| g, |_, _, _| None), None, &mut FlightDrift::default(), None, |_, _, _, _| ticks.next().map(|dt| (dt, 0.0)))
 }
 
 /// The rotation of a single free part that isn't turning, `ticks` physics steps on ([`frame::settled`]); true once it no longer changes.

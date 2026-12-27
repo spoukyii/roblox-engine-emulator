@@ -2,7 +2,7 @@ use std::ops::Range;
 use glam::{Mat3, Quat, Vec3};
 use crate::InstanceId;
 use super::{collide::{Pose, Shape}, contact::Material};
-use crate::world::gravity::{Body, Motion};
+use crate::world::gravity::{Body, Motion, in_solver::{momentum_turn, physical_turn}};
 
 
 pub type BodyId = usize;
@@ -53,9 +53,19 @@ pub struct Assembly {
     #[doc(hidden)]
     pub pair_epoch: u64,
     #[doc(hidden)]
+    pub single_pair: bool,
+    /// Most recent contact solve had one complete, level supporting face.
+    #[doc(hidden)]
+    pub level_support: bool,
+    /// Load carried by the last complete support when the body went idle.
+    #[doc(hidden)]
+    pub sleeping_face: Option<Box<(super::broad::Pair, super::contact::Cache)>>,
+    #[doc(hidden)]
     pub stride: usize,
     #[doc(hidden)]
     pub driven_rate: super::rate::DrivenRate,
+    #[doc(hidden)]
+    pub activity: super::rate::Activity,
     #[doc(hidden)]
     pub rate_change: Option<super::rows::RateChange>,
     #[doc(hidden)]
@@ -63,11 +73,14 @@ pub struct Assembly {
     #[doc(hidden)]
     pub through: usize,
     #[doc(hidden)]
-    pub flight_end: usize,
-    #[doc(hidden)]
     pub early_half_step: bool,
     #[doc(hidden)]
-    pub flight_drift: crate::world::gravity::FlightDrift,
+    pub flight_gravity: Option<Vec3>,
+    #[doc(hidden)]
+    pub flight_width: usize,
+    /// A rotation promoted in free flight stays fine for one quarter second.
+    #[doc(hidden)]
+    pub spin_until: usize,
     #[doc(hidden)]
     pub contact: bool,
     /// Assembly carrying this body across its leg clearance.
@@ -75,6 +88,9 @@ pub struct Assembly {
     pub support: Option<BodyId>,
     #[doc(hidden)]
     pub constrained: bool,
+    /// Pending upright motor advance, in fine ticks.
+    #[doc(hidden)]
+    pub yaw_width: Option<usize>,
     #[doc(hidden)]
     pub held: bool,
     #[doc(hidden)]
@@ -83,6 +99,13 @@ pub struct Assembly {
     pub changed: bool,
     #[doc(hidden)]
     pub quiet: f32,
+    /// First world tick of the current awake interval. A velocity edit on
+    /// an already active assembly does not renew its startup delay.
+    #[doc(hidden)]
+    pub active_since: Option<usize>,
+    /// Recent angular motion at the bounding sphere, in studs/s, for sleep eligibility.
+    #[doc(hidden)]
+    pub sleep_rim: f32,
     #[doc(hidden)]
     pub recheck: bool,
     #[doc(hidden)]
@@ -233,54 +256,6 @@ fn put<T>(items: &mut Vec<T>, at: usize, item: T) {
     if at == items.len() { items.push(item); } else { items[at] = item; }
 }
 
-fn cross_matrix(v: Vec3) -> Mat3 {
-    Mat3::from_cols(Vec3::new(0.0, v.z, -v.y), Vec3::new(-v.z, 0.0, v.x), Vec3::new(v.y, -v.x, 0.0))
-}
-
-/// Solve v = dt * (spin + end_spin(v)) / 2 at fixed world angular momentum.
-/// In the two seed-108 wedge takes this removed most of the orientation error on all 29 held-out steps.
-fn trapezoidal_turn(spin: Vec3, momentum: Vec3, inverse: Mat3, dt: f32, explicit: Quat) -> Quat {
-    const CORRECTIONS: usize = 2;
-    let half_dt = 0.5 * dt;
-    let end_spin = explicit * (inverse * (explicit.conjugate() * momentum));
-    let mut v = (spin + end_spin) * half_dt;
-    let mut best = explicit;
-    let mut best_error = (v - spin * dt).length_squared();
-    let momentum_cross = cross_matrix(momentum);
-    for iteration in 0..=CORRECTIONS {
-        let turn = Quat::from_scaled_axis(v);
-        let rotation = Mat3::from_quat(turn);
-        let end_inverse = rotation * inverse * rotation.transpose();
-        let end_spin = end_inverse * momentum;
-        let residual = v - (spin + end_spin) * half_dt;
-        let error = residual.length_squared();
-        if error < best_error {
-            best = turn;
-            best_error = error;
-        }
-        let angle2 = v.length_squared();
-        if iteration == CORRECTIONS || !error.is_finite() || error <= 1e-12 * (1.0 + angle2) { break; }
-
-        // The left Jacobian of exp(v) converts an increment of v to a world-space infinitesimal rotation.
-        let (a, b) = if angle2 < 0.0001 {
-            (0.5 - angle2 / 24.0, 1.0 / 6.0 - angle2 / 120.0)
-        } else {
-            let angle = angle2.sqrt();
-            let (sin, cos) = angle.sin_cos();
-            ((1.0 - cos) / angle2, (angle - sin) / (angle2 * angle))
-        };
-        let cross = cross_matrix(v);
-        let left = Mat3::IDENTITY + cross * a + (cross * cross) * b;
-        let derivative = Mat3::IDENTITY - ((end_inverse * momentum_cross - cross_matrix(end_spin)) * left) * half_dt;
-        let det = derivative.determinant();
-        if !det.is_finite() || det.abs() < 1e-8 { break; }
-        let next = v - derivative.inverse() * residual;
-        if !next.is_finite() { break; }
-        v = next;
-    }
-    best
-}
-
 #[derive(Default)]
 #[doc(hidden)]
 pub struct Pieces {
@@ -333,6 +308,10 @@ pub struct Bodies {
     pub velocity: Velocities,
     #[doc(hidden)]
     pub drive_samples: super::rows::DriveSamples,
+    /// Previous fixed-plane poses still supporting a sleeping part on
+    /// the first solve after a scripted translation.
+    #[doc(hidden)]
+    pub waking: Vec<(super::broad::Pair, Pose, super::contact::Cache)>,
     #[doc(hidden)]
     pub before_contact_forces: Velocities,
     #[doc(hidden)]
@@ -345,7 +324,7 @@ pub struct Bodies {
     local_inertia: Vec<Mat3>,
     #[doc(hidden)]
     pub awake: Vec<BodyId>,
-    awake_slot: Vec<usize>,
+    pub(super) awake_slot: Vec<usize>,
     vacant: Vec<BodyId>,
     /// Anchored assemblies made since the last frame end, which clears their `first` (physics/mod.rs `anchored_first_frame`).
     #[doc(hidden)]
@@ -375,10 +354,8 @@ fn clean_mat3(m: Mat3) -> bool {
     clean_vec3(m.x_axis) && clean_vec3(m.y_axis) && clean_vec3(m.z_axis)
 }
 
-// integrate_pose_from switches to the trapezoidal turn above this squared
-// deflection. Walkers hand that case back to the full integrator.
 #[doc(hidden)]
-pub const TRAPEZOID: f32 = 1e-12;
+pub use crate::world::gravity::in_solver::TRAPEZOID;
 
 impl Bodies {
     pub fn notice(&mut self, body: BodyId, kind: super::rows::BodyChangeKind) {
@@ -420,10 +397,11 @@ impl Bodies {
             support: None,
             root, mass: body.mass, joint_pose_scale: if inverse_mass > 0.0 { body.mass.powf(0.7) } else { 1.0 },
             valid, invalid_rotation: false, settled: false, visual_parts: 0, world, parts: parts.clone(), shapes: shapes.clone(),
-            first, anchored, has_deferred: false, refresh: true, prepared: false, near: false, pair_epoch: 0, stride: 1, driven_rate: Default::default(), rate_change, min_edge: f32::INFINITY, through: 0, flight_end: 0, contact: false, constrained: false, held: false,
-            reframe: false, changed: false, quiet, recheck, resized_asleep: false, radius: 0.0,
-            last_pose_dt: 0.0, flight_shape: super::FlightShape::Other, flight_drift: Default::default(), early_half_step, start: body.centre, start_rot: Quat::IDENTITY, last_linear: Vec3::ZERO, last_spin: Vec3::ZERO, board: None, board_flight: None,
-            predicted: Motion { linear: Vec3::ZERO, omega: Vec3::ZERO, moved: Vec3::ZERO, single_position: None, turn: Quat::IDENTITY, centre: None },
+            first, anchored, has_deferred: false, refresh: true, prepared: false, near: false, pair_epoch: 0, single_pair: false, level_support: false, sleeping_face: None,
+            stride: 1, driven_rate: Default::default(), activity: Default::default(), rate_change, min_edge: f32::INFINITY, through: 0, contact: false, constrained: false, yaw_width: None, held: false,
+            reframe: false, changed: false, quiet, active_since: None, sleep_rim: 0.0, recheck, resized_asleep: false, radius: 0.0,
+            last_pose_dt: 0.0, flight_shape: super::FlightShape::Other, flight_gravity: None, flight_width: 4, spin_until: 0, early_half_step, start: body.centre, start_rot: Quat::IDENTITY, last_linear: Vec3::ZERO, last_spin: Vec3::ZERO, board: None, board_flight: None,
+            predicted: Motion { linear: Vec3::ZERO, omega: Vec3::ZERO, moved: Vec3::ZERO, single_pose: None, turn: Quat::IDENTITY, centre: None },
         });
         if first && anchored { self.anchored_born.push(id); }
         put(&mut self.pos, id, body.centre);
@@ -597,8 +575,38 @@ impl Bodies {
     }
     pub fn local_inverse(&self, id: BodyId) -> Mat3 { self.local_inverse[id] }
 
+    /// Express a newly assembled rig in the root's axes. In particular a
+    /// jump can rebuild it twice while turning. The yaw motor still sees
+    /// the same principal moments and integrates the full rotation.
+    pub fn joint_frame(&mut self, id: BodyId, axes: Mat3, centre: Vec3, inertia: Mat3, inverse: Mat3) {
+        if self.inv_mass[id] == 0.0 || !axes.is_finite() { return; }
+        let parts = self.meta[id].parts.clone();
+        for k in parts {
+            let p = self.part_pose[k];
+            let local = if self.parts[k] == self.meta[id].root {
+                Pose { pos: -centre, rot: Mat3::IDENTITY }
+            } else { Pose { pos: axes.transpose() * p.pos, rot: axes.transpose() * p.rot } };
+            self.part_pose[k] = local;
+            for shape in &mut self.shapes[self.part_shapes[k].clone()] {
+                shape.from_body = local.compose(shape.local);
+            }
+        }
+        self.local_inertia[id] = inertia;
+        self.local_inverse[id] = if inertia.determinant() > 1e-6 && inverse.is_finite() { inverse }
+            else { Self::inverse_inertia(self.inv_mass[id], inertia) };
+        self.orientation_axes(id, Quat::from_mat3(&axes).normalize(), axes);
+    }
+
     /// The body-frame inertia (its principal moments for a single part).
     pub fn local_inertia(&self, id: BodyId) -> Mat3 { self.local_inertia[id] }
+
+    /// The heavy-torso and spread-weight controls independently force fine
+    /// steps. The trace of the inertia is independent of orientation.
+    #[doc(hidden)]
+    pub fn light_rider(&self, id: BodyId) -> bool {
+        let inertia = self.local_inertia(id);
+        self.meta[id].mass < 32.0 && inertia.x_axis.x + inertia.y_axis.y + inertia.z_axis.z < 122.0
+    }
 
     pub fn world_body(&self, id: BodyId) -> Body {
         let r = Mat3::from_quat(self.rot[id]);
@@ -606,7 +614,6 @@ impl Bodies {
     }
 
     pub fn set_frame(&mut self, id: BodyId, body: Body) {
-        self.meta[id].flight_end = 0;
         self.meta[id].settled = false;
         if self.meta[id].mass != body.mass {
             self.meta[id].mass = body.mass;
@@ -660,28 +667,82 @@ impl Bodies {
         self.velocity.linear[id] += crate::world::gravity::gravity_delta(g, dt, mass);
     }
 
+    /// An upright motor publishes a root pose at each physical step.
+    /// Its next step recovers the centroid from that rounded position.
+    pub fn rider_centre(&self, id: BodyId, centre: Vec3, rotation: Mat3) -> Vec3 {
+        let offset = rotation * self.part_pose[self.meta[id].parts.start].pos;
+        (centre + offset) - offset
+    }
+
+    /// Pose observed inside an interval already integrated in this callback.
+    /// An interrupted step retains all of its velocity change.
+    #[doc(hidden)]
+    pub fn intermediate_pose(&self, id: BodyId, slice: usize) -> (Vec3, Quat) {
+        let m = &self.meta[id];
+        if m.through <= slice { return (self.pos[id], self.rot[id]); }
+        let unused = (m.through - slice) as f32 / 240.0;
+        let fraction = 1.0 - unused / m.last_pose_dt;
+        let (position, rotation) = m.driven_rate.origin;
+        let p = position + (self.pos[id] - position) * fraction;
+        let q = if rotation == self.rot[id] { rotation } else { rotation.slerp(self.rot[id], fraction).normalize() };
+        (p, q)
+    }
+
     pub fn integrate_pose(&mut self, id: BodyId, dt: f32) {
         self.integrate_pose_from(id, self.pos[id], dt, dt);
     }
 
     pub fn integrate_pose_from(&mut self, id: BodyId, origin: Vec3, position_dt: f32, dt: f32) {
         self.meta[id].last_pose_dt = position_dt;
-        self.pos[id] = origin + (self.velocity.linear[id] + self.correction.linear[id]) * position_dt;
+        if self.meta[id].driven_rate.ceiling.is_some_and(|limit| limit != 0) {
+            self.meta[id].driven_rate.origin = (origin, self.rot[id]);
+        }
+        self.pos[id] = if self.meta[id].activity.vertical().is_some() && matches!(self.meta[id].flight_shape, super::FlightShape::Ball { .. }) {
+            // ball-scale-face resolves the two position writes separately.
+            // On a large sphere a one-ulp displacement changes the next normal.
+            origin + self.correction.linear[id] * position_dt + self.velocity.linear[id] * position_dt
+        } else {
+            origin + (self.velocity.linear[id] + self.correction.linear[id]) * position_dt
+        };
         let spin = self.velocity.spin[id];
+        if let Some(width) = self.meta[id].yaw_width.take() {
+            if width != 0 { self.pos[id] = self.rider_centre(id, self.pos[id], self.rot_mat[id]); }
+            if spin.y != 0.0 && width != 0 {
+                let axes = crate::world::gravity::in_solver::turn_basis(self.rot_mat[id], spin, dt * width as f32);
+                self.orientation_axes(id, Quat::from_mat3(&axes).normalize(), axes);
+            }
+            self.place_shapes(id);
+            return;
+        }
+        if self.meta[id].contact && self.meta[id].driven_rate.ceiling == Some(4) && !self.meta[id].constrained && self.meta[id].single_pair
+            && matches!(self.meta[id].flight_shape, super::FlightShape::Cube { .. })
+            && self.correction.spin[id] != Vec3::ZERO {
+            // Penetration recovery rotates the incoming angular momentum.
+            // The contact impulse is already in world space. A cube's
+            // scalar inertia cancels in this change of basis.
+            let pose = physical_turn(self.correction.spin[id] * dt);
+            let incoming = self.before_contact_forces.spin[id];
+            let outgoing = spin + (pose * incoming - incoming);
+            self.velocity.spin[id] = outgoing;
+            self.rotate(id, physical_turn(outgoing * dt) * pose);
+            self.place_shapes(id);
+            return;
+        }
         let scaled = (spin + self.correction.spin[id]) * dt;
-        let mut turn = Quat::from_scaled_axis(scaled);
+        // The fine, half and coarse spin measurements are for independent
+        // drives. Coupled positional rows use the exponential map throughout.
+        let independent = self.meta[id].driven_rate.ceiling.is_some_and(|limit| limit != 0);
+        let rotation = |v| if independent { physical_turn(v) } else { Quat::from_scaled_axis(v) };
+        let mut turn = rotation(scaled);
         if turn != Quat::IDENTITY {
             let mut momentum = self.momentum(id);
             if self.meta[id].constrained && !self.meta[id].contact {
                 if self.correction.spin[id] == Vec3::ZERO {
-                    let deflection = self.inv_inertia[id] * spin.cross(momentum) * (0.5 * dt * dt);
-                    if deflection.length_squared() > TRAPEZOID {
-                        turn = trapezoidal_turn(spin, momentum, self.inv_inertia[id], dt, turn);
-                    }
+                    turn = momentum_turn(spin, momentum, self.inv_inertia[id], dt, turn);
                 } else {
                     // In articulation-frames the pose correction rotates the already projected spin.
                     // Subtract the ordinary physical rotation, which conserves world momentum.
-                    let physical = Quat::from_scaled_axis(spin * dt);
+                    let physical = rotation(spin * dt);
                     let correction = turn * physical.conjugate();
                     momentum = correction * momentum;
                 }
@@ -693,8 +754,12 @@ impl Bodies {
     }
 
     pub fn orientation(&mut self, id: BodyId, rotation: Quat) {
+        self.orientation_axes(id, rotation, Mat3::from_quat(rotation));
+    }
+
+    #[doc(hidden)]
+    pub fn orientation_axes(&mut self, id: BodyId, rotation: Quat, r: Mat3) {
         self.rot[id] = rotation;
-        let r = Mat3::from_quat(rotation);
         self.rot_mat[id] = r;
         self.inv_inertia[id] = r * self.local_inverse[id] * r.transpose();
     }

@@ -48,6 +48,10 @@ pub struct Walk {
     #[doc(hidden)]
     pub support: f32,
     #[doc(hidden)]
+    pub width: usize,
+    #[doc(hidden)]
+    pub yaw: Option<f32>,
+    #[doc(hidden)]
     pub offset: Vec3,
 }
 

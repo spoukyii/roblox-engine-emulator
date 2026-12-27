@@ -27,5 +27,5 @@ pub struct Waiting {
 pub fn fly(input: Input, body: Body, intervals: [(usize, usize); 2], g: Vec3) -> (Motion, Vec3, Vec3) {
     let mut ticks = intervals.into_iter().flat_map(|(stride, count)| std::iter::repeat_n(stride, count));
     gravity::flight_steps::<true>(input, Some(body), (|_: Quat, _: Vec3| g, |_: Quat, _: Vec3, _: f32| None), None,
-        &mut FlightDrift::default(), None, |_, _| Some((ticks.next()? as f32 / 240.0, 0.0)))
+        &mut FlightDrift::default(), None, |_, _, _, _| Some((ticks.next()? as f32 / 240.0, 0.0)))
 }

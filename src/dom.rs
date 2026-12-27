@@ -2251,7 +2251,7 @@ impl Dom {
         asm_ang: Option<NameId>,
         rot_vel: Option<NameId>,
         moved: glam::Vec3,
-        single_position: Option<glam::Vec3>,
+        single_pose: Option<(glam::Vec3, Option<glam::Mat3>)>,
         turn: glam::Quat,
         centre: Option<glam::Vec3>,
         linear: glam::Vec3,
@@ -2267,7 +2267,7 @@ impl Dom {
         let class = instance.class;
         let mut changed_mask = 0u8;
         if let (Some(transform), Some(c), Some(al), Some(aa), Some(rv)) = (prepared, centre, asm_lin, asm_ang, rot_vel)
-            && !INVALID_ROTATION && single_position.is_none()
+            && !INVALID_ROTATION && single_pose.is_none()
             && let Some(values) = instance.props.published([cframe_name, vel_name, al, aa, rv])
         {
             let (changed_mask, velocity) = values.place(transform, c, moved, linear, omega);
@@ -2279,8 +2279,11 @@ impl Dom {
 
         // 1. CFrame update (in-place when Rc::strong_count == 1, 3-add translation fast path when !centre)
         let final_frame = |mut cf: dom::CFrame| {
-            if let Some(p) = single_position {
+            if let Some((p, basis)) = single_pose {
                 cf.position = dom::Vector3::new(p.x, p.y, p.z);
+                if let Some(r) = basis {
+                    cf.orientation = crate::world::frame::from_affine(&glam::Affine3A::from_mat3(r)).orientation;
+                }
             }
             if INVALID_ROTATION {
                 let nan = dom::Vector3::new(f32::NAN, f32::NAN, f32::NAN);

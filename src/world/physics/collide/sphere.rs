@@ -17,8 +17,21 @@ pub(super) fn balls(a: Vec3, ra: f32, b: Vec3, rb: f32, margin: f32, out: &mut M
     point(out, normal, a + normal * (ra - depth * 0.5), depth, 0)
 }
 
+/// Signed distance to the nearest surface. Inside, the closest face
+/// determines the escape direction just as in the manifold below.
+#[doc(hidden)]
+pub fn box_distance(centre: Vec3, box_pose: &Pose, half: Vec3) -> f32 {
+    let gaps = (box_pose.rot.transpose() * (centre - box_pose.pos)).abs() - half;
+    if gaps.cmpgt(Vec3::ZERO).bitmask().count_ones() <= 1 { gaps.max_element() }
+    else { gaps.max(Vec3::ZERO).length() }
+}
+
 #[doc(hidden)]
 pub fn ball_box(centre: Vec3, r: f32, box_pose: &Pose, half: Vec3, margin: f32, out: &mut Manifold) -> bool {
+    box_manifold::<false>(centre, r, box_pose, half, margin, out)
+}
+
+pub(super) fn box_manifold<const START: bool>(centre: Vec3, r: f32, box_pose: &Pose, half: Vec3, margin: f32, out: &mut Manifold) -> bool {
     let local = box_pose.rot.transpose() * (centre - box_pose.pos);
     let gaps = local.abs() - half;
     if gaps.cmpgt(Vec3::ZERO).bitmask().count_ones() <= 1 {
@@ -29,7 +42,15 @@ pub fn ball_box(centre: Vec3, r: f32, box_pose: &Pose, half: Vec3, margin: f32, 
         // Studio 0.747 overlap keeps them while correcting a 0.25-stud initial penetration.
         let plane = box_pose.pos + outward * half[axis];
         let depth = r - (centre - plane).dot(outward);
-        if depth < -margin { return false; }
+        let depth = if START {
+            // A centre one ulp above the world face can still be at
+            // exactly one radius in box space (one-stud-boundary).
+            if gaps[axis] > r + margin { return false; }
+            depth.max(-margin)
+        } else {
+            if depth < -margin { return false; }
+            depth
+        };
         let feature = [1, 3, 9][axis] * if positive { 2 } else { 1 };
         return point(out, -outward, centre - outward * (r - depth * 0.5), depth, feature);
     }

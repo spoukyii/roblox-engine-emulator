@@ -184,25 +184,32 @@ fn axis_taken(transform: &Affine3A, axis: Vec3) -> Option<Affine3A> {
     Some(axes_frame(x, old_y, position))
 }
 
-/// An AlignOrientation's goal with its PrimaryAxis written: X is the axis made unit, and Y is the world's up less its part along X,
-/// whatever SecondaryAxis was before (Studio 0.751, recording physics-probes/eng-phys/constraint_rules/2026-12-17-085533-1b58ff:
-/// SecondaryAxis written first is lost, and PrimaryAxis 0, 3, 0 gives SecondaryAxis -1, 0, 0, which back x X is). A zero axis leaves
-/// the goal as it was, and so does the axis it has at any length; one 0.00005 long is taken, and the opposite of the axis it has
-/// turns X and Y round (align_axes/2026-12-17-094229-70dbd9).
+/// Studio 0.751, studio_physics_align_axes: changing PrimaryAxis discards the old twist.
+/// Complete the frame from the less parallel of world Y and Z, preferring Z on a tie.
 pub fn with_primary_axis(transform: &Affine3A, axis: Vec3) -> Affine3A {
     if axis == Vec3::ZERO || !axis.is_finite() { return *transform; }
-    let x = unit_twice(axis);
-    let (held, position) = (Vec3::from(transform.matrix3.x_axis), translation(transform));
-    let along = x.dot(held);
-    if along > 1.0 - 1e-6 { return *transform; }
-    if along < -1.0 + 1e-6 {
-        return Affine3A::from_mat3_translation(Mat3::from_cols(-held, -Vec3::from(transform.matrix3.y_axis), transform.matrix3.z_axis.into()), position);
-    }
-    if x.cross(Vec3::Y).length() < AXIS_MIN {
-        let y = unit_twice(Vec3::Z.cross(x) + Vec3::ZERO);
-        return Affine3A::from_mat3_translation(Mat3::from_cols(x, y, x.cross(y)), position);
-    }
-    axes_frame(x, Vec3::Y, position)
+    let x = unit(axis);
+    if x == Vec3::from(transform.matrix3.x_axis) { return *transform; }
+    let (right, back) = (Vec3::Z.cross(x), x.cross(Vec3::Y));
+    let (y, z) = if right.length_squared() >= back.length_squared() {
+        let y = unit(right);
+        (y, x.cross(y))
+    } else {
+        let z = unit(back);
+        (z.cross(x), z)
+    };
+    Affine3A::from_mat3_translation(Mat3::from_cols(x, y, z), translation(transform))
+}
+
+/// AlignOrientation exposes the cross of the previous and new secondary axes as CFrame.ZVector.
+/// The mover builds its rotation from the two goal axes (Studio 0.751, studio_physics_constraint_motion).
+pub fn with_goal_secondary_axis(transform: &Affine3A, secondary: Vec3) -> Affine3A {
+    let (x, before) = (Vec3::from(transform.matrix3.x_axis), Vec3::from(transform.matrix3.y_axis));
+    if secondary == before || !secondary.is_finite() { return *transform; }
+    let projected = secondary - x * secondary.dot(x);
+    if projected.length() <= AXIS_MIN { return *transform; }
+    let y = unit(projected);
+    Affine3A::from_mat3_translation(Mat3::from_cols(x, y, before.cross(y)), translation(transform))
 }
 
 /// An Attachment's frame with its SecondaryAxis written (as [`with_axis`] was measured): X stays; while X x the axis is shorter

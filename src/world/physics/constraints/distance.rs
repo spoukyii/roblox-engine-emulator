@@ -4,8 +4,8 @@
 use std::{cell::RefCell, rc::Rc};
 use glam::Vec3;
 use crate::{Engine, InstanceId};
-use super::super::rows::{Jacobian, Row, Step};
-use super::{Coordinate, Inputs, Keys, Limits, Pair, Rows, cross_axis, drive::servo_command};
+use super::super::rows::{Row, Step};
+use super::{Coordinate, Inputs, Keys, Limits, Pair, Rows, drive::servo_command};
 
 #[doc(hidden)]
 pub use r_engine_solver::world::physics::constraints::distance::in_solver;
@@ -31,25 +31,37 @@ impl Rod {
         let along = Coordinate::between(pair);
         pair.lock_row(along.row, along.value - self.length, rows);
         let Some(angles) = self.lean else { return };
-        if along.value <= 0.0 { return; }
+        if along.value <= 1e-6 { return; }
         for (side, maximum) in angles.into_iter().enumerate() {
             if maximum >= std::f32::consts::PI { continue; }
-            let at = lean(pair, side, along.value);
-            if at.value >= maximum { Limits::stop(&at, pair, at.value - maximum, 1.0, 0.0, rows); }
+            limit_lean(pair, side, along.value, maximum, rows);
         }
     }
 }
 
-/// The angle between one attachment's X axis and the rod as it leaves that attachment (Studio 0.751, recording
-/// physics-probes/eng-phys/constraints/2026-12-17-053224-ac0319, for LimitAngle1), and the row that moves it. The rod turns with its ends: a point speed `v` across it turns it at `direction × v / length`.
-fn lean(pair: &Pair, side: usize, length: f32) -> Coordinate {
+/// Studio 0.751, rod-cones: the stop balances attachment spin against tangential point speed with a
+/// unit arm at either end. On a long rod that still allows the attachment to turn further than the rod.
+fn limit_lean(pair: &Pair, side: usize, length: f32, maximum: f32, rows: &mut Rows<'_>) {
     let sign = if side == 0 { 1.0 } else { -1.0 };
     let direction = pair.gap() * (sign / length);
-    let frame = pair.frames[side].rot;
-    let (normal, value) = cross_axis(frame.x_axis, direction, 1e-6, || frame.y_axis);
-    let mut row = pair.point_row(normal.cross(direction) * (sign / length));
-    row.jacobian[side] = Jacobian { linear: row.jacobian[side].linear, angular: row.jacobian[side].angular - normal };
-    Coordinate { row, value, angular: true }
+    let axis = pair.frames[side].rot.x_axis;
+    let cosine = axis.dot(direction);
+    if cosine > maximum.cos() { return; }
+    let cross = axis.cross(direction);
+    let sine = cross.length();
+    if sine <= 1e-6 { return; }
+    let normal = cross / sine;
+    let mut row = pair.point_row(normal.cross(direction) * sign);
+    row.jacobian[side].angular -= normal;
+    row.max_impulse = 0.0;
+    // A reset from beyond the cone leaves one degree of slack. The cap acts on the cosine error
+    // before projection onto the unit tangent. At 90 degrees a fine tick moves a fixed-end rod 0.03 stud.
+    let stop = (maximum + 1.0_f32.to_radians()).min(std::f32::consts::PI);
+    let cap = 1.0 - (15.0 * pair.ticks as f32).to_radians().cos();
+    let gain = 1.0 - 0.12_f32.powi(pair.ticks as i32);
+    row.position_target = Some(-gain * (stop.cos() - cosine).clamp(0.0, cap) / (sine * pair.dt));
+    row.use_joint_pose_mass();
+    rows.push(row);
 }
 
 /// "Prevents two attachments from separating further than a defined Length. The attachments can move closer together than this

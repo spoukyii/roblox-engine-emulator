@@ -15,10 +15,57 @@ pub fn clearance(root_height: f32, hip: f32, legs: [f32; 2]) -> f32 {
 // Workspace gravities. Traction always uses the standard gravitational scale.
 const TRACTION_GRAVITY: f32 = 196.2;
 
-pub(crate) fn traction(friction: f32, mass: f32) -> f32 { friction * mass * TRACTION_GRAVITY }
+pub(crate) fn traction(friction: f32, mass: f32) -> f32 { mass * TRACTION_GRAVITY * friction }
+
+// The movement controller projects the heading, then normalizes it in
+// the motor plane. Retain both roundings at diagonal speed boundaries.
+pub(crate) fn planar_step(current: Vec3, goal: Vec3, limit: f32, mass: f32, dt: f32, width: usize) -> Vec3 {
+    if width == 0 { return current; }
+    let inverse = mass.recip();
+    let target = goal.normalize_or_zero().normalize_or_zero() * goal.length();
+    let force = |speed| {
+        let a: Vec3 = (target - speed) * 150.0;
+        let len = a.length();
+        let effort = if len > limit { (a * len.recip()) * limit } else { a };
+        effort * mass
+    };
+    let mut sum = force(current);
+    if width == 2 { sum += force(current + (sum * inverse) * dt); }
+    current + (sum * dt) * inverse
+}
 
 pub(crate) fn turn_decay(dt: f32) -> [f32; 2] {
     [dt, 2.0 * dt].map(crate::world::gravity::physical_spin_damping)
+}
+
+/// An isolated spring accumulates force over a pair at one height.
+/// The inner velocity is a predictor. Only the combined impulse advances
+/// the body, with the same reciprocal mass as the other motor axes.
+pub(crate) fn spring_step(error: f32, velocity: f32, drive: super::super::Drive,
+    mass: f32, dt: f32, width: usize, brake: bool, gravity: f32) -> f32 {
+    if width == 0 { return velocity; }
+    let g = gravity;
+    let weight = mass * g;
+    let force = |v: f32| {
+        let a = spring_acceleration(error.max(-0.1 * drive.clearance), v);
+        let a = if error < 0.0 {
+            if a <= -(v / dt) { a.min(-g) } else { -g }
+        } else if brake { a.max(-150.0 * v) } else { a };
+        mass * (a + g)
+    };
+    let mut sum = force(velocity);
+    // The inner predictor sees a gravity edit immediately. The force
+    // and the committed impulse both retain the previous sample once.
+    if width == 2 {
+        let predicted = velocity + ((sum - mass * drive.gravity) * mass.recip()) * dt;
+        // The two spring samples accumulate net forces. Convert that
+        // sum back into the motor force before applying the one shared
+        // gravity impulse. Dropping this round trip changes the raised
+        // walking endpoints on the second pair.
+        let net = (sum - weight) + (force(predicted) - weight);
+        sum = net + 2.0 * weight;
+    }
+    velocity + ((sum - width as f32 * weight) * dt) * mass.recip()
 }
 
 #[doc(hidden)]

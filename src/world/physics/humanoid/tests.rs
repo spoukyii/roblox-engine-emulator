@@ -52,6 +52,26 @@ fn check(context: RunContext, case: &str) {
 }
 
 #[test]
+fn a_rider_created_in_pre_simulation_caches_its_first_floor_read() {
+    // Studio 0.751: two new rigs on the same new floor. Only one read
+    // FloorMaterial before physics. Both fell freely in the first callback.
+    for early in [false, true] {
+        let (engine, lua) = scene(RunContext::Server);
+        run(&lua, &engine, &format!(r#"
+            game:GetService("RunService").PreSimulation:Wait()
+            {RIG}
+            if {early} then assert(h.FloorMaterial == Enum.Material.Air) end
+            post:Wait()
+            assert(root.AssemblyLinearVelocity.Y < 0)
+            local first = if {early} then Enum.Material.Air else Enum.Material.Concrete
+            assert(h.FloorMaterial == first, tostring(h.FloorMaterial))
+            post:Wait()
+            assert(h.FloorMaterial == Enum.Material.Concrete)
+        "#));
+    }
+}
+
+#[test]
 fn a_ledge_among_the_five_walk_rays_holds_their_mean_height() {
     // Readings of 2026-12-23 (two Roblox 0.751 play tests): a character that stood with one of the five
     // rays over a one-stud box stood 0.2 stud up, and one standing beside a box its rays miss stood on the floor.
@@ -759,12 +779,18 @@ fn humanoid_translation_follows_the_turn_rate_on_an_isolated_floor() {
 }
 
 #[test]
-fn a_client_moves_only_its_players_own_character_by_pairs() {
-    // The two travels of the test above: 0.06132 studs by pairs, 0.0568644 by single steps. Roblox's frames with a rig that a client's
-    // script made took odd numbers of ticks, as single steps do (measure-humanoid/client/traction-inertia, perf-baseline/client/walk-050).
+fn a_client_walks_by_pairs_before_during_and_after_character_ownership() {
+    // Studio 0.751, client-created R6. Four consecutive one-tick frames
+    // ended at 0.02864583 twice, then 0.06131998 twice. A sharp heading
+    // instead advanced on every tick and ended at 0.05686442.
     let own = "local player = game:GetService('Players').LocalPlayer\nplayer.Character = model";
     let left = format!("{own}\nframes(30)\nplayer.Character = nil");
-    for (character, displacement) in [("", 0.0568644), (own, 0.0613200), (left.as_str(), 0.0568644)] {
+    for (character, direction, displacement) in [
+        ("", "Vector3.new(1, 0, -1)", 0.0613200),
+        (own, "Vector3.new(1, 0, -1)", 0.0613200),
+        (left.as_str(), "Vector3.new(1, 0, -1)", 0.0613200),
+        ("", "Vector3.new(0.5, 0, 1)", 0.0568644),
+    ] {
         let options = Options { physics: true, mode: "play".into(), run_context: RunContext::Client, local_player: true, ..Options::default() };
         let engine = Engine::new(options).unwrap();
         let lua = mlua::Lua::new();
@@ -773,7 +799,7 @@ fn a_client_moves_only_its_players_own_character_by_pairs() {
             {character}
             h.WalkSpeed = 4
             frames(75)
-            local direction = Vector3.new(1, 0, -1).Unit
+            local direction = {direction}.Unit
             local start = root.Position
             h:Move(direction)
             repeat post:Wait() until root.AssemblyLinearVelocity:Dot(direction) > 0.1
@@ -781,6 +807,68 @@ fn a_client_moves_only_its_players_own_character_by_pairs() {
             assert(math.abs(travel - {displacement}) < 0.00002, tostring(travel))
         "#));
     }
+}
+
+#[test]
+fn humanoid_landed_counts_the_arrival_callback_on_the_simulation_clock() {
+    // In the one-tick Studio drops the last positive time is a float
+    // residue after twelve subtractions. In the mixed 5/3/4-tick
+    // jump-gravity recording the third callback already enters Running.
+    for (arrival, later) in [(1, vec![1; 12]), (5, vec![3, 4])] {
+        let (engine, lua) = scene(RunContext::Server);
+        run(&lua, &engine, &format!(r#"{RIG}
+            frames(75)
+            h:ChangeState(Enum.HumanoidStateType.Freefall)
+            post:Wait()
+            assert(h:GetState() == Enum.HumanoidStateType.Freefall)
+        "#));
+        let step = |ticks: i32| crate::scheduler::step(&lua, &engine, Some(f64::from(ticks) / 240.0)).unwrap();
+        step(arrival);
+        for ticks in later {
+            run(&lua, &engine, r#"
+                local state = workspace.Model.Humanoid:GetState()
+                assert(state == Enum.HumanoidStateType.Landed, state.Name)
+            "#);
+            step(ticks);
+        }
+        run(&lua, &engine, r#"
+            local state = workspace.Model.Humanoid:GetState()
+            assert(state == Enum.HumanoidStateType.Running, state.Name)
+        "#);
+    }
+}
+
+#[test]
+fn an_isolated_rider_samples_a_gravity_write_inside_the_first_spring_pair() {
+    // Studio 0.751, server. The two successive pairs ended at
+    // -0.18734387 and -0.02490075 after gravity dropped by 98.1.
+    let (engine, lua) = scene(RunContext::Server);
+    run(&lua, &engine, &format!(r#"{RIG}
+        floor.Position += 32 * Vector3.yAxis
+        model:PivotTo(CFrame.new(0, 35, 0))
+        frames(75)
+        game:GetService("RunService").PreSimulation:Wait()
+        workspace.Gravity = 98.1
+        post:Wait()
+        assert(math.abs(root.Position.Y - 34.9982338) < 0.00001, tostring(root.Position.Y))
+        assert(math.abs(root.AssemblyLinearVelocity.Y + 0.02490075) < 0.000001, tostring(root.AssemblyLinearVelocity.Y))
+    "#));
+}
+
+#[test]
+fn anchored_conveyor_velocity_is_sampled_before_pre_simulation() {
+    let (engine, lua) = scene(RunContext::Server);
+    run(&lua, &engine, &format!(r#"{RIG}
+        h.AutoRotate = false
+        frames(75)
+        game:GetService("RunService").PreSimulation:Wait()
+        floor.AssemblyLinearVelocity = Vector3.xAxis * 12
+        post:Wait()
+        assert(root.Position.X == 0 and root.AssemblyLinearVelocity.X == 0)
+        post:Wait()
+        assert(math.abs(root.Position.X - 0.162757933) < 0.000002, tostring(root.Position.X))
+        assert(math.abs(root.AssemblyLinearVelocity.X - 11.4490213) < 0.00002)
+    "#));
 }
 
 #[test]
@@ -898,6 +986,66 @@ fn humanoid_above_its_target_pulls_only_when_the_spring_can_stop_its_rise() {
             frames(3)
         end
     "#));
+}
+
+#[test]
+fn humanoid_height_rise_accounts_for_the_distribution_of_welded_mass() {
+    // Studio 0.751, one tick starting at phase two. The two rigs both
+    // weigh 14.6, but the second crosses the inertia threshold.
+    for (distance, height, velocity) in [(4.01, 35.642361, 77.083336), (4.02, 35.208332, 50.000008)] {
+        let (engine, lua) = scene(RunContext::Server);
+        run(&lua, &engine, &format!(r#"{RIG}
+            floor.Position += Vector3.yAxis * 32
+            model:PivotTo(CFrame.new(0, 35, 0))
+            for _, sign in {{-1, 1}} do
+                local p = part(model, "Weight", Vector3.one, root.Position + Vector3.xAxis * (sign * {distance}), false)
+                p.CustomPhysicalProperties = PhysicalProperties.new(1, 0.3, 0.5)
+                local weld = Instance.new("WeldConstraint")
+                weld.Part0, weld.Part1, weld.Parent = root, p, p
+            end
+            frames(75)
+            assert(math.abs(root.AssemblyMass - 14.6) < 0.00001, root.AssemblyMass)
+            h.HipHeight = 4
+        "#));
+        crate::scheduler::step(&lua, &engine, Some(1.0 / 240.0)).unwrap();
+        run(&lua, &engine, &format!(r#"
+            local root = workspace.Model.HumanoidRootPart
+            assert(math.abs(root.Position.Y - {height}) < 0.00001, root.Position.Y)
+            assert(math.abs(root.AssemblyLinearVelocity.Y - {velocity}) < 0.0001, root.AssemblyLinearVelocity.Y)
+        "#));
+    }
+}
+
+#[test]
+fn humanoid_height_rise_keeps_the_pair_that_starts_on_the_last_tick() {
+    // Second standing-onset take. Five ticks on the write start three
+    // complete pairs. The next callback has three separate spring steps.
+    let (engine, lua) = scene(RunContext::Server);
+    run(&lua, &engine, &format!(r#"{RIG}
+        floor.Position += Vector3.yAxis * 32
+        model:PivotTo(CFrame.new(0, 35, 0))
+        frames(75)
+        assert(root.Position.Y == 35)
+        h.HipHeight = 4
+    "#));
+    for (ticks, height, speed) in [(5, 37.0058861, 76.3017883), (3, 37.7274742, 49.5602875)] {
+        crate::scheduler::step(&lua, &engine, Some(f64::from(ticks) / 240.0)).unwrap();
+        run(&lua, &engine, &format!(r#"
+            local root = workspace.Model.HumanoidRootPart
+            assert(math.abs(root.Position.Y - {height}) < 0.00001, root.Position.Y)
+            assert(math.abs(root.AssemblyLinearVelocity.Y - {speed}) < 0.0003, root.AssemblyLinearVelocity.Y)
+        "#));
+    }
+    run(&lua, &engine, r#"
+        local root = workspace.Model.HumanoidRootPart
+        local post = game:GetService("RunService").PostSimulation
+        for _ = 1, 75 do post:Wait() end
+        local y = root.Position.Y
+        assert(math.abs(y - 39) < 0.000005)
+        assert(math.abs(root.AssemblyLinearVelocity.Y - 0.00010406) < 0.000001, root.AssemblyLinearVelocity.Y)
+        post:Wait()
+        assert(root.Position.Y == y)
+    "#);
 }
 
 #[test]
@@ -1060,7 +1208,7 @@ fn humanoid_idle_rig_sleeps_on_its_floor() {
 }
 
 #[test]
-fn humanoid_reports_supported_sleep_and_preserves_a_passive_sleeping_rig() {
+fn humanoid_reports_passive_sleep_and_restores_support_on_registration() {
     check(RunContext::Server, r#"
         local pre = game:GetService("RunService").PreSimulation
         local function count(n)
@@ -1079,20 +1227,21 @@ fn humanoid_reports_supported_sleep_and_preserves_a_passive_sleeping_rig() {
         h.EvaluateStateMachine = true
         count(0)
         frames(90)
-        count(0)
-        assert(root.Position.Y == collapsed and h:GetState() == Enum.HumanoidStateType.Running)
+        count(7)
+        assert(math.abs(root.Position.Y - 3) < 0.001 and h:GetState() == Enum.HumanoidStateType.Running)
         pre:Wait()
         h.Parent = nil
-        count(0)
+        count(7)
         assert(h.RootPart == nil)
         frames(1)
         count(7)
         frames(90)
         count(0)
+        assert(root.Position.Y < 1.1)
         h.Parent = model
         frames(90)
-        count(0)
-        assert(h.RootPart == root)
+        count(7)
+        assert(h.RootPart == root and math.abs(root.Position.Y - 3) < 0.001)
         root.Anchored = true
         frames(8)
         count(0)

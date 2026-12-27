@@ -88,6 +88,9 @@ pub struct Touch {
 
 impl Touch {
     #[doc(hidden)]
+    pub fn touching_at_start(&self, frame: u64) -> bool { self.early_end_frame == Some(frame) }
+
+    #[doc(hidden)]
     pub fn restart(&mut self, transitions: &mut Vec<(bool, PartPair, u8)>) {
         if !self.open { return; }
         if self.can_report && self.reported != 0 {
@@ -169,7 +172,7 @@ impl TouchPairs {
         let index = parts.map(|p| p.index as usize);
         // In events/touch-impact a new overlap after flight first fires on the next
         // physical sample. A pair placed already intersecting can begin and end in one frame.
-        let report_now = can_report && (sensor || sample != TouchSample::Published);
+        let report_now = can_report && sample != TouchSample::Published;
         if let Some(edge) = self.find(parts) {
             let touch = &mut self.edges[edge];
             touch.can_report = can_report;
@@ -184,12 +187,13 @@ impl TouchPairs {
                 touch.early_end_frame = Some(frame);
                 self.early_end_frame = Some(frame);
             }
-            if !touch.open {
-                touch.open = true;
+            // A solid contact carried into this callback may separate
+            // more than once. Reopening it does not make it a new arrival.
+            if (!touch.open || report_now && touch.reported == 0) && (sensor || !touch.touching_at_start(frame)) {
                 touch.began = frame;
             }
+            touch.open = true;
             if report_now && touch.reported != BOTH_ENDS {
-                if touch.reported == 0 { touch.began = frame; }
                 self.transitions.push((true, (a, b), BOTH_ENDS ^ touch.reported));
                 touch.reported = BOTH_ENDS;
             }
@@ -235,20 +239,32 @@ impl TouchPairs {
     }
 
     #[doc(hidden)]
-    pub fn gap(&mut self, pair: PartPair, depth: f32, frame: u64, sensor: bool, can_report: bool) {
+    pub fn gap(&mut self, pair: PartPair, depth: f32, frame: u64, sensor: bool, can_report: bool, sample: TouchSample) {
         let Some(edge) = self.find([pair.0, pair.1]) else { return };
         let touch = &mut self.edges[edge];
-        if !sensor && touch.early_end_frame != Some(frame) { return; }
+        if !sensor && sample == TouchSample::Published && !touch.touching_at_start(frame) { return; }
+        // A contact first reported in this callback is settled at
+        // publication. A returning pair can have a gap between starts.
+        if !sensor && sample == TouchSample::Step && touch.began == frame { return; }
         touch.can_report = can_report;
         if touch.open {
             touch.seen = frame;
-            // Studio 0.747 events/touch-pair-order: separation during frame 12 is
-            // reported in frame 13. A complete transit in one frame sends both events (touch-teleport).
-            if depth < 0.0 && (!sensor || touch.overlap != frame || touch.began == frame) {
+            // A sensor can separate on a later physical start in the same callback.
+            // At publication defer that edge unless the entire transit fit in this frame.
+            let defer = sensor && sample == TouchSample::Published && touch.overlap == frame && touch.began != frame;
+            if depth < 0.0 && !defer {
                 touch.open = false;
                 if can_report { self.transitions.push((false, pair, touch.reported)); }
                 touch.reported = 0;
             }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn hold_unstepped(&mut self, frame: u64, mut held: impl FnMut([InstanceId; 2]) -> bool) {
+        for &edge in &self.check {
+            let touch = &mut self.edges[edge];
+            if touch.open && !touch.sensor && touch.seen != frame && held(touch.parts) { touch.seen = frame; }
         }
     }
 

@@ -88,6 +88,17 @@ pub(super) fn sync_interest(engine: &Engine, state: &mut State, part: InstanceId
     let connected = matches!(change, InterestChange::Connect | InterestChange::Copied) || limb_changed && limb;
     if connected && !renewed { owned.events.reset_part(part); } else { owned.events.invalidate(part); }
     if let Some((_, body, index)) = owned.bodies.slot(part) {
+        // Studio 0.751: creating or retiring touch interest wakes the
+        // contact. Connecting another listener to a watched part, querying
+        // GetTouchingParts, or deleting just the child leaves it asleep.
+        if changed {
+            let first = owned.broad.wake.len();
+            owned.broad.wake_neighbours(&owned.bodies, body);
+            for &other in &owned.broad.wake[first..] {
+                owned.sleep_changed |= owned.sleep.wake_contact(&mut owned.bodies, other, &mut owned.events, owned.clock.next);
+            }
+            owned.broad.wake.truncate(first);
+        }
         owned.events.changed_parts.push(part);
         let shapes = owned.bodies.part_shapes[index].clone();
         if can_touch && shapes.is_empty() && owned.events.listening() {

@@ -137,6 +137,24 @@ fn store(engine: &Engine, names: &Names, sensor: InstanceId, sensed: Option<Sens
     }
 }
 
+/// A ground controller without an assigned sensor samples the classic rays itself. Studio 0.751,
+/// studio_physics_ground_reach: at offset 2 a two-stud root acquires the floor to 3.2 studs below
+/// its bottom, and keeps it to 4 studs. At ±105 studs/s it also finds a floor 4.3 below, at ±99 it misses.
+#[doc(hidden)]
+pub fn ground_below(engine: &Engine, names: &Names, part: InstanceId, offset: f32, standing: bool) -> Option<Sensed> {
+    let from = {
+        let state = engine.state.borrow();
+        let world = world_root_of(&state, &engine.reflection, names.world, part)?;
+        let at = world_cframe(&state, engine, part);
+        let half = state.dom.raw_get(part, names.size).and_then(frame::vector_of)? * 0.5;
+        let speed = state.gravity.bodies.get(&part).map_or(0.0, |(v, _)| v.y.abs());
+        let reach = if standing { 1.8 } else { 1.4 };
+        let distance = offset * reach + 0.6 * half.y + if speed > 50.0 * offset { 0.02 * speed } else { 0.0 };
+        Inputs { part: Some(part), world: Some(world), at, half, distance, mode: names.classic_floor, group: 0 }
+    };
+    sense(engine, names, from)
+}
+
 fn sense(engine: &Engine, names: &Names, from: Inputs) -> Option<Sensed> {
     let Inputs { part, world, at, half, distance, mode, .. } = from;
     let (part, world) = (part?, world?);

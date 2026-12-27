@@ -395,7 +395,14 @@ pub struct SinglePartFlight {
     #[doc(hidden)]
     pub mass: f32,
     #[doc(hidden)]
-    pub isotropic: bool,
+    pub isotropic_moment: Option<f32>,
+    /// Stored world orientation for a freely spinning isotropic body.
+    #[doc(hidden)]
+    pub basis: Option<Mat3>,
+    /// Principal moments and their initial world axes. Invert the local
+    /// tensor once, so an axial spin keeps the same inertia as the body turns.
+    #[doc(hidden)]
+    pub principal: Option<(Vec3, Mat3)>,
     #[doc(hidden)]
     pub centred: bool,
 }
@@ -406,7 +413,7 @@ pub struct SinglePartFlight {
 pub fn flight_steps<const RIGID: bool>(input: Input, body: Option<Body>,
     (mut gravity, mut steer): (impl FnMut(Quat, Vec3) -> Vec3, impl FnMut(Quat, Vec3, f32) -> Option<Vec3>),
     part: Option<SinglePartFlight>, drift: &mut FlightDrift,
-    aero: Option<super::super::aero::Flight<'_>>, mut next: impl FnMut(Vec3, Vec3) -> Option<(f32, f32)>) -> (Motion, Vec3, Vec3) {
+    aero: Option<super::super::aero::Flight<'_>>, mut next: impl FnMut(Vec3, Vec3, Vec3, Quat) -> Option<(f32, f32)>) -> (Motion, Vec3, Vec3) {
     let Input { mut linear, spin, push, twist, mut blast_twist, steering, .. } = input;
     // (an aerodynamic body turns under its torque whether or not it started spinning)
     let wants_spin = spin != Vec3::ZERO || twist != Vec3::ZERO || blast_twist != Vec3::ZERO || aero.is_some() || steering;
@@ -414,14 +421,27 @@ pub fn flight_steps<const RIGID: bool>(input: Input, body: Option<Body>,
         linear += push / body.mass;
     }
     // (an assembly with no inertia to turn, all of it Massless, does not spin)
+    let isolated = drift.rotation.is_some();
+    let moment = part.and_then(|p| p.isotropic_moment);
+    let axes = part.and_then(|p| p.principal).and_then(|(d, axes)| {
+        // Expand by X. The cofactor roundoff survives in principal-axis
+        // damping even though the product would cancel in exact arithmetic.
+        let cof = Vec3::new(d.y * d.z, d.z * d.x, d.x * d.y);
+        let det = d.x * cof.x;
+        if !det.is_normal() || det <= 0.0 { return None; }
+        let inverse = cof * det.recip();
+        inverse.is_finite().then_some((axes, Mat3::from_diagonal(d), Mat3::from_diagonal(inverse)))
+    });
     let inverse = body.as_ref().filter(|_| wants_spin).and_then(|body| {
-        if RIGID { finite_inverse_inertia(body.inertia) }
+        if isolated && let Some(i) = moment { finite_inverse_inertia(Mat3::from_diagonal(Vec3::splat(i))) }
+        else if let Some((r, _, inv)) = axes { Some(r * inv * r.transpose()) }
+        else if RIGID { finite_inverse_inertia(body.inertia) }
         else { (body.inertia.determinant().abs() > 1e-12).then(|| body.inertia.inverse()) }
     });
     let turning = body.as_ref().filter(|_| inverse.is_some());
     let inverse = inverse.unwrap_or(Mat3::ZERO);
     let mut momentum = turning.map(|body| body.inertia * spin + twist).unwrap_or(Vec3::ZERO);
-    let plain_scalar = part.is_some_and(|p| p.isotropic) && turning.is_some();
+    let plain_scalar = moment.is_some() && turning.is_some();
     // A fluid-forced body carries its angular velocity from step to step and takes the aero torque through the
     // world inverse inertia (unverified in Studio: fitted to recordings removed in 59575c969).
     // Carrying its world momentum with an explicit turn instead
@@ -430,33 +450,58 @@ pub fn flight_steps<const RIGID: bool>(input: Input, body: Option<Body>,
     let scalar_spin = plain_scalar || (aero.is_some() && turning.is_some());
     let mut free_spin = spin;
     let initial_linear = linear;
-    let mut angular_kick = if scalar_spin && twist != Vec3::ZERO { inverse * twist } else { Vec3::ZERO };
+    let mut angular_kick = if (scalar_spin || isolated) && twist != Vec3::ZERO { inverse * twist } else { Vec3::ZERO };
     let initial_spin = if turning.is_some() && blast_twist != Vec3::ZERO { inverse * (momentum + blast_twist) }
-        else if scalar_spin { free_spin + angular_kick } else if turning.is_some() { inverse * momentum } else { Vec3::ZERO };
+        else if scalar_spin || isolated { free_spin + angular_kick } else if turning.is_some() { inverse * momentum } else { Vec3::ZERO };
     let mut prior_spin = initial_spin;
 
     // The 5.6-mass cube in both world-roots takes distinguishes force * dt * inverse mass
     // from g * dt at gravity 24. At gravity 196.2 the same order retains all seed/spinning-cube velocities.
-    let origin = part.map_or(Vec3::ZERO, |p| p.centre);
+    let origin = part.map_or(drift.start, |p| p.centre);
     let mass = part.map(|p| (p.mass, p.mass.recip()));
     let mut position = origin;
+    let mut basis = part.and_then(|p| p.basis);
+    let mut previous_basis = basis;
     let mut turn = Quat::IDENTITY;
     let spin_at = |turn: Quat, momentum: Vec3| {
         let rotation = Mat3::from_quat(turn);
         rotation * (inverse * (rotation.transpose() * momentum))
     };
-    while let Some((h, overlap)) = next(linear, prior_spin) {
+    let tensors = |turn: Quat, body: &Body| {
+        let r = Mat3::from_quat(turn);
+        let (r, local, inv) = axes.map_or((r, body.inertia, inverse), |(base, i, j)| (r * base, i, j));
+        (r * local * r.transpose(), r * inv * r.transpose())
+    };
+    while let Some((h, overlap)) = next(linear, prior_spin, position, turn) {
         let step_linear = linear;
         if overlap > 0.0 {
             // Studio interpolates between the two rounded physical poses. The
             // earlier gravity and damping impulses still span the whole old step.
             let fraction = 1.0 - overlap / drift.dt;
             position = drift.start + (position - drift.start) * fraction;
-            if prior_spin != Vec3::ZERO {
+            if let (Some(start), Some(end)) = (previous_basis, basis) {
+                let from = Quat::from_mat3(&start);
+                let to = Quat::from_mat3(&end);
+                basis = Some(Mat3::from_quat(from.slerp(to, fraction).normalize()));
+            }
+            // A large spin can cross a half turn. Interpolate the two poses
+            // along their short arc without undoing the angular impulse.
+            if let Some(previous) = drift.rotation {
+                let end = turn;
+                if previous != turn { turn = previous.slerp(turn, fraction).normalize(); }
+                if let Some(i) = moment {
+                    free_spin = (free_spin * i) * inverse.x_axis.x;
+                } else if let Some(body) = turning {
+                    // The previous impulse is complete. Reproject its momentum
+                    // through the inverse inertia of the interpolated pose.
+                    free_spin = tensors(turn, body).1 * (tensors(end, body).0 * free_spin);
+                }
+            } else if prior_spin != Vec3::ZERO {
                 turn = (Quat::from_scaled_axis(-prior_spin * overlap) * turn).normalize();
             }
         }
-        *drift = FlightDrift { start: position, dt: h };
+        previous_basis = basis;
+        *drift = FlightDrift { start: position, rotation: isolated.then_some(turn), dt: h };
         let g = gravity(turn, linear);
         linear += gravity_delta(g, h, mass);
         // Aerodynamics (world/aero.rs): implicit, at the velocities this step ends with.
@@ -495,18 +540,30 @@ pub fn flight_steps<const RIGID: bool>(input: Input, body: Option<Body>,
             linear += aero_impulse.0 * inverse_mass;
         }
         position += linear * h;
-        if turning.is_some() {
+        if let Some(body) = turning {
             // (a SkateboardPlatform's Steer torque, from the spin at the start of the step, enters after the damping)
             let steer = steer(turn, prior_spin, h);
-            let factor = if scalar_spin {
-                // Legacy free-spin-40 measured these three multipliers and the first undamped impulse.
+            // Preserve the matrix inverse and multiplication order even for
+            // isotropic inertia. Studio's rates for cubes of densities 0.7 and 1
+            // differ by two float32 steps at both 240 Hz and 60 Hz.
+            let factor = if isolated && let Some(i) = moment {
+                (0.95_f32.powf(h) * inverse.x_axis.x) * i
+            } else if isolated { 0.95_f32.powf(h) }
+            else if scalar_spin {
+                // Keep the coupled flight predictor's existing calibration.
                 if h == 1.0 / 240.0 { f32::from_bits(0x3f7ff1fd) }
                 else if h == 1.0 / 120.0 { f32::from_bits(0x3f7fe3fd) }
                 else if h == 1.0 / 60.0 { f32::from_bits(0x3f7fc7fd) }
                 else { physical_spin_damping(h) }
-            } else { (-SPIN_DECAY * h).exp() };
+            }
+            else { (-SPIN_DECAY * h).exp() };
             // Damp, then add the pending impulse, then turn: one order for both turn methods.
-            let omega = if scalar_spin {
+            let omega = if isolated && !scalar_spin {
+                let (inertia, inv) = tensors(turn, body);
+                free_spin = ((inv * factor) * inertia) * free_spin + std::mem::take(&mut angular_kick);
+                momentum = inertia * free_spin;
+                free_spin
+            } else if scalar_spin {
                 free_spin = free_spin * factor + std::mem::take(&mut angular_kick);
                 if let Some(impulse) = steer {
                     let rotation = Mat3::from_quat(turn);
@@ -526,17 +583,44 @@ pub fn flight_steps<const RIGID: bool>(input: Input, body: Option<Body>,
                 spin_at(turn, momentum)
             };
             prior_spin = omega;
-            let angle = omega.length() * h;
-            if angle > 0.0 {
-                turn = (Quat::from_axis_angle(omega / omega.length(), angle) * turn).normalize();
+            let speed = omega.length();
+            if speed > 0.0 {
+                if let Some(r) = &mut basis { *r = in_solver::turn_basis(*r, omega, h); }
+                if let Some((basis, local, _)) = axes {
+                    let moments = Vec3::new(local.x_axis.x, local.y_axis.y, local.z_axis.z);
+                    if let Some((delta, end)) = in_solver::principal_turn(Mat3::from_quat(turn) * basis, moments, omega, h) {
+                        turn = (delta * turn).normalize();
+                        free_spin = end;
+                        prior_spin = end;
+                        continue;
+                    }
+                }
+                // A free isotropic body turns by the same amount with
+                // CanCollide on and off (the sleep-free spin lanes).
+                let mut delta = if isolated || RIGID && plain_scalar && g == Vec3::ZERO { in_solver::physical_turn(omega * h) }
+                    else { Quat::from_axis_angle(omega / speed, speed * h) };
+                if isolated && !scalar_spin {
+                    let world_inverse = tensors(turn, body).1;
+                    delta = in_solver::momentum_turn(omega, momentum, world_inverse, h, delta);
+                }
+                turn = (delta * turn).normalize();
+                if isolated && !scalar_spin && omega.cross(momentum) != Vec3::ZERO {
+                    free_spin = tensors(turn, body).1 * momentum;
+                    prior_spin = free_spin;
+                }
             }
         }
     }
-    let omega = if scalar_spin { free_spin + angular_kick } else if turning.is_some() { spin_at(turn, momentum) } else { Vec3::ZERO };
+    let omega = if scalar_spin || isolated && turning.is_some() { free_spin + angular_kick }
+        else if turning.is_some() { spin_at(turn, momentum) } else { Vec3::ZERO };
     let moved = position - origin;
-    let single_position = part.filter(|p| p.centred && !wants_spin && position.is_finite()).map(|_| position);
+    // A callback with no angular start still lets a part settle its old
+    // orientation. Publishing the input basis again would undo that change.
+    let basis = basis.filter(|_| turn != Quat::IDENTITY);
+    let single_pose = part.filter(|p| p.centred && (!wants_spin || basis.is_some()) && position.is_finite())
+        .map(|_| (position, basis));
     let centre = turning.map(|body| body.centre);
-    (Motion { linear, omega, moved, single_position, turn, centre }, initial_linear, initial_spin)
+    (Motion { linear, omega, moved, single_pose, turn, centre }, initial_linear, initial_spin)
 }
 
 #[derive(Clone, Copy, PartialEq)]

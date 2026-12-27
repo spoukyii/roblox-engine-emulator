@@ -173,6 +173,7 @@ struct Platform {
 }
 
 pub(crate) struct Step<'a> {
+    adaptive: bool,
     platform: Option<Platform>,
     state: &'a State,
     b: &'a Bodies,
@@ -245,12 +246,20 @@ impl Step<'_> {
     }
 
     fn runner(&mut self, index_in_rigs: usize, r: &Rig, i: BodyId, part: usize) -> Option<Runner> {
-        if !supported(r) { return None; }
+        if !supported(r) || r.rate.gravity.is_some() || r.rate.impulse_frame == Some(self.state.sched.frame) { return None; }
         let d = r.drive;
         if d.walk.face.is_some() { return None; }
         let b = self.b;
-        let mass = b.inv_mass[i].recip();
+        let mass = b.meta[i].mass;
         let desired = motion::walk_velocity(d.walk, d.speed, Vec3::Y, d.slope_cos);
+        let fast = desired.length() >= super::translation::FINE_SPEED;
+        let width = if let Some(first) = r.rise {
+            if self.frame.schedule.first < first || fast || r.rate.until.is_some() || r.rate.lift > 0.2 { return None; }
+            2
+        } else if self.adaptive && !self.frame.fixed && b.light_rider(i) {
+            if fast != r.rate.until.is_some() { return None; }
+            if fast { 1 } else { 2 }
+        } else { 1 };
         let heading = desired.normalize_or_zero();
         if heading == Vec3::ZERO { return None; }
         let root = b.part_pose[part];
@@ -271,10 +280,10 @@ impl Step<'_> {
         if !acceleration.is_finite() || acceleration < 0.0 { return None; }
         let w = Walk { body: i, floor, pose: Pose { pos: b.pos[i], rot: b.rot_mat[i] }, rot: b.rot[i],
             linear: b.velocity.linear[i], spin: b.velocity.spin[i], turning: r.turning, feedback: r.feedback,
-            relative: r.relative, support: r.support_speed?, offset: r.floor_offset };
+            relative: r.relative, support: r.support_speed?, offset: r.floor_offset, width, yaw: None };
         let region = Bounds { lo: Vec3::splat(f32::INFINITY), hi: Vec3::splat(f32::NEG_INFINITY) };
         Some(Runner { index: index_in_rigs, motion: w, drive: d, root, hull, origin, half, axes, platform,
-            reach, radius, heading, desired, acceleration, region, swept: region, roots: region, filter: Filter::of(b, i, Some(r.sensor)) })
+            reach, radius, heading, desired, acceleration, rising: r.rise.is_some(), region, swept: region, roots: region, filter: Filter::of(b, i, Some(r.sensor)) })
     }
 
     // Both scalar and packed rotations take their targets here. Support, traction,
@@ -287,7 +296,7 @@ impl Step<'_> {
         let b = self.b;
         let m = &b.meta[i];
         let inv = b.inv_mass[i];
-        let mass = inv.recip();
+        let mass = m.mass;
         let top = origin.y + half.y;
         let half_size = d.size * 0.5;
         let count = self.frame.schedule.count;
@@ -315,27 +324,47 @@ impl Step<'_> {
             w.relative = v;
             w.offset = point - b.pos[floor];
         }
-        w.support = motion::support_speed(lift, v.y, H);
+        if lift > 0.06 { return None; }
+        let walking = runner.rising || self.adaptive && !self.frame.fixed && b.light_rider(i);
+        let pair = walking && desired.length() < super::translation::FINE_SPEED
+            && w.turning.walk_in_pairs(frame, -pose.rot.z_axis, d.walk.direction);
+        w.width = if pair { super::translation::paired_width(self.frame.schedule.first + slice) } else { 1 };
+        w.support = if walking { motion::spring_step(lift, v.y, d, mass, H, w.width, false, d.gravity) }
+            else { motion::support_speed(lift, v.y, H) };
         let planar = v.with_y(0.0);
-        let target = if planar == desired { planar } else { motion::drive_speed(planar, desired, acceleration, H) };
+        let target = motion::planar_step(planar, desired, acceleration, mass, H, w.width);
         w.linear += self.frame.gravity * H;
         let vertical = w.linear.y;
-        w.linear.y = suspension(vertical, w.support, inv);
-        if target != planar {
-            let cap = mass * acceleration * H;
+        if walking { w.linear = target.with_y(w.support); }
+        else { w.linear.y = suspension(vertical, w.support, inv); }
+        if !walking && target != planar {
+            let cap = mass * acceleration * H * w.width as f32;
             w.linear.x = axis(v.x, target.x, inv, cap);
             w.linear.z = axis(v.z, target.z, inv, cap);
         }
         let forward = -pose.rot.z_axis;
         let angle = if slice == 0 { forward.cross(heading).y.atan2(forward.dot(heading)) } else { 0.0 };
-        let yaw = w.turning.speed(frame, angle, w.spin.y, H, v.y.abs() <= REST_SPEED, self.decay);
+        let yaw = if walking && self.adaptive && motion::upright_axis(pose.rot.y_axis, w.spin, b.inv_inertia[i].y_axis) {
+            let angle = motion::heading_error(forward, d.walk.direction);
+            let inertia = (b.local_inertia(i).y_axis.y, b.inv_inertia[i].y_axis.y);
+            let speed = w.turning.motor(frame, angle, w.spin.y, (w.width, H), inertia);
+            w.yaw = Some(speed);
+            speed
+        } else {
+            w.yaw = None;
+            w.turning.speed(frame, angle, w.spin.y, H, w.width != 1 || v.y.abs() <= REST_SPEED, self.decay)
+        };
         let restore = motion::upright_speed(pose.rot.y_axis.cross(Vec3::Y), w.spin, true, H, self.decay[0]);
         w.spin = supported_spin(w.spin * self.decay[0], vertical, w.support, inv)?;
         // A single tick leaves pose integration to the ordinary step. The
         // sensor and the motor both need the pose at the start of that tick.
         if !SINGLE {
             // Match integrate_pose_from's addition of the zero correction for signed zeros.
-            w.pose.pos += (w.linear + Vec3::ZERO) * H;
+            let correction = if w.width == 1 { Vec3::ZERO } else { w.linear * (w.width as f32 - 1.0) };
+            w.pose.pos += (w.linear + correction) * H;
+            if w.width != 0 && w.yaw.is_some() {
+                w.pose.pos = b.rider_centre(i, w.pose.pos, w.pose.rot);
+            }
         }
         Some(restore.with_y(yaw))
     }
@@ -385,6 +414,16 @@ impl Step<'_> {
         for slice in self.frame.schedule.slice..self.frame.schedule.count {
             let goal = self.targets::<false, SAVE>(runner, slice)?;
             let w = &mut runner.motion;
+            if let Some(yaw) = w.yaw {
+                w.spin = Vec3::Y * yaw;
+                if w.width != 0 && yaw != 0.0 {
+                    w.pose.rot = crate::world::gravity::in_solver::turn_basis(w.pose.rot, w.spin, H * w.width as f32);
+                    w.rot = Quat::from_mat3(&w.pose.rot).normalize();
+                    inverse = w.pose.rot * b.local_inverse(i) * w.pose.rot.transpose();
+                }
+                if SAVE { poses[slice * stride + runner.index] = *w; }
+                continue;
+            }
             w.spin = torque(w.spin, inverse, goal);
             let turn = Quat::from_scaled_axis((w.spin + Vec3::ZERO) * H);
             if turn != Quat::IDENTITY {
@@ -407,6 +446,7 @@ impl Step<'_> {
         for slice in self.frame.schedule.slice..self.frame.schedule.count {
             let mut goals = [Vec3::ZERO; 4];
             for (runner, target) in group.iter_mut().zip(&mut goals) { *target = self.targets::<false, SAVE>(runner, slice)?; }
+            if group.iter().any(|runner| runner.motion.yaw.is_some()) { return None; }
             let start = group.each_ref().map(|r| r.motion.spin);
             let solved = angular.advance(start, goals)?;
             for (runner, result) in group.iter_mut().zip(solved) {
@@ -426,7 +466,7 @@ impl Step<'_> {
     fn vertical_region(&self, r: &Rig, floor: &Runner) -> Option<Bounds> {
         let d = r.drive;
         if !matches!(d.state, RUNNING | super::JUMPING | super::FREEFALL | super::LANDED)
-            || r.jumped_from_climb || r.lowering.is_some() || r.onset || r.pair_speed.is_some()
+            || r.jumped_from_climb || r.lowering.is_some() || r.onset || r.rise.is_some() || r.pair_speed.is_some()
             || r.floor_velocity != Vec3::ZERO || !r.feedback.sampled { return None; }
         let b = self.b;
         let (_, i, part) = b.slot(d.root)?;
@@ -518,7 +558,7 @@ fn finished_drive(b: &Bodies, i: BodyId, frame: Frame<'_>, turned: bool) -> Opti
     if m.held || !m.valid || m.contact || m.invalid_rotation || !m.constrained || m.through < frame.schedule.count
         || m.first || m.parts.len() != 1 || m.board.is_some() { return None; }
     let velocity = b.velocity.linear[i];
-    let FlightShape::Cube { speed_cut } = m.flight_shape else { return None };
+    let FlightShape::Cube { speed_cut, .. } = m.flight_shape else { return None };
     if m.driven_rate.ceiling != Some(m.stride) || physics::cube_stride(velocity, speed_cut) != m.stride { return None; }
     let remaining = frame.schedule.slice..frame.schedule.count;
     if remaining.clone().any(|slice| m.clock().starting(frame.schedule.first + slice).is_some()) { return None; }
@@ -550,7 +590,7 @@ pub(in crate::world::physics) fn advance(scene: &mut Physics, state: &State, fra
     batch.results.clear();
     batch.regions.clear();
     let decay = motion::turn_decay(H);
-    let mut step = Step { state, b, frame, decay, platform: None, turned: batch.turned };
+    let mut step = Step { state, b, frame, decay, platform: None, turned: batch.turned, adaptive: !mixed && translation.adaptive() };
     let mut split = false;
     let sleeping = activity.awake.len() != rigs.len();
     let asleep = |r: &Rig| sleeping && r.binding.body.is_some_and(|id| b.live(id) && scene.sleep.sleeping(id));
@@ -676,7 +716,7 @@ fn commit_one(b: &mut Bodies, r: &mut Rig, w: &Walk, through: usize, number: u64
     b.correction.linear[i] = Vec3::ZERO;
     b.correction.spin[i] = Vec3::ZERO;
     b.pos[i] = w.pose.pos;
-    b.orientation(i, w.rot);
+    b.orientation_axes(i, w.rot, w.pose.rot);
     b.velocity.linear[i] = w.linear;
     b.velocity.spin[i] = w.spin;
     b.place_shapes(i);

@@ -61,7 +61,7 @@ impl Flights {
         let held = spin * dt <= TURN && moved.is_finite();
         if !held { return None; }
         self.waiting.push(Waiting { id, body, intervals });
-        let bound = Motion { linear: v, omega: Vec3::X * spin, moved, single_position: None, turn: Quat::IDENTITY, centre: None };
+        let bound = Motion { linear: v, omega: Vec3::X * spin, moved, single_pose: None, turn: Quat::IDENTITY, centre: None };
         Some((bound, v, inverse * momentum))
     }
 
